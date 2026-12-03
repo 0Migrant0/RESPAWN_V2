@@ -1,0 +1,309 @@
+import type { LoyaltyProgram, Role } from '../shared/types'
+
+// One wording for the stamp rule, shared by Settings, the loyalty page and both
+// payment dialogs. The copy drifted once when every screen kept its own text.
+export type StampTrigger = LoyaltyProgram['stampTrigger']
+
+export const loyaltySessionStamp = 'الجلسات تُختم مرة واحدة عند إغلاقها.'
+
+export function loyaltyTriggerTitle(trigger: StampTrigger): string {
+  return trigger === 'created' ? 'عند إنشاء الحجز' : 'عند الجلوس أو إتمام الحجز'
+}
+
+export function loyaltyTriggerRule(trigger: StampTrigger): string {
+  return trigger === 'created'
+    ? 'يبقى الختم لو أُلغي الحجز بعد إنشائه أو لم يحضر'
+    : 'الحجز الملغى أو الغائب لا يختم'
+}
+
+export function loyaltyTriggerHelp(trigger: StampTrigger): string {
+  return trigger === 'created'
+    ? `يُختم الحجز لحظة إنشائه، و${loyaltyTriggerRule(trigger)}. ${loyaltySessionStamp}`
+    : `${loyaltyTriggerRule(trigger)} — الختم عند الجلوس أو الإتمام فقط. ${loyaltySessionStamp}`
+}
+
+/** The value of one card reward, as the desk writes it. */
+export function loyaltyRewardText(
+  program: LoyaltyProgram,
+  symbol: string,
+  decimals: number,
+): string {
+  return program.rewardKind === 'fixed'
+    ? money(program.rewardMinor, symbol, decimals)
+    : `${(program.rewardBp / 100).toFixed(program.rewardBp % 100 ? 1 : 0)}%`
+}
+
+const arabicVisits = (n: number) =>
+  n === 1 ? 'زيارة واحدة' : n === 2 ? 'زيارتان' : n <= 10 ? `${n} زيارات` : `${n} زيارة`
+
+/**
+ * How far the card is and what reaching the goal is worth. Single-sourced so
+ * the loyalty page and both payment dialogs cannot drift apart.
+ */
+export function loyaltyProgressText(stamps: number, goal: number, rewardText: string): string {
+  const left = Math.max(0, goal - stamps)
+  if (left === 0)
+    return `المكافأة جاهزة — خصم ${rewardText} يُستخدم عند التحصيل أو إغلاق الجلسة، بحد أقصى إجمالي الفاتورة.`
+  return `باقي ${arabicVisits(left)} للمكافأة — خصم ${rewardText} على فاتورة واحدة، بحد أقصى إجمالي الفاتورة.`
+}
+
+// The session cookie is the primary credential. Some browsers (privacy modes,
+// embedded previews, proxies that strip Set-Cookie) refuse to store it, so the
+// login response also carries the token and we replay it in a header.
+const TOKEN_KEY = 'respawn_session_token'
+const TOKEN_HEADER = 'X-Session-Token'
+
+let rememberedToken: string | null = null
+
+export const SESSION_EXPIRED_EVENT = 'respawn:session-expired'
+
+function sessionToken(): string | null {
+  if (rememberedToken !== null) return rememberedToken
+  try {
+    rememberedToken = localStorage.getItem(TOKEN_KEY)
+  } catch {
+    rememberedToken = null
+  }
+  return rememberedToken
+}
+
+export function rememberSessionToken(token: string | null) {
+  rememberedToken = token
+  try {
+    if (token) localStorage.setItem(TOKEN_KEY, token)
+    else localStorage.removeItem(TOKEN_KEY)
+  } catch {
+    /* private mode without storage: the header still works for this page */
+  }
+}
+
+export class ApiError extends Error {
+  code: string
+  constructor(message: string, code: string) {
+    super(message)
+    this.code = code
+  }
+}
+
+// A drop before any response arrives reaches the browser as a TypeError
+// ("Failed to fetch"), the classic symptom of a proxy or Wi-Fi closing an idle
+// keep-alive socket. Reads are safe to replay once on a fresh connection; a
+// write is not, so it surfaces the failure instead of risking a double effect.
+function isNetworkFailure(error: unknown): boolean {
+  return error instanceof TypeError
+}
+
+const RETRY_DELAY_MS = 400
+
+export async function api<T>(url: string, init?: RequestInit): Promise<T> {
+  const token = sessionToken()
+  const request: RequestInit = {
+    ...init,
+    headers: {
+      'Content-Type': 'application/json',
+      ...(token ? { [TOKEN_HEADER]: token } : {}),
+      ...(init?.headers || {}),
+    },
+  }
+  const send = () => fetch(url, request)
+  let response: Response
+  try {
+    response = await send()
+  } catch (error) {
+    const method = (init?.method ?? 'GET').toUpperCase()
+    if (!isNetworkFailure(error) || (method !== 'GET' && method !== 'HEAD')) throw error
+    await new Promise((resolve) => setTimeout(resolve, RETRY_DELAY_MS))
+    response = await send()
+  }
+  const body = (await response.json().catch(() => null)) as
+    | (T & { error?: { code?: string; message?: string } })
+    | null
+  if (response.status === 401 && body?.error?.code === 'auth') {
+    rememberSessionToken(null)
+    window.dispatchEvent(new Event(SESSION_EXPIRED_EVENT))
+  }
+  if (!response.ok)
+    throw new ApiError(
+      body?.error?.message || 'تعذّر إكمال الطلب. حاول مجددًا.',
+      body?.error?.code || 'unknown',
+    )
+  return body as T
+}
+
+const AR_CODES: Record<string, string> = {
+  role: 'هذا الإجراء للمالك فقط.',
+  self_edit: 'حسابك لا يُعدَّل من هنا.',
+  owner_locked: 'حساب المالك لا يُعدَّل من هنا.',
+  coupon_invalid: 'لا يوجد كوبون بهذا الرمز.',
+  coupon_inactive: 'هذا الكوبون موقوف.',
+  coupon_scheduled: 'هذا الكوبون لم يبدأ بعد.',
+  coupon_expired: 'انتهت صلاحية هذا الكوبون.',
+  coupon_used_up: 'بلغ هذا الكوبون حد استخدامه.',
+  coupon_scope: 'هذا الكوبون لوقت الأجهزة، لا يصلح للطلبات.',
+  coupon_target: 'هذا الكوبون لا ينطبق على أصناف الطلب.',
+  coupon_minimum: 'الطلب أقل من الحد الأدنى لهذا الكوبون.',
+  coupon_zero: 'هذا الكوبون لا يعطي خصمًا على هذا الطلب.',
+  coupon_applied: 'الطلب عليه كوبون بالفعل — أزله أولًا.',
+  loyalty_disabled: 'برنامج الولاء غير مفعّل — يفعّله المالك من الإعدادات.',
+  loyalty_card: 'لا توجد بطاقة ولاء بهذا الرمز.',
+  loyalty_blocked: 'هذه البطاقة موقوفة.',
+  loyalty_reward: 'لا توجد مكافأة جاهزة على هذه البطاقة بعد.',
+  loyalty_zero: 'إجمالي الفاتورة صغير جدًا لهذه المكافأة.',
+  loyalty_balance: 'البطاقة لا تحمل هذا العدد من الأختام أو المكافآت.',
+  loyalty_stamps: 'أدخل تغييرًا صحيحًا وغير صفري في الأختام أو المكافآت.',
+  loyalty_note: 'اكتب سبب تعديل البطاقة.',
+  loyalty_goal: 'عدد الزيارات لكل بطاقة يجب أن يكون بين ١ و ٥٠.',
+  loyalty_trigger: 'اختر متى يُختم الحجز.',
+  loyalty_kind: 'اختر نوع المكافأة: نسبة أو مبلغ ثابت.',
+  loyalty_value: 'أدخل قيمة مكافأة صحيحة.',
+  phone_taken: 'هذا الهاتف مرتبط ببطاقة أخرى.',
+  card_taken: 'تعذّر إصدار رمز بطاقة فريد — أعد المحاولة.',
+  code_taken: 'رمز الكوبون مستخدم بالفعل.',
+  order_empty: 'أضف صنفًا واحدًا على الأقل أولًا.',
+  order_closed: 'هذا الطلب مغلق.',
+  table_live: 'الطاولة عليها جلسة لعب مفتوحة — أضف الأصناف للجلسة.',
+  approval_required: 'هذا الإجراء يتجاوز حد الموافقة ويحتاج كلمة مرور المالك.',
+  approval_invalid: 'كلمة مرور المالك غير صحيحة. لم تُنفَّذ العملية.',
+  approval_locked: 'محاولات موافقة خاطئة كثيرة. انتظر ١٥ دقيقة ثم أعد المحاولة.',
+  device_live: 'هذا الجهاز في جلسة جارية بالفعل.',
+  same_table: 'الجلسة على هذه الطاولة بالفعل.',
+  payments: 'مجموع الدفعات يجب أن يساوي إجمالي الطلب.',
+  backup_owner: 'النسخة الاحتياطية لا تحتوي حساب المالك الحالي.',
+  confirm: 'اكتب RESTORE لتأكيد الاستعادة.',
+}
+
+const AR_ERRORS: Record<string, string> = {
+  invalid_credentials: 'البريد أو كلمة المرور غير صحيحة.',
+  locked: 'محاولات كثيرة. انتظر ١٥ دقيقة ثم حاول مجددًا.',
+  cross_origin: 'رُفض الطلب من مصدر خارجي.',
+  setup_done: 'البوابة لديها مالك بالفعل.',
+  label_taken: 'اسم الجهاز مستخدم بالفعل.',
+  name_taken: 'اسم الطاولة مستخدم بالفعل.',
+  table_busy: 'هذه الطاولة عليها جلسة أو حجز قائم.',
+  timezone: 'استخدم منطقة زمنية صحيحة مثل Asia/Damascus.',
+  currency: 'استخدم رمز عملة من ثلاثة أحرف مثل SYP.',
+  file_type: 'اختر صورة PNG أو JPEG أو WebP.',
+  file_size: 'اجعل حجم الصورة أقل من ٣٠٠ كيلوبايت.',
+  role: 'هذه العملية للمشرف أو المالك فقط.',
+  'failed to fetch': 'تعذّر الوصول إلى الخادم. تحقّق من الاتصال ثم أعد المحاولة.',
+  networkerror: 'تعذّر الوصول إلى الخادم. تحقّق من الاتصال ثم أعد المحاولة.',
+  'load failed': 'تعذّر الوصول إلى الخادم. تحقّق من الاتصال ثم أعد المحاولة.',
+  'already used': 'هذا البريد أو اسم المستخدم مستخدم بالفعل.',
+  'owner account': 'حساب المالك لا يُعدّل من هنا.',
+  'out of service': 'الجهاز خارج الخدمة.',
+}
+
+// A money action above the owner's threshold answers 403 approval_required.
+// Ask the owner for their password once and retry the same request; the server
+// has already refused before writing anything, so the retry is safe. A wrong
+// password answers approval_invalid and is never retried automatically.
+export async function withOwnerApproval<T>(
+  askOwner: () => Promise<string | null>,
+  run: (approvalSecret?: string) => Promise<T>,
+): Promise<T> {
+  try {
+    return await run()
+  } catch (error) {
+    if (!(error instanceof ApiError) || error.code !== 'approval_required') throw error
+    const secret = await askOwner()
+    if (!secret) throw error
+    return run(secret)
+  }
+}
+
+export function errorText(error: unknown): string {
+  if (error instanceof ApiError && AR_CODES[error.code]) return AR_CODES[error.code]
+  const message = error instanceof Error ? error.message : ''
+  const known = Object.keys(AR_ERRORS).find((key) => message.toLowerCase().includes(key))
+  return known ? AR_ERRORS[known] : message || 'حدث خطأ غير متوقع.'
+}
+
+export const ROLE_AR: Record<Role, string> = {
+  superadmin: 'المالك',
+  admin: 'مشرف',
+  employee: 'موظف',
+}
+
+export const STAFF_STATUS_AR: Record<string, string> = {
+  active: 'نشط',
+  suspended: 'موقوف',
+  archived: 'مؤرشف',
+}
+
+export const ZONE_AR: Record<string, string> = {
+  main: 'الصالة الرئيسية',
+  vip: 'VIP',
+  outdoor: 'خارجي',
+  counter: 'الكاشير',
+}
+
+export const METHOD_AR: Record<string, string> = {
+  cash: 'نقدًا',
+  ewallet: 'محفظة إلكترونية',
+  card: 'بطاقة',
+  transfer: 'حوالة',
+  other: 'أخرى',
+}
+
+export const STATUS_AR: Record<string, string> = {
+  available: 'في الخدمة',
+  maintenance: 'صيانة',
+  retired: 'خارج الخدمة',
+}
+
+/** Minor units to a human string with the settings' decimals. */
+export function money(minor: number, symbol: string, decimals: number): string {
+  return `${(minor / 10 ** decimals).toLocaleString('en-US', {
+    minimumFractionDigits: decimals,
+    maximumFractionDigits: decimals,
+  })} ${symbol}`
+}
+
+/** Human input (major units) to integer minor units. */
+export function toMinor(value: string, decimals: number): number {
+  const parsed = Number(value.replace(/,/g, '').trim())
+  if (!Number.isFinite(parsed) || parsed < 0) return -1
+  return Math.round(parsed * 10 ** decimals)
+}
+
+export function toMajor(minor: number, decimals: number): string {
+  return (minor / 10 ** decimals).toFixed(decimals)
+}
+
+// Times belong to the café, not to the device: every screen and every printed
+// receipt formats with the time zone from Settings, set once the portal loads.
+let businessTimeZone = 'Asia/Damascus'
+
+export function setBusinessTimeZone(zone: string | null | undefined) {
+  if (zone) businessTimeZone = zone
+}
+
+const at = (value: string | Date) => (value instanceof Date ? value : new Date(value))
+
+export function formatTime(value: string | Date, locale = 'ar-SY'): string {
+  return at(value).toLocaleTimeString(locale, {
+    hour: '2-digit',
+    minute: '2-digit',
+    timeZone: businessTimeZone,
+  })
+}
+
+export function formatDateTime(value: string | Date, locale = 'ar-SY'): string {
+  return at(value).toLocaleString(locale, { timeZone: businessTimeZone })
+}
+
+export function formatStamp(value: string | Date, locale = 'en-GB'): string {
+  return at(value).toLocaleString(locale, {
+    dateStyle: 'short',
+    timeStyle: 'short',
+    timeZone: businessTimeZone,
+  })
+}
+
+export function formatDay(
+  value: string | Date,
+  locale = 'ar-SY',
+  options: Intl.DateTimeFormatOptions = {},
+): string {
+  return at(value).toLocaleDateString(locale, { timeZone: businessTimeZone, ...options })
+}

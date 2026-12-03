@@ -1,0 +1,457 @@
+import { useCallback, useEffect, useState } from 'react'
+import type { LoyaltyBoard, LoyaltyCustomerDetail } from '../shared/types'
+import {
+  api,
+  errorText,
+  formatStamp,
+  loyaltyProgressText,
+  loyaltyRewardText,
+  loyaltySessionStamp,
+  loyaltyTriggerRule,
+  loyaltyTriggerTitle,
+  money,
+} from './lib'
+
+const KIND_AR: Record<string, string> = {
+  stamp: 'ختم زيارة',
+  reward: 'اكتملت البطاقة',
+  redeem: 'استُخدمت المكافأة',
+  adjust: 'تعديل يدوي',
+}
+
+export function LoyaltyView({ canManage }: { canManage: boolean }) {
+  const [board, setBoard] = useState<LoyaltyBoard | null>(null)
+  const [query, setQuery] = useState('')
+  const [detail, setDetail] = useState<LoyaltyCustomerDetail | null>(null)
+  const [error, setError] = useState('')
+  const [notice, setNotice] = useState('')
+  const [busy, setBusy] = useState('')
+  const [form, setForm] = useState({ name: '', phone: '' })
+  const [adjust, setAdjust] = useState({ stamps: '', rewards: '', note: '' })
+
+  const load = useCallback(async (search: string) => {
+    const result = await api<LoyaltyBoard>(
+      `/api/loyalty${search.trim() ? `?q=${encodeURIComponent(search.trim())}` : ''}`,
+    )
+    setBoard(result)
+    return result
+  }, [])
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      load(query).catch((e) => setError(errorText(e)))
+    }, 220)
+    return () => clearTimeout(timer)
+  }, [query, load])
+
+  async function open(id: string) {
+    setBusy(id)
+    setError('')
+    try {
+      setDetail(await api<LoyaltyCustomerDetail>(`/api/loyalty/customers/${id}`))
+      setAdjust({ stamps: '', rewards: '', note: '' })
+      setNotice('')
+    } catch (e) {
+      setError(errorText(e))
+    } finally {
+      setBusy('')
+    }
+  }
+
+  async function createCard(event: React.FormEvent) {
+    event.preventDefault()
+    setBusy('create')
+    setError('')
+    setNotice('')
+    try {
+      await api('/api/loyalty/customers', {
+        method: 'POST',
+        body: JSON.stringify({ name: form.name, phone: form.phone }),
+      })
+      setForm({ name: '', phone: '' })
+      const refreshed = await load(query)
+      setNotice('أُصدرت البطاقة. اربطها بحجز أو بجلسة العميل ليبدأ جمع الأختام.')
+      if (refreshed.customers[0]) await open(refreshed.customers[0].id)
+    } catch (e) {
+      setError(errorText(e))
+    } finally {
+      setBusy('')
+    }
+  }
+
+  async function adjustCard(event: React.FormEvent) {
+    event.preventDefault()
+    if (!detail) return
+    setBusy('adjust')
+    setError('')
+    setNotice('')
+    try {
+      await api(`/api/loyalty/customers/${detail.customer.id}/adjust`, {
+        method: 'POST',
+        body: JSON.stringify({
+          stamps: Number(adjust.stamps || 0),
+          rewards: Number(adjust.rewards || 0),
+          note: adjust.note,
+        }),
+      })
+      setAdjust({ stamps: '', rewards: '', note: '' })
+      setNotice('سُجّل التعديل في كشف البطاقة.')
+      await open(detail.customer.id)
+      await load(query)
+    } catch (e) {
+      setError(errorText(e))
+    } finally {
+      setBusy('')
+    }
+  }
+
+  async function toggleStatus() {
+    if (!detail) return
+    setBusy('status')
+    setError('')
+    try {
+      await api(`/api/loyalty/customers/${detail.customer.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          status: detail.customer.status === 'active' ? 'blocked' : 'active',
+        }),
+      })
+      await open(detail.customer.id)
+      await load(query)
+    } catch (e) {
+      setError(errorText(e))
+    } finally {
+      setBusy('')
+    }
+  }
+
+  if (!board) return <p className="muted">جارٍ تحميل بطاقات الولاء…</p>
+
+  const { program, currency } = board
+  const rewardText = loyaltyRewardText(program, currency.symbol, currency.decimals)
+  const detailProgram = detail?.program ?? program
+
+  return (
+    <div className="stack-lg">
+      <section className="hero">
+        <div>
+          <p className="eyebrow">Loyalty</p>
+          <h2>بطاقات الولاء</h2>
+          <p className="muted">
+            ختم لكل زيارة: الحجز يُختم {loyaltyTriggerTitle(program.stampTrigger)}، وكل{' '}
+            {program.stampGoal} زيارات تُكمل البطاقة فتمنح العميل خصمًا على فاتورة جلسة أو
+            طلب. {loyaltySessionStamp}
+          </p>
+        </div>
+        <div className="hero-badges">
+          <span className={program.enabled ? 'pill on' : 'pill warn'}>
+            {program.enabled ? 'البرنامج مفعّل' : 'البرنامج متوقف'}
+          </span>
+          <span className="pill">{board.counts.cards} بطاقة</span>
+          <span className="pill" dir="ltr">
+            {board.counts.rewardsOutstanding} مكافأة جاهزة
+          </span>
+        </div>
+      </section>
+
+      {!program.enabled && (
+        <section className="card">
+          <h3>البرنامج متوقف</h3>
+          <p className="muted">
+            البطاقات والأختام والمكافآت محفوظة، لكن لا ختم جديد ولا استبدال حتى يفعّل المالك
+            البرنامج من الإعدادات ويضبط عدد الزيارات وقيمة الخصم.
+          </p>
+        </section>
+      )}
+
+      {error && <p role="alert" className="error">{error}</p>}
+      {notice && <p className="notice">{notice}</p>}
+
+      <section className="card">
+        <div className="section-head">
+          <div>
+            <h3>البحث والإصدار</h3>
+            <p className="muted tiny">ابحث بالاسم أو الهاتف أو رمز البطاقة.</p>
+          </div>
+          <span className="pill" dir="ltr">
+            {program.stampGoal} زيارات = {rewardText}
+          </span>
+        </div>
+        <div className="form-grid">
+          <label className="wide">
+            بحث
+            <input
+              value={query}
+              placeholder="اسم العميل أو رقم الهاتف أو LY-XXXX-XXXX"
+              onChange={(event) => setQuery(event.target.value)}
+            />
+          </label>
+        </div>
+        <div className="loyalty-rules">
+          <span>الحجز يُختم {loyaltyTriggerTitle(program.stampTrigger)}</span>
+          <span>{loyaltySessionStamp}</span>
+          <span>{loyaltyTriggerRule(program.stampTrigger)}</span>
+          <span>مكافأة واحدة لكل فاتورة</span>
+          <span>المكافأة بحد أقصى إجمالي الفاتورة</span>
+        </div>
+      </section>
+
+      <div className="loyalty-grid">
+        <section className="card">
+          <div className="section-head">
+            <h3>البطاقات</h3>
+            <span className="pill">{board.customers.length}</span>
+          </div>
+          {board.customers.length === 0 ? (
+            <p className="muted tiny">
+              {query.trim() ? 'لا بطاقة تطابق البحث.' : 'لا بطاقات بعد — أصدر أول بطاقة من النموذج.'}
+            </p>
+          ) : (
+            <div className="loyalty-list">
+              {board.customers.map((customer) => (
+                <button
+                  key={customer.id}
+                  className={
+                    detail?.customer.id === customer.id ? 'loyalty-pick active' : 'loyalty-pick'
+                  }
+                  onClick={() => void open(customer.id)}
+                  disabled={busy === customer.id}
+                >
+                  <span>
+                    <strong>{customer.name}</strong>
+                    <small dir="ltr">{customer.cardCode}</small>
+                  </span>
+                  <span className="loyalty-points">
+                    <strong dir="ltr">
+                      {customer.stamps}/{program.stampGoal}
+                    </strong>
+                    <small>
+                      {customer.rewards > 0
+                        ? `${customer.rewards} مكافأة`
+                        : `باقي ${Math.max(0, program.stampGoal - customer.stamps)}`}
+                    </small>
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
+
+          {program.enabled && (
+            <form className="loyalty-new" onSubmit={createCard}>
+              <p className="eyebrow">بطاقة جديدة</p>
+              <label>
+                الاسم
+                <input
+                  value={form.name}
+                  maxLength={60}
+                  required
+                  onChange={(event) => setForm({ ...form, name: event.target.value })}
+                />
+              </label>
+              <label>
+                الهاتف
+                <input
+                  dir="ltr"
+                  value={form.phone}
+                  maxLength={24}
+                  placeholder="اختياري"
+                  onChange={(event) => setForm({ ...form, phone: event.target.value })}
+                />
+              </label>
+              <button className="primary" disabled={busy === 'create'}>
+                {busy === 'create' ? 'جارٍ الإصدار…' : 'إصدار بطاقة'}
+              </button>
+            </form>
+          )}
+        </section>
+
+        <section className="card">
+          {!detail ? (
+            <div className="empty">
+              <h3>اختر بطاقة</h3>
+              <p className="muted">تظهر هنا أختام البطاقة ومكافآتها وكشف حركاتها.</p>
+            </div>
+          ) : (
+            <>
+              <div className="section-head">
+                <div>
+                  <h3>{detail.customer.name}</h3>
+                  <p className="muted tiny" dir="ltr">
+                    {detail.customer.cardCode}
+                    {detail.customer.phone ? ` · ${detail.customer.phone}` : ''}
+                  </p>
+                </div>
+                <span className={detail.customer.status === 'active' ? 'pill on' : 'pill warn'}>
+                  {detail.customer.status === 'active' ? 'نشطة' : 'موقوفة'}
+                </span>
+              </div>
+
+              {detailProgram && (
+                <div className="loyalty-stamp-line">
+                  <span>
+                    {detail.customer.stamps} من {detailProgram.stampGoal} ختم
+                  </span>
+                  <span className={detail.customer.rewards > 0 ? 'pill on' : 'pill'}>
+                    {detail.customer.rewards > 0
+                      ? `${detail.customer.rewards} مكافأة جاهزة`
+                      : 'لا مكافأة جاهزة'}
+                  </span>
+                </div>
+              )}
+              <div className="stamp-row big">
+                {Array.from({ length: detailProgram?.stampGoal ?? 0 }, (_, index) => (
+                  <span
+                    key={index}
+                    className={index < detail.customer.stamps ? 'stamp filled' : 'stamp'}
+                  />
+                ))}
+                {detail.customer.rewards > 0 && <span className="stamp reward" title="مكافأة" />}
+              </div>
+
+              {detailProgram && (
+                <p className="loyalty-progress">
+                  {loyaltyProgressText(
+                    detail.customer.stamps,
+                    detailProgram.stampGoal,
+                    loyaltyRewardText(
+                      detailProgram,
+                      detail.currency.symbol,
+                      detail.currency.decimals,
+                    ),
+                  )}
+                </p>
+              )}
+
+              <div className="loyalty-stats">
+                <div>
+                  <span>المكافآت الجاهزة</span>
+                  <strong dir="ltr">{detail.customer.rewards}</strong>
+                  <small>تُستخدم في فاتورة واحدة</small>
+                </div>
+                <div>
+                  <span>إجمالي الأختام</span>
+                  <strong dir="ltr">{detail.customer.lifetimeStamps}</strong>
+                  <small>منذ إصدار البطاقة</small>
+                </div>
+                <div>
+                  <span>إجمالي إنفاقه</span>
+                  <strong dir="ltr">
+                    {money(
+                      detail.customer.lifetimeSpendMinor,
+                      detail.currency.symbol,
+                      detail.currency.decimals,
+                    )}
+                  </strong>
+                  <small>{detail.customer.lastVisitAt ? 'آخر زيارة' : 'لا زيارة بعد'}</small>
+                </div>
+              </div>
+
+              {canManage && (
+                <div className="head-actions">
+                  <button
+                    className="quiet tiny-btn"
+                    type="button"
+                    onClick={() => void toggleStatus()}
+                    disabled={busy === 'status'}
+                  >
+                    {detail.customer.status === 'active' ? 'إيقاف البطاقة' : 'تفعيل البطاقة'}
+                  </button>
+                </div>
+              )}
+
+              {detail.canAdjust && (
+                <form className="loyalty-adjust" onSubmit={adjustCard}>
+                  <p className="eyebrow">تعديل يدوي موثّق</p>
+                  <div className="form-grid">
+                    <label>
+                      الأختام (+ أو −)
+                      <input
+                        dir="ltr"
+                        type="number"
+                        step={1}
+                        value={adjust.stamps}
+                        placeholder="0"
+                        onChange={(event) => setAdjust({ ...adjust, stamps: event.target.value })}
+                      />
+                    </label>
+                    <label>
+                      المكافآت (+ أو −)
+                      <input
+                        dir="ltr"
+                        type="number"
+                        step={1}
+                        value={adjust.rewards}
+                        placeholder="0"
+                        onChange={(event) => setAdjust({ ...adjust, rewards: event.target.value })}
+                      />
+                    </label>
+                    <label className="wide">
+                      السبب
+                      <input
+                        value={adjust.note}
+                        maxLength={160}
+                        required
+                        placeholder="مثال: تعويض عن حجز لم يُسجَّل"
+                        onChange={(event) => setAdjust({ ...adjust, note: event.target.value })}
+                      />
+                    </label>
+                  </div>
+                  <div className="form-actions">
+                    <button className="primary" disabled={busy === 'adjust'}>
+                      {busy === 'adjust' ? 'جارٍ التسجيل…' : 'تسجيل التعديل'}
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              <div className="section-head" style={{ marginTop: 16 }}>
+                <h4>كشف البطاقة</h4>
+                <span className="pill">{detail.ledger.length}</span>
+              </div>
+              {detail.ledger.length === 0 ? (
+                <p className="muted tiny">لا حركات بعد.</p>
+              ) : (
+                <div className="table-wrap">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>التاريخ</th>
+                        <th>الحركة</th>
+                        <th>الأختام</th>
+                        <th>المكافآت</th>
+                        <th>القيمة</th>
+                        <th>المرجع</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {detail.ledger.map((entry) => (
+                        <tr key={entry.id}>
+                          <td className="cell-muted">{formatStamp(entry.createdAt)}</td>
+                          <td>{KIND_AR[entry.kind] ?? entry.kind}</td>
+                          <td dir="ltr">{entry.stampsAfter}</td>
+                          <td dir="ltr">{entry.rewardsAfter}</td>
+                          <td dir="ltr">
+                            {entry.valueMinor > 0
+                              ? money(
+                                  entry.valueMinor,
+                                  detail.currency.symbol,
+                                  detail.currency.decimals,
+                                )
+                              : '—'}
+                          </td>
+                          <td className="cell-muted">
+                            {entry.bookingCode ?? entry.receiptNumber ?? entry.note ?? '—'}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </>
+          )}
+        </section>
+      </div>
+    </div>
+  )
+}

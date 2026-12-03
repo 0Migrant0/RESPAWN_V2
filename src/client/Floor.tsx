@@ -1,0 +1,553 @@
+import { useEffect, useState } from 'react'
+import type {
+  BookingStatus,
+  Floor as FloorData,
+  FloorDevice,
+  SessionAttention,
+  TableView,
+} from '../shared/types'
+import { CustomerCardField } from './CustomerCardField'
+import { api, errorText, formatTime, money, ZONE_AR } from './lib'
+
+function elapsed(fromIso: string, now: number) {
+  const total = Math.max(0, Math.floor((now - new Date(fromIso).getTime()) / 1000))
+  const hours = String(Math.floor(total / 3600)).padStart(2, '0')
+  const minutes = String(Math.floor((total % 3600) / 60)).padStart(2, '0')
+  return `${hours}:${minutes}`
+}
+
+const BOOKING_AR: Record<BookingStatus, string> = {
+  pending: 'بانتظار التأكيد',
+  confirmed: 'مؤكد',
+  seated: 'جالس',
+  completed: 'مكتمل',
+  cancelled: 'ملغى',
+  no_show: 'لم يحضر',
+}
+
+const DEVICE_STATUS_AR: Record<FloorDevice['status'], string> = {
+  available: 'متاح',
+  maintenance: 'صيانة',
+  retired: 'خارج الخدمة',
+}
+
+const ATTENTION_AR: Record<SessionAttention, string> = {
+  due: 'ينتهي خلال ١٥ دقيقة',
+  overdue: 'تجاوز الموعد المتوقع',
+  closing: 'بقيت بعد وقت الإغلاق',
+  overtime: 'تجاوزت الحد الأقصى',
+}
+
+const timeShort = (iso: string) => formatTime(iso)
+
+function StartModal({
+  devices,
+  tables,
+  presetDeviceIds,
+  presetTableId,
+  symbol,
+  decimals,
+  onClose,
+  onStarted,
+}: {
+  devices: FloorDevice[]
+  tables: { id: string; name: string }[]
+  presetDeviceIds?: string[]
+  presetTableId?: string
+  symbol: string
+  decimals: number
+  onClose: () => void
+  onStarted: (id: string) => void
+}) {
+  const tableMode = Boolean(presetTableId)
+  const table = tables.find((entry) => entry.id === presetTableId)
+  const available = devices.filter((device) => device.status === 'available' && !device.session)
+  const [selected, setSelected] = useState<string[]>(() => {
+    const wanted = new Set(presetDeviceIds ?? [])
+    return available.filter((device) => wanted.has(device.id)).map((device) => device.id)
+  })
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const [plannedMinutes, setPlannedMinutes] = useState('')
+  const [loyaltyCode, setLoyaltyCode] = useState('')
+  const [loyaltyEnabled, setLoyaltyEnabled] = useState(false)
+  // A table session is for order items alone; devices always start their own sessions.
+  const canStart = tableMode || selected.length > 0
+
+  // The card field only exists when the owner runs the program.
+  useEffect(() => {
+    let live = true
+    api<{ program: { enabled: boolean } }>('/api/loyalty/status')
+      .then((result) => live && setLoyaltyEnabled(result.program.enabled))
+      .catch(() => live && setLoyaltyEnabled(false))
+    return () => {
+      live = false
+    }
+  }, [])
+
+  async function start() {
+    setBusy(true)
+    setError('')
+    try {
+      const result = await api<{ session: { id: string } }>('/api/sessions', {
+        method: 'POST',
+        body: JSON.stringify({
+          ...(tableMode
+            ? { tableId: presetTableId, deviceIds: [] }
+            : {
+                deviceIds: selected,
+                plannedMinutes: plannedMinutes ? Number(plannedMinutes) : null,
+              }),
+          ...(loyaltyCode.trim() ? { loyaltyCode: loyaltyCode.trim() } : {}),
+        }),
+      })
+      onStarted(result.session.id)
+    } catch (e) {
+      setError(errorText(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="بدء جلسة">
+      <div className="modal">
+        <div className="section-head">
+          <div>
+            <h3>{tableMode ? `بدء جلسة — ${table?.name ?? 'طاولة'}` : 'بدء جلسة أجهزة'}</h3>
+            <p className="muted tiny">
+              {tableMode
+                ? 'جلسة الطاولة تخزّن الأصناف. أضف الأصناف بعد البدء ثم تُصدر الفاتورة.'
+                : 'اختر جهازًا أو أكثر. كل جهاز له جلسته وطلبيته.'}
+            </p>
+          </div>
+          <button className="quiet tiny-btn" onClick={onClose} disabled={busy}>إغلاق</button>
+        </div>
+        {!tableMode &&
+          (available.length ? (
+            <div className="device-picker">
+              {available.map((device) => {
+                const checked = selected.includes(device.id)
+                return (
+                  <label key={device.id} className={checked ? 'pick checked' : 'pick'}>
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() =>
+                        setSelected((current) =>
+                          checked ? current.filter((id) => id !== device.id) : [...current, device.id],
+                        )
+                      }
+                    />
+                    <span>
+                      <strong dir="ltr">{device.label}</strong>
+                      <small>{device.typeCode} · {money(device.hourlyRateMinor, symbol, decimals)}/h</small>
+                    </span>
+                  </label>
+                )
+              })}
+            </div>
+          ) : (
+            <p className="muted tiny">لا أجهزة متاحة الآن — كل الأجهزة مشغولة أو في الصيانة.</p>
+          ))}
+        {!tableMode && (
+          <label className="start-duration">
+            <span>موعد الانتهاء (اختياري)</span>
+            <select
+              className="select"
+              value={plannedMinutes}
+              onChange={(e) => setPlannedMinutes(e.target.value)}
+            >
+              <option value="">بلا موعد — حتى يغلقها الموظف</option>
+              <option value="30">٣٠ دقيقة</option>
+              <option value="60">ساعة</option>
+              <option value="90">ساعة ونصف</option>
+              <option value="120">ساعتان</option>
+              <option value="180">٣ ساعات</option>
+            </select>
+          </label>
+        )}
+        {loyaltyEnabled && (
+          <CustomerCardField
+            value={loyaltyCode}
+            onChange={setLoyaltyCode}
+            hint="تُختم البطاقة مرة واحدة عند إغلاق الجلسة."
+          />
+        )}
+        {error && <p role="alert" className="error">{error}</p>}
+        <div className="form-actions">
+          <button className="quiet" onClick={onClose} disabled={busy}>إلغاء</button>
+          <button className="primary" onClick={() => void start()} disabled={busy || !canStart}>
+            {busy ? 'جارٍ البدء…' : tableMode ? 'بدء جلسة الطاولة' : 'بدء الجلسة'}
+          </button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+function DeviceCard({
+  device,
+  symbol,
+  decimals,
+  now,
+  onStart,
+  onOpenSession,
+}: {
+  device: FloorDevice
+  symbol: string
+  decimals: number
+  now: number
+  onStart: (id: string) => void
+  onOpenSession: (id: string) => void
+}) {
+  const live = device.session
+  const available = device.status === 'available'
+  return (
+    <article
+      className={[
+        'table-tile',
+        'device-card',
+        live ? 'live' : '',
+        available ? '' : 'inactive',
+      ]
+        .filter(Boolean)
+        .join(' ')}
+    >
+      <header>
+        <div>
+          <strong dir="ltr">{device.label}</strong>
+          <small>{device.typeCode}</small>
+        </div>
+        <span className={live ? (live.attention ? 'pill warn' : 'pill on') : available ? 'pill' : 'pill warn'}>
+          {live ? (live.attention ? ATTENTION_AR[live.attention] : 'جلسة جارية') : DEVICE_STATUS_AR[device.status]}
+        </span>
+      </header>
+
+      {live ? (
+        <div className="live-body">
+          <span className="clock small" dir="ltr">{elapsed(live.startedAt, now)}</span>
+          {live.attention && <span className="attention-text">{ATTENTION_AR[live.attention]}</span>}
+          <span className="muted tiny">
+            {live.staffName} · {live.devicesCount} أجهزة
+          </span>
+          <span className="live-total" dir="ltr">
+            {money(live.itemsTotalMinor, symbol, decimals)}
+          </span>
+          <button className="primary tiny-btn" onClick={() => onOpenSession(live.id)}>
+            فتح الجلسة
+          </button>
+        </div>
+      ) : (
+        <>
+          <div className="device-card-meta">
+            <span>{money(device.hourlyRateMinor, symbol, decimals)}/ساعة</span>
+          </div>
+          <button
+            className="quiet start-btn"
+            disabled={!available}
+            onClick={() => onStart(device.id)}
+          >
+            {available ? 'بدء جلسة' : 'غير متاح'}
+          </button>
+        </>
+      )}
+    </article>
+  )
+}
+
+function TableCard({
+  table,
+  symbol,
+  decimals,
+  now,
+  onStart,
+  onOpenSession,
+}: {
+  table: TableView
+  symbol: string
+  decimals: number
+  now: number
+  onStart: () => void
+  onOpenSession: (id: string) => void
+}) {
+  return (
+    <article
+      className={[
+        'table-tile',
+        table.session ? 'live' : '',
+        table.active ? '' : 'inactive',
+        !table.session && table.reservedNow ? 'reserved now' : '',
+        !table.session && !table.reservedNow && table.bookings.length ? 'reserved-soon' : '',
+      ]
+        .filter(Boolean)
+        .join(' ')}
+    >
+      <header>
+        <div>
+          <strong>{table.name}</strong>
+          <small>{table.seats} مقاعد</small>
+        </div>
+        {table.session ? (
+          <span className={table.session.attention ? 'pill warn' : 'pill on'}>
+            {table.session.attention ? ATTENTION_AR[table.session.attention] : 'جلسة جارية'}
+          </span>
+        ) : table.reservedNow ? (
+          <span className="pill warn">محجوز الآن</span>
+        ) : table.bookings.length ? (
+          <span className="pill warn" dir="rtl">
+            حجز {timeShort(table.bookings[0].startsAt)}
+          </span>
+        ) : (
+          <span className="pill">متاحة</span>
+        )}
+      </header>
+
+      {table.session ? (
+        <div className="live-body">
+          <span className="clock small" dir="ltr">{elapsed(table.session.startedAt, now)}</span>
+          {table.session.attention && (
+            <span className="attention-text">{ATTENTION_AR[table.session.attention]}</span>
+          )}
+          <span className="muted tiny">{table.session.staffName}</span>
+          <span className="live-total" dir="ltr">
+            {money(table.session.itemsTotalMinor, symbol, decimals)}
+          </span>
+          {table.reservedNow && (
+            <span className="booking-alert">حجز ينتظر الآن — راجع الحجوزات</span>
+          )}
+          <button className="primary tiny-btn" onClick={() => onOpenSession(table.session!.id)}>
+            فتح الجلسة
+          </button>
+        </div>
+      ) : (
+        <>
+          <p className="muted tiny">تخزّن الأصناف وتُصدر فاتورة بها.</p>
+          <button
+            className="quiet start-btn"
+            disabled={!table.active}
+            onClick={onStart}
+          >
+            بدء جلسة طاولة
+          </button>
+        </>
+      )}
+      {!table.active && !table.session && <span className="ribbon">مغلقة</span>}
+
+      {table.bookings.length > 0 && (
+        <div className="booking-strip">
+          {table.bookings.slice(0, 2).map((booking) => (
+            <div key={booking.id} className={booking.isNow ? 'booking-line now' : 'booking-line'}>
+              <span dir="ltr" className="booking-slot">
+                {timeShort(booking.startsAt)}–{timeShort(booking.endsAt)}
+              </span>
+              <strong>{booking.customerName}</strong>
+              <small>{BOOKING_AR[booking.status]}</small>
+              {booking.customerPhone && (
+                <a dir="ltr" href={`tel:${booking.customerPhone}`} className="booking-call">
+                  {booking.customerPhone}
+                </a>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+    </article>
+  )
+}
+
+export function FloorView({ onOpenSession }: { onOpenSession: (id: string) => void }) {
+  const [data, setData] = useState<FloorData | null>(null)
+  const [error, setError] = useState('')
+  const [starting, setStarting] = useState<{ deviceIds?: string[]; tableId?: string } | null>(null)
+  const [now, setNow] = useState(Date.now())
+
+  useEffect(() => {
+    let live = true
+    const refresh = () =>
+      api<FloorData>('/api/floor')
+        .then((result) => {
+          if (!live) return
+          setData(result)
+          setError('')
+        })
+        .catch((e) => live && setError(errorText(e)))
+    refresh()
+    const timer = setInterval(() => {
+      setNow(Date.now())
+      refresh()
+    }, 30_000)
+    return () => {
+      live = false
+      clearInterval(timer)
+    }
+  }, [])
+
+  if (error && !data) return <p role="alert" className="error">{error}</p>
+  if (!data) return <p className="muted">جارٍ تحميل الصالة…</p>
+
+  const devices = data.devices.filter((device) => device.status !== 'retired')
+  const tables = data.zones.reduce((total, zone) => total + zone.tables.length, 0)
+  const freeTables = data.zones
+    .flatMap((zone) => zone.tables)
+    .filter((table) => table.active && !table.session)
+    .map((table) => ({ id: table.id, name: table.name }))
+  const groups = new Map<string, FloorDevice[]>()
+  for (const device of devices) {
+    const list = groups.get(device.typeCode) ?? []
+    list.push(device)
+    groups.set(device.typeCode, list)
+  }
+  const attention = new Map<string, { id: string; label: string; reason: SessionAttention }>()
+  for (const device of devices) {
+    const session = device.session
+    if (session?.attention && !attention.has(session.id))
+      attention.set(session.id, { id: session.id, label: device.label, reason: session.attention })
+  }
+  for (const table of data.zones.flatMap((zone) => zone.tables)) {
+    const session = table.session
+    if (session?.attention && !attention.has(session.id))
+      attention.set(session.id, { id: session.id, label: table.name, reason: session.attention })
+  }
+  const attentionSessions = [...attention.values()]
+
+  return (
+    <div className="stack-lg">
+      {error && <p role="alert" className="error">{error}</p>}
+      <section className="hero">
+        <div>
+          <p className="eyebrow">المرحلة ٢ · Live floor</p>
+          <h2>خريطة الصالة</h2>
+          <p className="muted">ابدأ جلسة من أي جهاز، والطاولات للأصناف فقط.</p>
+        </div>
+        <div className="hero-badges">
+          <span className={data.liveCount ? 'pill on' : 'pill'}>{data.liveCount} جلسة جارية</span>
+          {data.bookings.todayCount > 0 && (
+            <span className="pill warn">{data.bookings.todayCount} حجز اليوم</span>
+          )}
+          {data.bookings.nextStartsAt && (
+            <span className="pill warn" dir="rtl">
+              التالي {timeShort(data.bookings.nextStartsAt)}
+            </span>
+          )}
+          <span className="pill">{devices.length} جهاز</span>
+          {tables > 0 && <span className="pill">{tables} طاولة</span>}
+        </div>
+      </section>
+
+      {attentionSessions.length > 0 && (
+        <section className="card attention-panel">
+          <div className="section-head">
+            <div>
+              <h3>جلسات تحتاج انتباه</h3>
+              <p className="muted tiny">
+                راجعها قبل أن تتراكم. لا تُغلق تلقائيًا حتى تبقى الفاتورة صحيحة.
+              </p>
+            </div>
+            <span className="pill warn">{attentionSessions.length}</span>
+          </div>
+          <div className="attention-list">
+            {attentionSessions.map((entry) => (
+              <button
+                key={entry.id}
+                type="button"
+                className="attention-item"
+                onClick={() => onOpenSession(entry.id)}
+              >
+                <span>
+                  <strong>{entry.label}</strong>
+                  <small>{ATTENTION_AR[entry.reason]}</small>
+                </span>
+                <span>فتح الجلسة ←</span>
+              </button>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {devices.length === 0 ? (
+        <section className="card empty">
+          <h3>لا أجهزة بعد</h3>
+          <p className="muted">أضف الأجهزة من شاشة «الأجهزة» لتظهر هنا ويبدأ العمل.</p>
+        </section>
+      ) : (
+        [...groups.entries()].map(([typeCode, list]) => (
+          <section key={typeCode} className="zone">
+            <div className="zone-head">
+              <h3 dir="ltr">{typeCode}</h3>
+              <span className="muted tiny">{list.length} جهاز</span>
+            </div>
+            <div className="floor-grid">
+              {list.map((device) => (
+                <DeviceCard
+                  key={device.id}
+                  device={device}
+                  symbol={data.currencySymbol}
+                  decimals={data.currencyDecimals}
+                  now={now}
+                  onStart={(deviceId) => setStarting({ deviceIds: [deviceId] })}
+                  onOpenSession={onOpenSession}
+                />
+              ))}
+            </div>
+          </section>
+        ))
+      )}
+
+      {tables > 0 && (
+        <div className="stack-lg">
+          <div className="section-head">
+            <div>
+              <h3>الطاولات</h3>
+              <p className="muted tiny">للأصناف فقط — لا تُربط بأجهزة.</p>
+            </div>
+          </div>
+          {data.zones.map((zone) => (
+            <section key={zone.zone} className="zone">
+              <div className="zone-head">
+                <h3>{ZONE_AR[zone.zone] || zone.zone}</h3>
+                <span className="muted tiny">{zone.tables.length} طاولة</span>
+              </div>
+              <div className="floor-grid">
+                {zone.tables.map((table) => (
+                  <TableCard
+                    key={table.id}
+                    table={table}
+                    symbol={data.currencySymbol}
+                    decimals={data.currencyDecimals}
+                    now={now}
+                    onStart={() => setStarting({ tableId: table.id })}
+                    onOpenSession={onOpenSession}
+                  />
+                ))}
+              </div>
+            </section>
+          ))}
+        </div>
+      )}
+
+      <section className="card legend">
+        <span><i className="dot on" /> جلسة جارية</span>
+        <span><i className="dot free" /> متاح</span>
+        <span><i className="dot warn" /> صيانة</span>
+        <span><i className="dot off" /> خارج الخدمة</span>
+      </section>
+
+      {starting && (
+        <StartModal
+          devices={data.devices}
+          tables={freeTables}
+          presetDeviceIds={starting.deviceIds}
+          presetTableId={starting.tableId}
+          symbol={data.currencySymbol}
+          decimals={data.currencyDecimals}
+          onClose={() => setStarting(null)}
+          onStarted={(id) => {
+            setStarting(null)
+            onOpenSession(id)
+          }}
+        />
+      )}
+    </div>
+  )
+}
