@@ -21,6 +21,7 @@ import {
   ensureSchema,
   getSettings,
   publicStaff,
+  writeAudit,
   type StaffRow,
 } from './db'
 import { fail, nowIso, type AppContext, type Fail } from './context'
@@ -245,19 +246,15 @@ export function createApp() {
         return fail(c, 409, 'setup_done', 'This portal already has an owner.')
       ownerId = id
     }
-    await c.env.DB.prepare(
-      `INSERT INTO audit_log
-         (id, actor_id, actor_role, action, entity_type, entity_id, after_json, created_at)
-       VALUES (?, ?, 'superadmin', 'staff.setup', 'staff', ?, ?, ?)`,
-    )
-      .bind(
-        crypto.randomUUID(),
-        ownerId,
-        ownerId,
-        JSON.stringify({ fullName, email, role: 'superadmin' }),
-        now,
-      )
-      .run()
+    await writeAudit(c.env.DB, {
+      actorId: ownerId,
+      actorRole: 'superadmin',
+      actorName: fullName,
+      action: 'staff.setup',
+      entityType: 'staff',
+      entityId: ownerId,
+      after: { fullName, email, role: 'superadmin' },
+    })
 
     const token = await startSession(c, ownerId, await ensureDeviceId(c))
     cookieFor(c, token)
@@ -346,13 +343,14 @@ export function createApp() {
     )
       .bind(nowIso(), nowIso(), row.id)
       .run()
-    await c.env.DB.prepare(
-      `INSERT INTO audit_log
-         (id, actor_id, actor_role, action, entity_type, entity_id, created_at)
-       VALUES (?, ?, ?, 'auth.login', 'staff', ?, ?)`,
-    )
-      .bind(crypto.randomUUID(), row.id, row.role, row.id, nowIso())
-      .run()
+    await writeAudit(c.env.DB, {
+      actorId: row.id,
+      actorRole: row.role,
+      actorName: row.full_name,
+      action: 'auth.login',
+      entityType: 'staff',
+      entityId: row.id,
+    })
 
     const token = await startSession(c, row.id, await ensureDeviceId(c))
     cookieFor(c, token)

@@ -3,6 +3,7 @@
 // the device-cookie signing key stay out of the file on purpose.
 import type { Hono } from 'hono'
 import { fail, nowIso, type AppContext } from './context'
+import { auditStatement } from './db'
 import {
   readCookie,
   sessionCookieName,
@@ -224,16 +225,17 @@ export function registerBackup(app: Hono<AppContext>) {
     }
 
     statements.push(
-      c.env.DB.prepare(
-        `INSERT INTO audit_log
-           (id, actor_id, actor_role, action, entity_type, entity_id, after_json, created_at)
-         VALUES (?, ?, 'superadmin', 'backup.restore', 'settings', 'default', ?, ?)`,
-      ).bind(
-        crypto.randomUUID(),
-        staff.id,
-        JSON.stringify({ rows: totalRows, exportedAt: data.exportedAt ?? null }),
-        now,
-      ),
+      (
+        await auditStatement(c.env.DB, {
+          actorId: staff.id,
+          actorRole: 'superadmin',
+          actorName: staff.full_name,
+          action: 'backup.restore',
+          entityType: 'settings',
+          entityId: 'default',
+          after: { rows: totalRows, exportedAt: data.exportedAt ?? null },
+        })
+      ).statement,
     )
 
     try {

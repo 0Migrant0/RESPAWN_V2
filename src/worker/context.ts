@@ -1,6 +1,6 @@
 import type { Context } from 'hono'
 import type { Env } from './auth'
-import type { StaffRow } from './db'
+import { writeAudit, type StaffRow } from './db'
 
 export type AppContext = {
   Bindings: Env
@@ -27,23 +27,16 @@ export async function audit(
   after: unknown,
 ) {
   const staff = c.get('staff')
-  await c.env.DB.prepare(
-    `INSERT INTO audit_log
-       (id, actor_id, actor_role, action, entity_type, entity_id, before_json, after_json, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-  )
-    .bind(
-      crypto.randomUUID(),
-      staff.id,
-      staff.role,
-      action,
-      entityType,
-      entityId,
-      before ? JSON.stringify(before) : null,
-      after ? JSON.stringify(after) : null,
-      nowIso(),
-    )
-    .run()
+  await writeAudit(c.env.DB, {
+    actorId: staff.id,
+    actorRole: staff.role,
+    actorName: staff.full_name,
+    action,
+    entityType,
+    entityId,
+    before,
+    after,
+  })
 }
 
 /** Admins and the superadmin manage the floor and settings; employees read it. */

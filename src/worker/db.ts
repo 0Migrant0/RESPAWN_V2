@@ -35,6 +35,91 @@ async function tableColumns(db: D1Database, table: string): Promise<Set<string>>
 }
 
 /**
+ * The audit trail of the older build declared `actor_name`, `entity` and
+ * `summary` as required columns, and a database it created keeps them, so an
+ * insert naming only this build's columns fails on NOT NULL. Each write fills
+ * whichever of those columns the table actually has: the shape is read once per
+ * database and remembered, which keeps a fresh database on the plain statement.
+ */
+const auditColumnCache = new WeakMap<D1Database, Promise<Set<string>>>()
+
+function auditColumns(db: D1Database): Promise<Set<string>> {
+  let pending = auditColumnCache.get(db)
+  if (!pending) {
+    pending = tableColumns(db, 'audit_log')
+    auditColumnCache.set(db, pending)
+  }
+  return pending
+}
+
+export type AuditEntry = {
+  actorId: string
+  actorRole: string
+  actorName: string
+  action: string
+  entityType: string
+  entityId: string
+  before?: unknown
+  after?: unknown
+}
+
+/** The audit insert for this database, ready to run or to add to a batch. */
+export async function auditStatement(
+  db: D1Database,
+  entry: AuditEntry,
+): Promise<{ statement: D1PreparedStatement; id: string }> {
+  const id = crypto.randomUUID()
+  const columns = [
+    'id',
+    'actor_id',
+    'actor_role',
+    'action',
+    'entity_type',
+    'entity_id',
+    'before_json',
+    'after_json',
+    'created_at',
+  ]
+  const values: unknown[] = [
+    id,
+    entry.actorId,
+    entry.actorRole,
+    entry.action,
+    entry.entityType,
+    entry.entityId,
+    entry.before ? JSON.stringify(entry.before) : null,
+    entry.after ? JSON.stringify(entry.after) : null,
+    new Date().toISOString(),
+  ]
+  const present = await auditColumns(db)
+  if (present.has('actor_name')) {
+    columns.push('actor_name')
+    values.push(entry.actorName)
+  }
+  if (present.has('entity')) {
+    columns.push('entity')
+    values.push(entry.entityType)
+  }
+  if (present.has('summary')) {
+    columns.push('summary')
+    values.push(entry.action)
+  }
+  const statement = db
+    .prepare(
+      `INSERT INTO audit_log (${columns.join(', ')})
+       VALUES (${columns.map(() => '?').join(', ')})`,
+    )
+    .bind(...values)
+  return { statement, id }
+}
+
+export async function writeAudit(db: D1Database, entry: AuditEntry): Promise<string> {
+  const { statement, id } = await auditStatement(db, entry)
+  await statement.run()
+  return id
+}
+
+/**
  * A database built by an older build keeps the same table names but narrower
  * ones: `CREATE TABLE IF NOT EXISTS` leaves them alone, and the indexes that
  * follow then name columns those tables never had. So before the base schema
