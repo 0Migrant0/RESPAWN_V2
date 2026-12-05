@@ -81,6 +81,21 @@ export async function legacyInsert(
     .bind(...bound)
 }
 
+/**
+ * The orders an older build wrote kept `Date.now()` in `created_at`, while this
+ * build writes an ISO string. Read through this expression both shapes become
+ * the ISO string, so they sort chronologically and print as a real date, and
+ * the stored rows are left as they are. A milliseconds value has 13 digits and
+ * a seconds one 10, which is how the two are told apart from a date.
+ */
+export function isoStampSql(column: string): string {
+  return `CASE WHEN ${column} NOT GLOB '*[^0-9]*' AND length(${column}) >= 12
+            THEN strftime('%Y-%m-%dT%H:%M:%fZ', CAST(${column} AS REAL) / 1000, 'unixepoch')
+          WHEN ${column} NOT GLOB '*[^0-9]*' AND length(${column}) >= 9
+            THEN strftime('%Y-%m-%dT%H:%M:%fZ', CAST(${column} AS REAL), 'unixepoch')
+          ELSE ${column} END`
+}
+
 export type AuditEntry = {
   actorId: string
   actorRole: string

@@ -3,7 +3,7 @@
 // settle it, which writes the payment and a printable receipt in one batch.
 import type { Hono } from 'hono'
 import { canManage, fail, nowIso, audit, type AppContext } from './context'
-import { getSettings, legacyInsert, type SettingsRow, type StaffRow } from './db'
+import { getSettings, isoStampSql, legacyInsert, type SettingsRow, type StaffRow } from './db'
 import { isPaymentMethod, localDate, nextReceiptNumber } from './billing'
 import { evaluateOrderCoupon, loadCouponByCode, type CouponRow } from './coupons'
 import { requireApproval } from './approval'
@@ -46,7 +46,8 @@ const MAX_PRICE_MINOR = 100_000_000
 async function loadOrder(db: D1Database, id: string): Promise<OrderRow | null> {
   return db
     .prepare(
-      `SELECT o.id, o.kind, o.status, o.table_id, o.created_at, o.settled_at,
+      `SELECT o.id, o.kind, o.status, o.table_id,
+              ${isoStampSql('o.created_at')} AS created_at, o.settled_at,
               o.subtotal_minor, o.order_discount_minor, o.tax_minor, o.total_minor,
               o.paid_minor, ct.name AS table_name, s.full_name AS created_by_name
          FROM orders o
@@ -168,14 +169,15 @@ async function board(db: D1Database, staff: StaffRow, settings: SettingsRow) {
   const [openOrders, items, recent, menu, tables, settledCount] = await Promise.all([
     db
       .prepare(
-        `SELECT o.id, o.kind, o.status, o.table_id, o.created_at, o.settled_at,
+        `SELECT o.id, o.kind, o.status, o.table_id,
+                ${isoStampSql('o.created_at')} AS created_at, o.settled_at,
                 o.subtotal_minor, o.order_discount_minor, o.tax_minor, o.total_minor,
                 o.paid_minor, ct.name AS table_name, s.full_name AS created_by_name
            FROM orders o
            LEFT JOIN cafe_tables ct ON ct.id = o.table_id
            JOIN staff s ON s.id = o.created_by
           WHERE o.kind IN ('counter','takeaway') AND o.status = 'open'
-          ORDER BY o.created_at`,
+          ORDER BY created_at`,
       )
       .all<OrderRow>(),
     db
