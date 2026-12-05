@@ -1,6 +1,6 @@
 import type { Hono } from 'hono'
 import { canManage, fail, nowIso, audit, type AppContext } from './context'
-import { getSettings } from './db'
+import { getSettings, legacyInsert } from './db'
 import { requireApproval } from './approval'
 import { sessionAttention } from './sessionAttention'
 import {
@@ -227,11 +227,19 @@ export function registerStage2(app: Hono<AppContext>) {
         now,
         now,
       ),
-      c.env.DB.prepare(
-        `INSERT INTO orders
-           (id, session_id, table_id, kind, status, created_by, created_at, updated_at)
-         VALUES (?, ?, ?, 'session', 'open', ?, ?, ?)`,
-      ).bind(orderId, sessionId, tableId, staff.id, now, now),
+      // The live orders table is the older build's, whose table label and
+      // staff name columns are required and never written here.
+      await legacyInsert(
+        c.env.DB,
+        'orders',
+        ['id', 'session_id', 'table_id', 'kind', 'status', 'created_by', 'created_at', 'updated_at'],
+        [orderId, sessionId, tableId, 'session', 'open', staff.id, now, now],
+        {
+          table_label: table?.name ?? '',
+          staff_id: staff.id,
+          staff_name: staff.full_name,
+        },
+      ),
     ]
     for (const deviceId of deviceIds)
       statements.push(
@@ -245,8 +253,13 @@ export function registerStage2(app: Hono<AppContext>) {
       )
     try {
       await c.env.DB.batch(statements)
-    } catch {
-      return fail(c, 409, 'session_open', 'This table or device is already in a live session.')
+    } catch (error) {
+      // Only a second live session is the guest's problem; anything else is
+      // this server's, and saying otherwise hides the cause.
+      if (/UNIQUE constraint/i.test(String(error)))
+        return fail(c, 409, 'session_open', 'This table or device is already in a live session.')
+      console.error('session start failed', error)
+      return fail(c, 500, 'server', 'The session could not be started. Please try again.')
     }
     await audit(c, 'session.start', 'play_sessions', sessionId, null, {
       tableId,

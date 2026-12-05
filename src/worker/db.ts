@@ -34,22 +34,51 @@ async function tableColumns(db: D1Database, table: string): Promise<Set<string>>
   return new Set((rows.results ?? []).map((row) => row.name))
 }
 
-/**
- * The audit trail of the older build declared `actor_name`, `entity` and
- * `summary` as required columns, and a database it created keeps them, so an
- * insert naming only this build's columns fails on NOT NULL. Each write fills
- * whichever of those columns the table actually has: the shape is read once per
- * database and remembered, which keeps a fresh database on the plain statement.
- */
-const auditColumnCache = new WeakMap<D1Database, Promise<Set<string>>>()
+/** A table's column names, read once per database and remembered. */
+const columnCache = new WeakMap<D1Database, Map<string, Promise<Set<string>>>>()
 
-function auditColumns(db: D1Database): Promise<Set<string>> {
-  let pending = auditColumnCache.get(db)
+export function tableShape(db: D1Database, table: string): Promise<Set<string>> {
+  let tables = columnCache.get(db)
+  if (!tables) {
+    tables = new Map()
+    columnCache.set(db, tables)
+  }
+  let pending = tables.get(table)
   if (!pending) {
-    pending = tableColumns(db, 'audit_log')
-    auditColumnCache.set(db, pending)
+    pending = tableColumns(db, table)
+    tables.set(table, pending)
   }
   return pending
+}
+
+/**
+ * An insert that also fills the required columns an older build declared and
+ * this build never writes. Those columns are NOT NULL without a default, so an
+ * insert naming only this build's columns fails on them; the older table keeps
+ * its rows, so they are filled here instead. A column the table does not have
+ * is left out, which keeps a fresh database on the plain statement.
+ */
+export async function legacyInsert(
+  db: D1Database,
+  table: string,
+  columns: string[],
+  values: unknown[],
+  legacy: Record<string, unknown>,
+): Promise<D1PreparedStatement> {
+  const present = await tableShape(db, table)
+  const names = [...columns]
+  const bound = [...values]
+  for (const [name, value] of Object.entries(legacy)) {
+    if (!present.has(name)) continue
+    names.push(name)
+    bound.push(value)
+  }
+  return db
+    .prepare(
+      `INSERT INTO ${table} (${names.join(', ')})
+       VALUES (${names.map(() => '?').join(', ')})`,
+    )
+    .bind(...bound)
 }
 
 export type AuditEntry = {
@@ -91,7 +120,7 @@ export async function auditStatement(
     entry.after ? JSON.stringify(entry.after) : null,
     new Date().toISOString(),
   ]
-  const present = await auditColumns(db)
+  const present = await tableShape(db, 'audit_log')
   if (present.has('actor_name')) {
     columns.push('actor_name')
     values.push(entry.actorName)

@@ -3,7 +3,7 @@
 // settle it, which writes the payment and a printable receipt in one batch.
 import type { Hono } from 'hono'
 import { canManage, fail, nowIso, audit, type AppContext } from './context'
-import { getSettings, type SettingsRow, type StaffRow } from './db'
+import { getSettings, legacyInsert, type SettingsRow, type StaffRow } from './db'
 import { isPaymentMethod, localDate, nextReceiptNumber } from './billing'
 import { evaluateOrderCoupon, loadCouponByCode, type CouponRow } from './coupons'
 import { requireApproval } from './approval'
@@ -314,13 +314,15 @@ export function registerOrders(app: Hono<AppContext>) {
     const kind: OrderKind = KINDS.includes(body?.kind) ? body.kind : 'counter'
     const tableId = typeof body?.tableId === 'string' && body.tableId ? body.tableId : null
 
+    let tableLabel = ''
     if (kind === 'counter' && tableId) {
       const table = await c.env.DB.prepare(
-        'SELECT id FROM cafe_tables WHERE id = ? AND deleted_at IS NULL AND active = 1',
+        'SELECT id, name FROM cafe_tables WHERE id = ? AND deleted_at IS NULL AND active = 1',
       )
         .bind(tableId)
-        .first<{ id: string }>()
+        .first<{ id: string; name: string }>()
       if (!table) return fail(c, 404, 'table', 'Table not found or inactive.')
+      tableLabel = table.name
       const live = await c.env.DB.prepare(
         `SELECT id FROM play_sessions WHERE table_id = ? AND status = 'open'`,
       )
@@ -337,12 +339,16 @@ export function registerOrders(app: Hono<AppContext>) {
 
     const id = crypto.randomUUID()
     const now = nowIso()
-    await c.env.DB.prepare(
-      `INSERT INTO orders (id, table_id, kind, status, created_by, created_at, updated_at)
-       VALUES (?, ?, ?, 'open', ?, ?, ?)`,
+    // The live orders table is the older build's, whose table label and staff
+    // name columns are required and never written here.
+    const statement = await legacyInsert(
+      c.env.DB,
+      'orders',
+      ['id', 'table_id', 'kind', 'status', 'created_by', 'created_at', 'updated_at'],
+      [id, kind === 'counter' ? tableId : null, kind, 'open', staff.id, now, now],
+      { table_label: tableLabel, staff_id: staff.id, staff_name: staff.full_name },
     )
-      .bind(id, kind === 'counter' ? tableId : null, kind, staff.id, now, now)
-      .run()
+    await statement.run()
     await audit(c, 'order.create', 'orders', id, null, { kind, tableId })
     return c.json({ id, board: await board(c.env.DB, staff, settings) }, 201)
   })

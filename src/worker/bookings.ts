@@ -1,6 +1,6 @@
 import type { Hono } from 'hono'
 import { fail, nowIso, audit, type AppContext } from './context'
-import { getSettings, type SettingsRow } from './db'
+import { getSettings, legacyInsert, type SettingsRow } from './db'
 import { localDate } from './billing'
 import {
   loadCustomerByCode,
@@ -381,29 +381,47 @@ export function registerStage4(app: Hono<AppContext>) {
         return fail(c, 409, 'loyalty_blocked', 'This loyalty card is blocked.')
     }
 
+    // The live bookings table is the older build's, whose resource and staff
+    // name columns are required and never written here.
     const statements = [
-      c.env.DB.prepare(
-        `INSERT INTO bookings
-           (id, code, customer_name, customer_phone, table_id, starts_at, ends_at, status,
-            source, expected_guests, notes, created_by, created_at, updated_at,
-            loyalty_customer_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      ).bind(
-        id,
-        code,
-        customerName,
-        customerPhone || null,
-        tableId,
-        startIso,
-        endIso,
-        status,
-        source,
-        expectedGuests,
-        notes || null,
-        staff.id,
-        now,
-        now,
-        card?.id ?? null,
+      await legacyInsert(
+        c.env.DB,
+        'bookings',
+        [
+          'id',
+          'code',
+          'customer_name',
+          'customer_phone',
+          'table_id',
+          'starts_at',
+          'ends_at',
+          'status',
+          'source',
+          'expected_guests',
+          'notes',
+          'created_by',
+          'created_at',
+          'updated_at',
+          'loyalty_customer_id',
+        ],
+        [
+          id,
+          code,
+          customerName,
+          customerPhone || null,
+          tableId,
+          startIso,
+          endIso,
+          status,
+          source,
+          expectedGuests,
+          notes || null,
+          staff.id,
+          now,
+          now,
+          card?.id ?? null,
+        ],
+        { resource_id: tableId ?? '', staff_id: staff.id, staff_name: staff.full_name },
       ),
     ]
     const rates = new Map(available.map((device) => [device.id, device.hourly_rate_minor]))
