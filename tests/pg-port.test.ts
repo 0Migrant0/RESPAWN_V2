@@ -386,10 +386,15 @@ describe('portal on Postgres', () => {
     expect(quoteBody.quote.totalMinor).toBe(quoteBody.quote.timeMinor - 1_500)
     expect(quoteBody.coupon?.code).toBe('SESSION10')
 
+    // The open session screen shows the same coupon and amount as the checkout.
     const detail = await call(`/api/sessions/${sessionId}`, { token })
-    expect(((await detail.json()) as { coupon: { code: string } | null }).coupon?.code).toBe(
-      'SESSION10',
-    )
+    const detailBody = (await detail.json()) as {
+      coupon: { code: string; amountMinor: number } | null
+      totals: { discountMinor: number }
+    }
+    expect(detailBody.coupon?.code).toBe('SESSION10')
+    expect(detailBody.coupon?.amountMinor).toBe(1_500)
+    expect(detailBody.totals.discountMinor).toBe(1_500)
 
     // An order coupon has nothing to discount here.
     await call('/api/coupons', {
@@ -421,6 +426,8 @@ describe('portal on Postgres', () => {
 
     const removed = await call(`/api/sessions/${sessionId}/coupon`, { method: 'DELETE', token })
     expect(removed.status).toBe(200)
+    const afterRemove = await call(`/api/sessions/${sessionId}`, { token })
+    expect(((await afterRemove.json()) as { coupon: unknown }).coupon).toBeNull()
     const requoted = await call(`/api/sessions/${sessionId}/quote`, {
       method: 'POST',
       token,

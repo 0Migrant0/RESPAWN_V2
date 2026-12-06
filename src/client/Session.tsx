@@ -139,6 +139,20 @@ export function SessionView({
     }
   }
 
+  async function removeCoupon() {
+    if (!confirm(`إزالة كوبون «${detail?.coupon?.code ?? ''}» من الجلسة؟`)) return
+    setBusy(true)
+    setError('')
+    try {
+      await api(`/api/sessions/${sessionId}/coupon`, { method: 'DELETE' })
+      await load()
+    } catch (e) {
+      setError(errorText(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
   async function voidItem(id: string, name: string) {
     if (!confirm(`إلغاء الصنف «${name}»؟`)) return
     const reason = prompt('سبب الإلغاء (اختياري):') || ''
@@ -215,6 +229,34 @@ export function SessionView({
         <p className={`attention-banner ${session.attention}`} role="alert">
           <strong>تنبيه:</strong> {ATTENTION_AR[session.attention]}
         </p>
+      )}
+
+      {/* The coupon is visible here, not only at checkout, so the desk can see
+          what is already coming off the visit and take it back if it is wrong. */}
+      {isOpen && detail.coupon && (
+        <section className="card coupon-session">
+          <div className="section-head">
+            <div>
+              <h3>كوبون الجلسة</h3>
+              <p className="muted tiny">
+                يخصم من هذه الجلسة ويُحسب نهائيًا عند إغلاقها، فالمبلغ يتغيّر إن تغيّر
+                وقت اللعب أو الأصناف.
+              </p>
+            </div>
+            <span className="pill on">مطبّق</span>
+          </div>
+          <div className="coupon-applied">
+            <span className="coupon-code" dir="ltr">{detail.coupon.code}</span>
+            <span className="muted tiny">الخصم {fmt(detail.coupon.amountMinor)}</span>
+            <button
+              className="quiet tiny-btn danger"
+              disabled={busy}
+              onClick={() => void removeCoupon()}
+            >
+              إزالة الكوبون
+            </button>
+          </div>
+        </section>
       )}
 
       <div className="session-grid">
@@ -336,7 +378,10 @@ export function SessionView({
           <div className="totals">
             <div><span>الوقت</span><strong dir="ltr">{fmt(totals.timeMinor)}</strong></div>
             <div><span>الأصناف</span><strong dir="ltr">{fmt(totals.itemsMinor)}</strong></div>
-            <div><span>الخصم</span><strong dir="ltr">{fmt(totals.discountMinor)}</strong></div>
+            <div>
+              <span>{detail.coupon ? `الخصم · ${detail.coupon.code}` : 'الخصم'}</span>
+              <strong dir="ltr">{fmt(totals.discountMinor)}</strong>
+            </div>
             <div><span>الضريبة</span><strong dir="ltr">{fmt(totals.taxMinor)}</strong></div>
             <div className="grand"><span>الإجمالي</span><strong dir="ltr">{fmt(totals.totalMinor)}</strong></div>
             {creditMinor > 0 && (
