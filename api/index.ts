@@ -9,14 +9,36 @@ import { PgFiles } from '../src/worker/pg/files'
 
 const app = createApp()
 
+/**
+ * Every Postgres integration Vercel offers injects the same URL under its own
+ * name, so the first one that is set is used rather than only DATABASE_URL.
+ */
+const CONNECTION_VARS = [
+  'DATABASE_URL',
+  'POSTGRES_URL',
+  'DATABASE_URL_UNPOOLED',
+  'POSTGRES_URL_NON_POOLING',
+  'PG_CONNECTION_STRING',
+] as const
+
+export function connectionStringFrom(env: Record<string, string | undefined>): string | null {
+  for (const name of CONNECTION_VARS) {
+    const value = env[name]?.trim()
+    if (value) return value
+  }
+  return null
+}
+
 let cached: Env | null = null
 
 /** One database per instance, so the schema check and its cache survive requests. */
 function runtimeEnv(): Env {
   if (cached) return cached
-  const connectionString = process.env.DATABASE_URL
+  const connectionString = connectionStringFrom(process.env)
   if (!connectionString)
-    throw new Error('DATABASE_URL is not set; add the Postgres connection string to this project.')
+    throw new Error(
+      `No Postgres connection string is set. Add one of ${CONNECTION_VARS.join(', ')} to this project.`,
+    )
   const db = new PgDatabase(createPoolRunner(connectionString))
   cached = {
     DB: db as unknown as D1Database,
@@ -48,8 +70,36 @@ function restorePath(request: Request): Request {
   return new Request(restored, request)
 }
 
+function json(body: unknown, status: number): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'private, no-store',
+    },
+  })
+}
+
 export default {
   async fetch(request: Request): Promise<Response> {
-    return app.fetch(restorePath(request), runtimeEnv())
+    let env: Env
+    try {
+      env = runtimeEnv()
+    } catch (error) {
+      // The portal is deployed but has not been pointed at a database yet. That
+      // is a setup problem, not a crash: say so, and keep /api/health answerable
+      // so the reason can be read from outside without the function logs.
+      console.error('portal runtime unavailable', error)
+      const reason = error instanceof Error ? error.message : 'unknown error'
+      if (new URL(request.url).pathname === '/api/health')
+        return json({ ok: true, db: 'unconfigured', reason }, 200)
+      return json({ error: 'server_unconfigured', message: reason }, 503)
+    }
+    try {
+      return await app.fetch(restorePath(request), env)
+    } catch (error) {
+      console.error('portal request failed', error)
+      return json({ error: 'server_error', message: 'The server could not complete this request.' }, 500)
+    }
   },
 }
