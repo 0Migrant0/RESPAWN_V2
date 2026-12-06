@@ -50,13 +50,44 @@ export function sslFor(connectionString: string): false | { rejectUnauthorized: 
   return { rejectUnauthorized: false }
 }
 
+const SSL_PARAMS = [
+  'sslmode',
+  'ssl',
+  'sslrootcert',
+  'sslcert',
+  'sslkey',
+  'sslnegotiation',
+]
+
+/**
+ * pg parses the connection string over the options it is given, so a
+ * `?sslmode=require` in a managed provider's URL replaces this pool's own TLS
+ * choice with one that verifies the chain: on a pooler whose chain Node has no
+ * root for, every connection then fails with SELF_SIGNED_CERT_IN_CHAIN. The
+ * parameters are removed so the settings below are the ones that apply.
+ */
+export function withoutSslParams(connectionString: string): string {
+  try {
+    const url = new URL(connectionString)
+    let touched = false
+    for (const name of SSL_PARAMS) {
+      if (!url.searchParams.has(name)) continue
+      url.searchParams.delete(name)
+      touched = true
+    }
+    return touched ? url.toString() : connectionString
+  } catch {
+    return connectionString
+  }
+}
+
 export function createPoolRunner(connectionString: string): PgRunner {
   let poolPromise: Promise<Pool> | null = null
   const pool = (): Promise<Pool> => {
     poolPromise ??= loadPg().then(
       (pg) =>
         new pg.Pool({
-          connectionString,
+          connectionString: withoutSslParams(connectionString),
           ssl: sslFor(connectionString),
           max: Number(process.env.PG_POOL_MAX ?? 4),
           idleTimeoutMillis: 10_000,

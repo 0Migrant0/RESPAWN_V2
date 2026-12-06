@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import entry, { connectionStringFrom } from '../src/vercel/entry'
+import { sslFor, withoutSslParams } from '../src/worker/pg/driver'
 
 const NAMES = [
   'DATABASE_URL',
@@ -44,6 +45,25 @@ describe('vercel entry without a database', () => {
       expect(Array.isArray(body.present)).toBe(true)
       expect(body.present).not.toContain('DATABASE_URL')
     })
+  })
+})
+
+describe('pooler TLS settings', () => {
+  const url =
+    'postgresql://postgres.ref:pw@aws-0-eu-central-2.pooler.supabase.com:6543/postgres?sslmode=require&pgbouncer=true'
+
+  test('ssl parameters pg would verify against are removed', () => {
+    const cleaned = withoutSslParams(url)
+    expect(cleaned).not.toContain('sslmode')
+    expect(cleaned).toContain('pgbouncer=true')
+    expect(cleaned).toContain('postgres.ref:pw@')
+    expect(withoutSslParams('postgres://localhost/db')).toBe('postgres://localhost/db')
+  })
+
+  test('a local engine gets no TLS, a remote one has it unverified', () => {
+    expect(sslFor('postgres://localhost:5432/db')).toBe(false)
+    expect(sslFor('postgres://host/db?sslmode=disable')).toBe(false)
+    expect(sslFor(url)).toEqual({ rejectUnauthorized: false })
   })
 })
 

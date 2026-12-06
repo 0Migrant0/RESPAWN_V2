@@ -7749,11 +7749,34 @@ function sslFor(connectionString) {
     return false;
   return { rejectUnauthorized: false };
 }
+var SSL_PARAMS = [
+  "sslmode",
+  "ssl",
+  "sslrootcert",
+  "sslcert",
+  "sslkey",
+  "sslnegotiation"
+];
+function withoutSslParams(connectionString) {
+  try {
+    const url = new URL(connectionString);
+    let touched = false;
+    for (const name of SSL_PARAMS) {
+      if (!url.searchParams.has(name))
+        continue;
+      url.searchParams.delete(name);
+      touched = true;
+    }
+    return touched ? url.toString() : connectionString;
+  } catch {
+    return connectionString;
+  }
+}
 function createPoolRunner(connectionString) {
   let poolPromise = null;
   const pool = () => {
     poolPromise ??= loadPg().then((pg) => new pg.Pool({
-      connectionString,
+      connectionString: withoutSslParams(connectionString),
       ssl: sslFor(connectionString),
       max: Number(process.env.PG_POOL_MAX ?? 4),
       idleTimeoutMillis: 1e4,
