@@ -40,6 +40,8 @@ export function SessionView({
   const [closing, setClosing] = useState(false)
   const [deviceToAdd, setDeviceToAdd] = useState('')
   const [tableToMove, setTableToMove] = useState('')
+  const [couponCode, setCouponCode] = useState('')
+  const [couponBusy, setCouponBusy] = useState(false)
   const askOwner = useOwnerApproval()
 
   const load = useCallback(async () => {
@@ -139,6 +141,28 @@ export function SessionView({
     }
   }
 
+  // The same route and validation the close dialog uses, so a code refused
+  // there is refused here for the same reason.
+  async function applyCoupon(event: React.FormEvent) {
+    event.preventDefault()
+    const code = couponCode.trim()
+    if (!code) return
+    setCouponBusy(true)
+    setError('')
+    try {
+      await api(`/api/sessions/${sessionId}/coupon`, {
+        method: 'POST',
+        body: JSON.stringify({ code }),
+      })
+      setCouponCode('')
+      await load()
+    } catch (e) {
+      setError(errorText(e))
+    } finally {
+      setCouponBusy(false)
+    }
+  }
+
   async function removeCoupon() {
     if (!confirm(`إزالة كوبون «${detail?.coupon?.code ?? ''}» من الجلسة؟`)) return
     setBusy(true)
@@ -231,30 +255,47 @@ export function SessionView({
         </p>
       )}
 
-      {/* The coupon is visible here, not only at checkout, so the desk can see
-          what is already coming off the visit and take it back if it is wrong. */}
-      {isOpen && detail.coupon && (
+      {/* Coupons live here as well as at checkout, so the desk can apply a code
+          mid-visit, see what is coming off and take it back. */}
+      {isOpen && (
         <section className="card coupon-session">
           <div className="section-head">
             <div>
               <h3>كوبون الجلسة</h3>
               <p className="muted tiny">
-                يُعاد حسابه مع وقت اللعب، وهو الخصم نفسه الذي يُحصَّل عند إغلاق الجلسة.
+                يُعاد حساب الخصم مع وقت اللعب، وهو الخصم نفسه الذي يُحصَّل عند إغلاق الجلسة.
               </p>
             </div>
-            <span className="pill on">مطبّق</span>
+            {detail.coupon && <span className="pill on">مطبّق</span>}
           </div>
-          <div className="coupon-applied">
-            <span className="coupon-code" dir="ltr">{detail.coupon.code}</span>
-            <span className="muted tiny">الخصم {fmt(detail.coupon.amountMinor)}</span>
-            <button
-              className="quiet tiny-btn danger"
-              disabled={busy}
-              onClick={() => void removeCoupon()}
-            >
-              إزالة الكوبون
-            </button>
-          </div>
+          {detail.coupon ? (
+            <div className="coupon-applied">
+              <span className="coupon-code" dir="ltr">{detail.coupon.code}</span>
+              <span className="muted tiny">الخصم {fmt(detail.coupon.amountMinor)}</span>
+              <button
+                className="quiet tiny-btn danger"
+                disabled={busy}
+                onClick={() => void removeCoupon()}
+              >
+                إزالة الكوبون
+              </button>
+            </div>
+          ) : (
+            <form className="coupon-entry" onSubmit={(event) => void applyCoupon(event)}>
+              <input
+                className="input"
+                dir="ltr"
+                placeholder="RESPAWN10"
+                maxLength={24}
+                value={couponCode}
+                aria-label="رمز الكوبون"
+                onChange={(e) => setCouponCode(e.target.value.toUpperCase())}
+              />
+              <button className="primary tiny-btn" disabled={couponBusy || !couponCode.trim()}>
+                {couponBusy ? 'جارٍ التطبيق…' : 'تطبيق الكوبون'}
+              </button>
+            </form>
+          )}
         </section>
       )}
 
