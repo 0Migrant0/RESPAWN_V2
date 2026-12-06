@@ -168,7 +168,7 @@ export function registerReports(app: Hono<AppContext>) {
            JOIN staff s ON s.id = r.issued_by
           WHERE r.voided_at IS NULL AND r.kind IN ('session','order')
             AND r.seq_date >= ? AND r.seq_date <= ?
-          GROUP BY r.issued_by
+          GROUP BY r.issued_by, s.full_name
           ORDER BY amount DESC`,
       )
         .bind(from, to)
@@ -229,7 +229,7 @@ export function registerReports(app: Hono<AppContext>) {
            JOIN devices d ON d.id = sd.device_id
            JOIN device_types dt ON dt.id = d.device_type_id
           WHERE ps.status = 'closed' AND ps.ended_at >= ? AND ps.ended_at < ?
-          GROUP BY sd.device_id
+          GROUP BY sd.device_id, d.label, dt.code
           ORDER BY minutes DESC, amount DESC`,
       )
         .bind(startIso, endIso)
@@ -247,7 +247,7 @@ export function registerReports(app: Hono<AppContext>) {
            FROM play_sessions ps
            LEFT JOIN cafe_tables ct ON ct.id = ps.table_id
           WHERE ps.status = 'closed' AND ps.ended_at >= ? AND ps.ended_at < ?
-          GROUP BY ps.table_id
+          GROUP BY ps.table_id, ct.name
           ORDER BY minutes DESC, amount DESC`,
       )
         .bind(startIso, endIso)

@@ -1,0 +1,286 @@
+// The Vercel deployment runs the same worker code on Postgres. This drives the
+// real app through the Postgres layer against a real Postgres engine (PGlite,
+// Postgres compiled to wasm), so the schema, the dialect translation and the
+// request handlers are all exercised together rather than in isolation.
+import { afterAll, describe, expect, test } from 'bun:test'
+import { PGlite } from '@electric-sql/pglite'
+import { createApp } from '../src/worker/app'
+import type { Env } from '../src/worker/auth'
+import { PgDatabase, type PgRunner } from '../src/worker/pg/database'
+import { PgFiles } from '../src/worker/pg/files'
+
+const ORIGIN = 'https://respawn-vercel.test'
+
+const pg = new PGlite()
+
+const runner: PgRunner = {
+  async acquire() {
+    return {
+      client: {
+        async query(sql: string, params: unknown[] = []) {
+          const result = await pg.query(sql, params)
+          return {
+            rows: result.rows as Record<string, unknown>[],
+            rowCount: result.affectedRows ?? 0,
+          }
+        },
+      },
+      release: () => undefined,
+    }
+  },
+}
+
+const db = new PgDatabase(runner)
+const files = new PgFiles(db)
+const env = {
+  DB: db as unknown as D1Database,
+  FILES: files as unknown as R2Bucket,
+  ASSETS: {
+    fetch: async () => new Response('Not found', { status: 404 }),
+  } as unknown as Fetcher,
+  APP_ORIGIN: ORIGIN,
+} as unknown as Env
+
+const app = createApp()
+
+type Call = RequestInit & { token?: string }
+
+async function call(path: string, init: Call = {}) {
+  const headers = new Headers(init.headers)
+  headers.set('Origin', ORIGIN)
+  if (init.token) headers.set('x-session-token', init.token)
+  if (typeof init.body === 'string' && !headers.has('content-type'))
+    headers.set('content-type', 'application/json')
+  const { token: _token, ...rest } = init
+  return app.fetch(new Request(`${ORIGIN}${path}`, { ...rest, headers }), env)
+}
+
+afterAll(async () => {
+  await pg.close()
+})
+
+async function ownerToken(): Promise<string> {
+  const response = await call('/api/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({
+      provider: 'admin',
+      identifier: 'owner@example.com',
+      secret: 'respawn-portal-1',
+    }),
+  })
+  const body = (await response.json()) as { sessionToken?: string }
+  if (response.status !== 200 || !body.sessionToken)
+    throw new Error(`login failed: ${response.status} ${JSON.stringify(body)}`)
+  return body.sessionToken
+}
+
+describe('portal on Postgres', () => {
+  test('first run, sign-in and the seeded floor', async () => {
+    const health = await call('/api/health')
+    expect(health.status).toBe(200)
+    expect(await health.json()).toEqual({ ok: true, db: 'ready' })
+
+    const before = await call('/api/session')
+    expect(((await before.json()) as { setupRequired: boolean }).setupRequired).toBe(true)
+
+    const setup = await call('/api/setup', {
+      method: 'POST',
+      body: JSON.stringify({
+        fullName: 'Osama',
+        email: 'owner@example.com',
+        password: 'respawn-portal-1',
+      }),
+    })
+    expect(setup.status).toBe(201)
+    const owner = (await setup.json()) as { sessionToken: string; staff: { role: string } }
+    expect(owner.sessionToken).toBeTruthy()
+    expect(owner.staff.role).toBe('superadmin')
+
+    const floor = await call('/api/floor', { token: owner.sessionToken })
+    expect(floor.status).toBe(200)
+    const floorBody = (await floor.json()) as { zones: { tables: unknown[] }[] }
+    expect(floorBody.zones.flatMap((zone) => zone.tables).length).toBe(8)
+
+    const foundation = await call('/api/foundation', { token: owner.sessionToken })
+    expect(foundation.status).toBe(200)
+    expect(((await foundation.json()) as { counts: { staff: number } }).counts.staff).toBe(1)
+
+    const signIn = await call('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({
+        provider: 'admin',
+        identifier: 'owner@example.com',
+        secret: 'respawn-portal-1',
+      }),
+    })
+    expect(signIn.status).toBe(200)
+    expect(((await signIn.json()) as { sessionToken: string }).sessionToken).toBeTruthy()
+  }, 120_000)
+
+  test('a counter order can be opened, filled, settled and reported', async () => {
+    const signIn = await call('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({
+        provider: 'admin',
+        identifier: 'owner@example.com',
+        secret: 'respawn-portal-1',
+      }),
+    })
+    const signInBody = (await signIn.json()) as { sessionToken?: string }
+    if (signIn.status !== 200 || !signInBody.sessionToken)
+      throw new Error(`login failed: ${signIn.status} ${JSON.stringify(signInBody)}`)
+    const token = signInBody.sessionToken
+
+    const created = await call('/api/orders', {
+      method: 'POST',
+      token,
+      body: JSON.stringify({ kind: 'counter' }),
+    })
+    expect(created.status).toBe(201)
+    const orderId = ((await created.json()) as { id: string }).id
+
+    const item = await call(`/api/orders/${orderId}/items`, {
+      method: 'POST',
+      token,
+      body: JSON.stringify({ name: 'شاي', unitPriceMinor: 5000, qty: 2 }),
+    })
+    expect(item.status).toBe(201)
+    const board = (await item.json()) as { board: { orders: { id: string; totalMinor: number }[] } }
+    expect(board.board.orders.find((order) => order.id === orderId)?.totalMinor).toBe(10_000)
+
+    const settled = await call(`/api/orders/${orderId}/settle`, {
+      method: 'POST',
+      token,
+      body: JSON.stringify({ method: 'cash' }),
+    })
+    expect(settled.status).toBe(200)
+    const receipt = (await settled.json()) as {
+      receiptNumber: string
+      board: { recent: { totalMinor: number }[] }
+    }
+    expect(receipt.receiptNumber).toMatch(/^RSP-\d{8}-\d{4}$/)
+    expect(receipt.board.recent[0]?.totalMinor).toBe(10_000)
+
+    const receipts = await call('/api/receipts', { token })
+    expect(receipts.status).toBe(200)
+    expect(((await receipts.json()) as { receipts: unknown[] }).receipts.length).toBe(1)
+
+    const report = await call('/api/reports/sales?preset=today', { token })
+    expect(report.status).toBe(200)
+    const sales = (await report.json()) as {
+      totals: { revenueMinor: number }
+      items: unknown[]
+    }
+    expect(sales.totals.revenueMinor).toBe(10_000)
+    expect(sales.items.length).toBe(1)
+
+    const backup = await call('/api/admin/backup', { token })
+    expect(backup.status).toBe(200)
+    const data = (await backup.json()) as { counts: Record<string, number> }
+    expect(data.counts.orders).toBe(1)
+    expect(data.counts.receipts).toBe(1)
+  }, 120_000)
+
+  test('files round-trip through the database store', async () => {
+    const signIn = await call('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({
+        provider: 'admin',
+        identifier: 'owner@example.com',
+        secret: 'respawn-portal-1',
+      }),
+    })
+    const token = ((await signIn.json()) as { sessionToken: string }).sessionToken
+
+    const png = new Uint8Array([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+      0x52,
+    ])
+    const form = new FormData()
+    form.set('file', new File([png], 'qr.png', { type: 'image/png' }))
+    const upload = await call('/api/settings/ewallet-qr', { method: 'POST', token, body: form })
+    expect(upload.status).toBe(200)
+
+    const stored = await files.get('settings/ewallet-qr')
+    expect(stored?.httpMetadata.contentType).toBe('image/png')
+    expect(Array.from(stored?.body ?? [])).toEqual(Array.from(png))
+
+    const served = await call('/api/settings/ewallet-qr', { token })
+    expect(served.status).toBe(200)
+    expect(served.headers.get('content-type')).toBe('image/png')
+    expect(new Uint8Array(await served.arrayBuffer())).toEqual(png)
+
+    const removed = await call('/api/settings/ewallet-qr', { method: 'DELETE', token })
+    expect(removed.status).toBe(200)
+    expect(await files.get('settings/ewallet-qr')).toBeNull()
+  }, 120_000)
+
+  test('a device session, a booking and an employee PIN account', async () => {
+    const token = await ownerToken()
+
+    const catalog = await call('/api/admin/catalog', { token })
+    expect(catalog.status).toBe(200)
+    const setup = (await catalog.json()) as {
+      types: { id: string }[]
+      tables: { id: string }[]
+    }
+    const typeId = setup.types[0]!.id
+    const tableId = setup.tables[0]!.id
+
+    const device = await call('/api/admin/devices', {
+      method: 'POST',
+      token,
+      body: JSON.stringify({ typeId, label: 'جهاز الاختبار' }),
+    })
+    expect(device.status).toBe(201)
+    const deviceBody = (await device.json()) as { id?: string; device?: { id: string } }
+    const deviceId = deviceBody.device?.id ?? deviceBody.id
+    expect(deviceId).toBeTruthy()
+
+    const session = await call('/api/sessions', {
+      method: 'POST',
+      token,
+      body: JSON.stringify({ tableId, deviceIds: [deviceId] }),
+    })
+    expect(session.status).toBe(201)
+    const sessionBody = (await session.json()) as { id?: string; session?: { id: string } }
+    const sessionId = sessionBody.session?.id ?? sessionBody.id
+    expect(sessionId).toBeTruthy()
+
+    // The session view builds its device list with GROUP_CONCAT.
+    const view = await call(`/api/sessions/${sessionId}`, { token })
+    expect(view.status).toBe(200)
+    expect(JSON.stringify(await view.json())).toContain('جهاز الاختبار')
+
+    const booking = await call('/api/bookings', {
+      method: 'POST',
+      token,
+      body: JSON.stringify({
+        customerName: 'زبون تجريبي',
+        customerPhone: '0999999999',
+        tableId: setup.tables[1]!.id,
+        source: 'phone',
+        durationMinutes: 60,
+        startsAt: new Date(Date.now() + 3 * 86_400_000).toISOString(),
+        expectedGuests: 2,
+        guests: 2,
+      }),
+    })
+    expect(booking.status).toBe(201)
+    const bookingBody = (await booking.json()) as { code?: string; booking?: { code: string } }
+    expect(bookingBody.booking?.code ?? bookingBody.code).toMatch(/^BK-\d{8}-\d{4}$/)
+
+    const staff = await call('/api/admin/staff', {
+      method: 'POST',
+      token,
+      body: JSON.stringify({ role: 'employee', fullName: 'موظف تجريبي', username: 'employee1', pin: '1234' }),
+    })
+    expect(staff.status).toBe(201)
+
+    const login = await call('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ provider: 'employee', identifier: 'employee1', secret: '1234' }),
+    })
+    expect(login.status).toBe(200)
+  }, 120_000)
+})

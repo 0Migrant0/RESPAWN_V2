@@ -367,8 +367,10 @@ export const schemaStatements: string[] = [
     created_at      TEXT NOT NULL,
     voided_at       TEXT,
     void_reason     TEXT,
-    CHECK ((session_id IS NOT NULL) + (order_id IS NOT NULL)
-         + (booking_id IS NOT NULL) + (event_ticket_id IS NOT NULL) >= 1),
+    CHECK ((CASE WHEN session_id IS NOT NULL THEN 1 ELSE 0 END)
+         + (CASE WHEN order_id IS NOT NULL THEN 1 ELSE 0 END)
+         + (CASE WHEN booking_id IS NOT NULL THEN 1 ELSE 0 END)
+         + (CASE WHEN event_ticket_id IS NOT NULL THEN 1 ELSE 0 END) >= 1),
     CHECK (kind <> 'refund' OR direction = -1)
   ) STRICT`,
   `CREATE INDEX IF NOT EXISTS payments_session_idx ON payments(session_id, created_at)`,
@@ -427,7 +429,9 @@ export const schemaStatements: string[] = [
     redeemed_by     TEXT NOT NULL REFERENCES staff(id),
     created_at      TEXT NOT NULL,
     voided_at       TEXT,
-    CHECK ((order_id IS NOT NULL) + (session_id IS NOT NULL) + (event_ticket_id IS NOT NULL) >= 1)
+    CHECK ((CASE WHEN order_id IS NOT NULL THEN 1 ELSE 0 END)
+         + (CASE WHEN session_id IS NOT NULL THEN 1 ELSE 0 END)
+         + (CASE WHEN event_ticket_id IS NOT NULL THEN 1 ELSE 0 END) >= 1)
   ) STRICT`,
   `CREATE INDEX IF NOT EXISTS coupon_redemptions_coupon_idx ON coupon_redemptions(coupon_id, created_at)`,
   `CREATE INDEX IF NOT EXISTS coupon_redemptions_customer_idx ON coupon_redemptions(coupon_id, customer_key)`,

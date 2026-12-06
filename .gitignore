@@ -6,3 +6,4 @@ dist/
 .dev.vars
 !.env.example
 /freebuff-sites-build/
+/dist-vercel/

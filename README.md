@@ -244,3 +244,16 @@ The schema and seed apply on the first request, so a new D1 needs no manual SQL.
 For Sites, create a database binding `DB`, an R2 bucket binding `FILES`, then build
 and deploy `deploy.json`. Do not deploy over the existing RESPAWN site until the
 cutover choice (A: replace in place with import, B: new site) is confirmed.
+
+### Vercel
+
+The same portal also deploys to Vercel, on Postgres instead of D1. `vercel.json`
+builds only the client (`bun run build:vercel` → `dist-vercel`) and rewrites every
+`/api/*` request to the `api/index.ts` function, which runs the same Hono app. The
+Postgres side lives in `src/worker/pg`: `sql.ts` translates each statement from
+the SQLite dialect the portal writes into Postgres, `database.ts` implements the
+D1 interface (`prepare`/`bind`/`first`/`all`/`run`/`batch`) the worker uses, and
+`files.ts` keeps the payment QR in the database, since a Vercel function has no R2
+bucket. Set `DATABASE_URL` in the Vercel project's environment; the schema and seed
+apply on the first request, exactly as on D1. `bun test` covers the whole portal on
+a real Postgres engine (PGlite) without deploying anything.
