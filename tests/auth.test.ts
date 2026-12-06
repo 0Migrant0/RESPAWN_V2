@@ -4,7 +4,8 @@ import { hashSecret, newToken, sha256, verifySecret } from '../src/worker/auth'
 describe('staff credentials', () => {
   test('hashes and verifies a password', async () => {
     const stored = await hashSecret('correct horse battery')
-    expect(stored.startsWith('pbkdf2$210000$')).toBe(true)
+    // 100,000 is the highest iteration count Cloudflare Workers can verify.
+    expect(stored.startsWith('pbkdf2$100000$')).toBe(true)
     expect(await verifySecret('correct horse battery', stored)).toBe(true)
     expect(await verifySecret('wrong password', stored)).toBe(false)
   })
