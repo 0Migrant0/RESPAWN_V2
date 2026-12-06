@@ -236,22 +236,41 @@ td[dir="ltr"], th[dir="ltr"] { text-align: end; }
 .form-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 16px; }
 .notice { border: 1px solid rgba(70, 214, 160, 0.35); background: rgba(70, 214, 160, 0.1); color: #b7f5dc; padding: 10px 13px; border-radius: 10px; font-size: 13px; }
 
+/* The device-type price book. Each type is one row: its code and editable name
+   at the start edge, then the hourly price and the minimum minutes, both with
+   their label above a field of the same width so the columns line up. */
 .rate-grid { display: flex; flex-direction: column; gap: 10px; }
-/* Rate rows: the device name sits at the start edge and the two number fields
-   keep a fixed width instead of stretching across the whole card. */
 .rate-row {
-  display: grid; grid-template-columns: minmax(120px, 220px) minmax(140px, 200px) minmax(110px, 150px);
-  justify-content: start; gap: 12px; align-items: start; padding: 12px 0; border-top: 1px solid var(--line);
+  display: grid;
+  grid-template-columns: minmax(150px, 1.3fr) minmax(130px, 1fr) minmax(120px, 1fr);
+  gap: 14px; align-items: end; padding: 12px 0; border-top: 1px solid var(--line);
 }
 .rate-row:first-child { border-top: 0; }
-.rate-name { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; padding-top: 2px; }
-.rate-name strong { font-size: 14px; }
-.rate-name small { color: var(--muted); font-size: 11px; text-align: start; }
-.rate-row label { font-size: 12px; }
-.rate-row .input { max-width: 200px; }
+.rate-row label { display: flex; flex-direction: column; gap: 5px; font-size: 12px; color: var(--muted); }
+.rate-row .input { width: 100%; max-width: none; }
+.rate-name { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
+.rate-name .input { max-width: 240px; }
+/* Adding a type below the list. */
+.type-add { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line); }
+.type-add .inline-form { margin-bottom: 0; }
+.type-add .input.code { flex: 0 0 110px; text-transform: uppercase; }
+.type-add .input.price { flex: 0 1 150px; }
+.inline-form .input.code { flex: 0 0 110px; }
+@media (max-width: 720px) {
+  .rate-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  .rate-name { grid-column: 1 / -1; }
+  .type-add .input.code, .type-add .input.price { flex: 1 1 120px; }
+}
 .rate-row label small { text-align: end; }
 .rate-row input::-webkit-outer-spin-button, .rate-row input::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
 .rate-row input[type="number"] { appearance: textfield; -moz-appearance: textfield; }
+
+/* Coupon on a play session, inside the close dialog. */
+.coupon-apply { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line); }
+.coupon-apply .section-head { align-items: flex-start; }
+.coupon-entry { display: flex; gap: 8px; flex-wrap: wrap; }
+.coupon-entry .input { flex: 1 1 180px; max-width: 240px; text-transform: uppercase; }
+.coupon-applied { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 
 .qr-block { display: flex; align-items: center; gap: 18px; margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--line); flex-wrap: wrap; }
 .qr-preview { width: 120px; height: 120px; object-fit: contain; border-radius: 12px; border: 1px solid var(--line); background: #fff; padding: 6px; }

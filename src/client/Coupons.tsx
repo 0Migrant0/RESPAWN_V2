@@ -17,8 +17,8 @@ const STATUS_AR: Record<CouponStatus, string> = {
   used_up: 'استُنفد',
 }
 
-// Device-time coupons are hidden until session billing can redeem them.
-const ACTIVE_SCOPES: CouponScope[] = ['order', 'items', 'all']
+// Device-time coupons are redeemed on a play session, from its close screen.
+const ACTIVE_SCOPES: CouponScope[] = ['order', 'items', 'devices', 'all']
 
 type Body = Record<string, unknown>
 
@@ -66,6 +66,7 @@ function CouponForm({
     maxUses: initial?.maxUses != null ? String(initial.maxUses) : '',
     minSubtotal: initial?.minSubtotalMinor ? toMajor(initial.minSubtotalMinor, decimals) : '',
     minQty: String(initial?.minQty ?? 0),
+    minDevices: String(initial?.minDevices ?? 0),
     validFrom: initial?.validFrom ?? '',
     validTo: initial?.validTo ?? '',
     active: initial?.active ?? true,
@@ -106,7 +107,7 @@ function CouponForm({
         maxUses: form.maxUses.trim() ? Number(form.maxUses) : null,
         minSubtotalMinor,
         minQty: Number(form.minQty || 0),
-        minDevices: 0,
+        minDevices: Number(form.minDevices || 0),
         stackable: false,
         validFrom: form.validFrom || null,
         validTo: form.validTo || null,
@@ -181,6 +182,10 @@ function CouponForm({
                 <option key={scope} value={scope}>{SCOPE_AR[scope]}</option>
               ))}
             </select>
+            <small>
+              «وقت الأجهزة» و«الكل» يُستخدمان من شاشة إغلاق الجلسة، و«الطلب» و«الأصناف» من
+              شاشة الطلبات.
+            </small>
           </label>
           <label>
             نوع الخصم
@@ -258,6 +263,20 @@ function CouponForm({
               onChange={(e) => setForm({ ...form, minQty: e.target.value })}
             />
           </label>
+          {(form.scope === 'devices' || form.scope === 'all') && (
+            <label>
+              أقل عدد أجهزة
+              <input
+                dir="ltr"
+                type="number"
+                min={0}
+                max={20}
+                value={form.minDevices}
+                onChange={(e) => setForm({ ...form, minDevices: e.target.value })}
+              />
+              <small>٠ يعني بلا حد أدنى.</small>
+            </label>
+          )}
           <label>
             الحالة
             <select

@@ -353,6 +353,8 @@ export type SessionDetail = {
     attention: SessionAttention | null
   }
   devices: SessionDevice[]
+  /** The coupon applied to this visit, when the cashier redeemed one. */
+  coupon: { code: string; amountMinor: number } | null
   /** The stamp card the visit carries, when one was named at the desk. */
   loyaltyCard: { customerId: string; cardCode: string; customerName: string } | null
   items: SessionItem[]

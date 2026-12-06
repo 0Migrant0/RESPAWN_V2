@@ -196,7 +196,10 @@ export function AdminView() {
   const [newLabel, setNewLabel] = useState('')
   const [newTable, setNewTable] = useState({ name: '', zone: 'main', seats: '2' })
   const [saved, setSaved] = useState('')
-  const [rates, setRates] = useState<Record<string, { rate: string; minutes: string }>>({})
+  const [rates, setRates] = useState<
+    Record<string, { name: string; rate: string; minutes: string }>
+  >({})
+  const [typeDraft, setTypeDraft] = useState({ code: '', name: '', rate: '', minutes: '0' })
 
   const load = useCallback(async () => {
     const result = await api<Catalog>('/api/admin/catalog')
@@ -209,6 +212,7 @@ export function AdminView() {
       for (const type of result.types)
         if (!next[type.id])
           next[type.id] = {
+            name: type.name,
             rate: toMajor(type.hourlyRateMinor, result.settings.currencyDecimals),
             minutes: String(type.minMinutes),
           }
@@ -248,26 +252,54 @@ export function AdminView() {
     setSaved('')
     try {
       const payload = types.map((type) => {
-        const entry = rates[type.id] ?? { rate: '0', minutes: '0' }
+        const entry = rates[type.id] ?? { name: type.name, rate: '0', minutes: '0' }
         return {
           id: type.id,
+          name: entry.name.trim(),
           hourlyRateMinor: toMinor(entry.rate, settings.currencyDecimals),
           minMinutes: Number(entry.minutes || 0),
         }
       })
       const invalid = payload.find(
         (rate) =>
+          rate.name.length < 2 ||
+          rate.name.length > 40 ||
           !Number.isInteger(rate.hourlyRateMinor) ||
           rate.hourlyRateMinor < 0 ||
           !Number.isFinite(rate.minMinutes),
       )
-      if (invalid) throw new Error('أدخل سعرًا صالحًا من ٠ أو أكثر.')
+      if (invalid) throw new Error('أدخل اسمًا من حرفين إلى ٤٠ حرفًا وسعرًا صالحًا من ٠ أو أكثر.')
       await api('/api/admin/types', {
         method: 'POST',
         body: JSON.stringify({ rates: payload }),
       })
       await load()
-      setSaved('تم حفظ أسعار الساعة.')
+      setSaved('تم حفظ الأنواع والأسعار.')
+    } catch (e) {
+      setError(errorText(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function addType(event: React.FormEvent) {
+    event.preventDefault()
+    setBusy(true)
+    setError('')
+    setSaved('')
+    try {
+      await api('/api/admin/types/new', {
+        method: 'POST',
+        body: JSON.stringify({
+          code: typeDraft.code,
+          name: typeDraft.name,
+          hourlyRateMinor: toMinor(typeDraft.rate || '0', settings.currencyDecimals),
+          minMinutes: Number(typeDraft.minutes || 0),
+        }),
+      })
+      setTypeDraft({ code: '', name: '', rate: '', minutes: '0' })
+      await load()
+      setSaved('تمت إضافة نوع الجهاز.')
     } catch (e) {
       setError(errorText(e))
     } finally {
@@ -307,8 +339,8 @@ export function AdminView() {
           <div>
             <h3>أنواع الأجهزة وأسعار الساعة</h3>
             <p className="muted tiny">
-              سعر الساعة والأدنى مدة لكل نوع جهاز، ويُطبَّق على كل أجهزة هذا النوع في الجلسات
-              والحجوزات. الأسعار وإضافة الأجهزة وتعديلها كلها من هنا.
+              أضف نوعًا أو عدّل اسمه وسعر ساعته وأدنى مدة له، ويُطبَّق ذلك على كل أجهزة هذا
+              النوع في الجلسات والحجوزات. الأجهزة نفسها في البطاقة التالية.
             </p>
           </div>
           <span className="pill" dir="ltr">{settings.currencySymbol}</span>
@@ -317,8 +349,23 @@ export function AdminView() {
           {types.map((type) => (
             <div className="rate-row" key={type.id}>
               <div className="rate-name">
-                <strong dir="ltr">{type.code}</strong>
-                <small>{type.name}</small>
+                <span className="tag" dir="ltr">{type.code}</span>
+                <input
+                  className="input compact"
+                  value={rates[type.id]?.name ?? type.name}
+                  aria-label={`اسم نوع ${type.code}`}
+                  maxLength={40}
+                  onChange={(e) =>
+                    setRates((previous) => ({
+                      ...previous,
+                      [type.id]: {
+                        name: e.target.value,
+                        rate: previous[type.id]?.rate ?? '0',
+                        minutes: previous[type.id]?.minutes ?? '0',
+                      },
+                    }))
+                  }
+                />
               </div>
               <label>
                 سعر الساعة
@@ -333,6 +380,7 @@ export function AdminView() {
                     setRates((previous) => ({
                       ...previous,
                       [type.id]: {
+                        name: previous[type.id]?.name ?? type.name,
                         rate: e.target.value,
                         minutes: previous[type.id]?.minutes ?? '0',
                       },
@@ -361,6 +409,7 @@ export function AdminView() {
                     setRates((previous) => ({
                       ...previous,
                       [type.id]: {
+                        name: previous[type.id]?.name ?? type.name,
                         rate: previous[type.id]?.rate ?? '0',
                         minutes: e.target.value,
                       },
@@ -371,9 +420,57 @@ export function AdminView() {
             </div>
           ))}
         </div>
+        <form className="type-add" onSubmit={addType}>
+          <p className="muted tiny">إضافة نوع جهاز</p>
+          <div className="inline-form">
+            <input
+              className="input code"
+              dir="ltr"
+              placeholder="PS5"
+              maxLength={12}
+              value={typeDraft.code}
+              aria-label="رمز النوع"
+              onChange={(e) => setTypeDraft({ ...typeDraft, code: e.target.value.toUpperCase() })}
+              required
+            />
+            <input
+              className="input"
+              placeholder="اسم النوع، مثال بلايستيشن ٥"
+              maxLength={40}
+              value={typeDraft.name}
+              aria-label="اسم النوع"
+              onChange={(e) => setTypeDraft({ ...typeDraft, name: e.target.value })}
+              required
+            />
+            <input
+              className="input price"
+              type="number"
+              min={0}
+              step={settings.currencyDecimals === 0 ? '1' : '0.01'}
+              dir="ltr"
+              placeholder={`سعر الساعة (${settings.currencySymbol})`}
+              aria-label="سعر الساعة"
+              value={typeDraft.rate}
+              onChange={(e) => setTypeDraft({ ...typeDraft, rate: e.target.value })}
+            />
+            <input
+              className="input price"
+              type="number"
+              min={0}
+              max={240}
+              step={5}
+              dir="ltr"
+              placeholder="أدنى مدة (دقيقة)"
+              aria-label="أدنى مدة"
+              value={typeDraft.minutes}
+              onChange={(e) => setTypeDraft({ ...typeDraft, minutes: e.target.value })}
+            />
+            <button className="primary" disabled={busy}>إضافة نوع</button>
+          </div>
+        </form>
         <div className="form-actions">
           <button className="primary" type="button" onClick={() => void saveRates()} disabled={busy}>
-            حفظ الأسعار
+            حفظ الأنواع والأسعار
           </button>
         </div>
       </section>

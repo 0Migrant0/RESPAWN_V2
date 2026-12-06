@@ -357,7 +357,7 @@ export function registerStage2(app: Hono<AppContext>) {
           }>()
       : { results: [] as never[] }
 
-    const [paymentsResult, receiptRow] = await Promise.all([
+    const [paymentsResult, receiptRow, couponRow] = await Promise.all([
       c.env.DB.prepare(
         `SELECT p.id, p.amount_minor, p.direction, p.kind, p.method, p.reference,
                 p.created_at, st.full_name AS taken_by_name
@@ -381,6 +381,15 @@ export function registerStage2(app: Hono<AppContext>) {
       )
         .bind(id)
         .first<{ id: string }>(),
+      c.env.DB.prepare(
+        `SELECT c.code, cr.amount_minor
+           FROM coupon_redemptions cr
+           JOIN coupons c ON c.id = cr.coupon_id
+          WHERE cr.session_id = ? AND cr.voided_at IS NULL
+          LIMIT 1`,
+      )
+        .bind(id)
+        .first<{ code: string; amount_minor: number }>(),
     ])
 
     return c.json({
@@ -412,6 +421,10 @@ export function registerStage2(app: Hono<AppContext>) {
         hourlyRateMinor: device.hourly_rate_minor,
         addedAt: device.added_at,
       })),
+      // The coupon on the visit, so the register shows what is already applied.
+      coupon: couponRow
+        ? { code: couponRow.code, amountMinor: couponRow.amount_minor }
+        : null,
       // The card the visit carries, so the register can prefill it at close.
       loyaltyCard: row.loyalty_customer_id
         ? {

@@ -284,6 +284,151 @@ describe('portal on Postgres', () => {
     expect(login.status).toBe(200)
   }, 120_000)
 
+  test('a type is added and renamed, and a device-time coupon comes off a session', async () => {
+    const token = await ownerToken()
+
+    // A new type is its own price entry.
+    const created = await call('/api/admin/types/new', {
+      method: 'POST',
+      token,
+      body: JSON.stringify({ code: 'PSX', name: 'بلايستيشن تجريبي', hourlyRateMinor: 12_000, minMinutes: 60 }),
+    })
+    expect(created.status).toBe(201)
+    const afterCreate = (await created.json()) as {
+      types: { id: string; code: string; name: string; hourlyRateMinor: number }[]
+    }
+    const type = afterCreate.types.find((entry) => entry.code === 'PSX')
+    expect(type).toBeTruthy()
+    expect(type?.hourlyRateMinor).toBe(12_000)
+
+    const duplicate = await call('/api/admin/types/new', {
+      method: 'POST',
+      token,
+      body: JSON.stringify({ code: 'PSX', name: 'مكرر', hourlyRateMinor: 0, minMinutes: 0 }),
+    })
+    expect(duplicate.status).toBe(409)
+
+    // The same save renames a type and sets its price.
+    const saved = await call('/api/admin/types', {
+      method: 'POST',
+      token,
+      body: JSON.stringify({
+        rates: [{ id: type!.id, name: 'بلايستيشن ٤ برو', hourlyRateMinor: 15_000, minMinutes: 60 }],
+      }),
+    })
+    expect(saved.status).toBe(200)
+    const renamed = (await saved.json()) as { types: { id: string; name: string; hourlyRateMinor: number }[] }
+    expect(renamed.types.find((entry) => entry.id === type!.id)?.name).toBe('بلايستيشن ٤ برو')
+    expect(renamed.types.find((entry) => entry.id === type!.id)?.hourlyRateMinor).toBe(15_000)
+
+    const catalog = await call('/api/admin/catalog', { token })
+    const tables = ((await catalog.json()) as { tables: { id: string }[] }).tables
+
+    const device = await call('/api/admin/devices', {
+      method: 'POST',
+      token,
+      body: JSON.stringify({ typeId: type!.id, label: 'جهاز الكوبون' }),
+    })
+    expect(device.status).toBe(201)
+    const deviceId = ((await device.json()) as { device: { id: string } }).device.id
+
+    const session = await call('/api/sessions', {
+      method: 'POST',
+      token,
+      body: JSON.stringify({ tableId: tables[2]!.id, deviceIds: [deviceId] }),
+    })
+    expect(session.status).toBe(201)
+    const sessionId = ((await session.json()) as { session: { id: string } }).session.id
+
+    const coupon = await call('/api/coupons', {
+      method: 'POST',
+      token,
+      body: JSON.stringify({
+        code: 'SESSION10',
+        scope: 'devices',
+        discountType: 'percent',
+        percent: 10,
+        maxUses: null,
+        minSubtotalMinor: 0,
+        minQty: 0,
+        minDevices: 1,
+        stackable: false,
+        validFrom: null,
+        validTo: null,
+        active: true,
+        targets: [],
+      }),
+    })
+    expect(coupon.status).toBe(201)
+
+    const applied = await call(`/api/sessions/${sessionId}/coupon`, {
+      method: 'POST',
+      token,
+      body: JSON.stringify({ code: 'SESSION10' }),
+    })
+    expect(applied.status).toBe(200)
+    // 60 minimum minutes at 15,000 an hour is 15,000, so 10% is 1,500.
+    expect(((await applied.json()) as { coupon: { amountMinor: number } }).coupon.amountMinor).toBe(
+      1_500,
+    )
+
+    const quoted = await call(`/api/sessions/${sessionId}/quote`, {
+      method: 'POST',
+      token,
+      body: JSON.stringify({ mode: 'elapsed' }),
+    })
+    expect(quoted.status).toBe(200)
+    const quoteBody = (await quoted.json()) as {
+      quote: { discountMinor: number; timeMinor: number; totalMinor: number }
+      coupon: { code: string } | null
+    }
+    expect(quoteBody.quote.discountMinor).toBe(1_500)
+    expect(quoteBody.quote.totalMinor).toBe(quoteBody.quote.timeMinor - 1_500)
+    expect(quoteBody.coupon?.code).toBe('SESSION10')
+
+    const detail = await call(`/api/sessions/${sessionId}`, { token })
+    expect(((await detail.json()) as { coupon: { code: string } | null }).coupon?.code).toBe(
+      'SESSION10',
+    )
+
+    // An order coupon has nothing to discount here.
+    await call('/api/coupons', {
+      method: 'POST',
+      token,
+      body: JSON.stringify({
+        code: 'CAFE10',
+        scope: 'order',
+        discountType: 'percent',
+        percent: 10,
+        maxUses: null,
+        minSubtotalMinor: 0,
+        minQty: 0,
+        minDevices: 0,
+        stackable: false,
+        validFrom: null,
+        validTo: null,
+        active: true,
+        targets: [],
+      }),
+    })
+    const refused = await call(`/api/sessions/${sessionId}/coupon`, {
+      method: 'POST',
+      token,
+      body: JSON.stringify({ code: 'CAFE10' }),
+    })
+    expect(refused.status).toBe(409)
+    expect(((await refused.json()) as { error: { code: string } }).error.code).toBe('coupon_scope')
+
+    const removed = await call(`/api/sessions/${sessionId}/coupon`, { method: 'DELETE', token })
+    expect(removed.status).toBe(200)
+    const requoted = await call(`/api/sessions/${sessionId}/quote`, {
+      method: 'POST',
+      token,
+      body: JSON.stringify({ mode: 'elapsed' }),
+    })
+    expect(((await requoted.json()) as { quote: { discountMinor: number } }).quote.discountMinor).toBe(0)
+  }, 120_000)
+
   test('a device moves to another type without losing its identity', async () => {
     const token = await ownerToken()
 

@@ -361,7 +361,8 @@ export function registerStage1(app: Hono<AppContext>) {
     return c.json({ settings: updated ? settingsView(updated) : null })
   })
 
-  // Editable hourly rates per device type (the default rates for devices of that type).
+  // The price book: one editable entry per device type (name, hourly rate and
+  // minimum minutes) that every device of that type is priced from.
   app.post('/api/admin/types', async (c) => {
     if (!canManage(c.get('staff')))
       return fail(c, 403, 'role', 'Only an admin can edit rates.')
@@ -370,28 +371,75 @@ export function registerStage1(app: Hono<AppContext>) {
       return fail(c, 400, 'rates', 'Send the rate list.')
     const types = await listTypes(c.env.DB)
     const byId = new Map(types.map((type) => [type.id, type]))
-    const parsed: { id: string; hourlyRateMinor: number; minMinutes: number }[] = []
+    const parsed: { id: string; name: string; hourlyRateMinor: number; minMinutes: number }[] = []
     for (const entry of body.rates) {
       const id = typeof entry?.id === 'string' ? entry.id : ''
+      const current = byId.get(id)
+      if (!current) return fail(c, 400, 'type', 'Unknown device type.')
+      const name = typeof entry?.name === 'string' ? entry.name.trim() : current.name
       const hourlyRateMinor = Number(entry?.hourlyRateMinor)
       const minMinutes = Number(entry?.minMinutes ?? 0)
-      if (!byId.has(id)) return fail(c, 400, 'type', 'Unknown device type.')
+      if (name.length < 2 || name.length > 40)
+        return fail(c, 400, 'name', 'Enter a device type name of 2 to 40 characters.')
       if (!Number.isInteger(hourlyRateMinor) || hourlyRateMinor < 0 || hourlyRateMinor > 100_000_000)
         return fail(c, 400, 'rate', 'Enter a valid hourly rate of 0 or more.')
       if (!Number.isInteger(minMinutes) || minMinutes < 0 || minMinutes > 240)
         return fail(c, 400, 'minutes', 'Minimum minutes must be between 0 and 240.')
-      parsed.push({ id, hourlyRateMinor, minMinutes })
+      parsed.push({ id, name, hourlyRateMinor, minMinutes })
     }
     const now = nowIso()
     await c.env.DB.batch(
       parsed.map((rate) =>
         c.env.DB.prepare(
-          'UPDATE device_types SET hourly_rate_minor = ?, min_minutes = ?, updated_at = ? WHERE id = ?',
-        ).bind(rate.hourlyRateMinor, rate.minMinutes, now, rate.id),
+          'UPDATE device_types SET name = ?, hourly_rate_minor = ?, min_minutes = ?, updated_at = ? WHERE id = ?',
+        ).bind(rate.name, rate.hourlyRateMinor, rate.minMinutes, now, rate.id),
       ),
     )
     await audit(c, 'rates.update', 'device_types', 'all', types, parsed)
     return c.json({ types: await listTypes(c.env.DB) })
+  })
+
+  // A new type starts its own price entry: give it a code, a name and a rate, and
+  // any device moved to it is priced from it.
+  app.post('/api/admin/types/new', async (c) => {
+    if (!canManage(c.get('staff')))
+      return fail(c, 403, 'role', 'Only an admin can add device types.')
+    const body = await c.req.json().catch(() => null)
+    const code = typeof body?.code === 'string' ? body.code.trim().toUpperCase() : ''
+    const name = typeof body?.name === 'string' ? body.name.trim() : ''
+    const hourlyRateMinor = Number(body?.hourlyRateMinor ?? 0)
+    const minMinutes = Number(body?.minMinutes ?? 0)
+    if (!/^[A-Z0-9_-]{2,12}$/.test(code))
+      return fail(c, 400, 'code', 'Use 2–12 letters, digits, dashes or underscores.')
+    if (name.length < 2 || name.length > 40)
+      return fail(c, 400, 'name', 'Enter a device type name of 2 to 40 characters.')
+    if (!Number.isInteger(hourlyRateMinor) || hourlyRateMinor < 0 || hourlyRateMinor > 100_000_000)
+      return fail(c, 400, 'rate', 'Enter a valid hourly rate of 0 or more.')
+    if (!Number.isInteger(minMinutes) || minMinutes < 0 || minMinutes > 240)
+      return fail(c, 400, 'minutes', 'Minimum minutes must be between 0 and 240.')
+    const next = await c.env.DB.prepare(
+      'SELECT COALESCE(MAX(sort_order), 0) + 1 AS next FROM device_types',
+    ).first<{ next: number }>()
+    const id = crypto.randomUUID()
+    const now = nowIso()
+    try {
+      await c.env.DB.prepare(
+        `INSERT INTO device_types
+           (id, code, name, hourly_rate_minor, min_minutes, sort_order, active, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+      )
+        .bind(id, code, name, hourlyRateMinor, minMinutes, Number(next?.next ?? 1), now, now)
+        .run()
+    } catch {
+      return fail(c, 409, 'code_taken', 'That device type code is already used.')
+    }
+    await audit(c, 'type.create', 'device_types', id, null, {
+      code,
+      name,
+      hourlyRateMinor,
+      minMinutes,
+    })
+    return c.json({ types: await listTypes(c.env.DB) }, 201)
   })
 
   app.post('/api/admin/devices', async (c) => {

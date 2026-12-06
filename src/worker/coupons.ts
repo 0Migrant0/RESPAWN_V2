@@ -1,11 +1,12 @@
 // Coupons: admins define discount codes (percent or fixed) that apply to the
 // whole order, its items or device time, with minimums, validity windows and
-// usage limits. Redeeming a coupon on a counter order lives in ./orders.ts;
-// this file owns the coupon catalogue and the discount arithmetic.
+// usage limits. Redeeming one on a counter order lives in ./orders.ts; a play
+// session takes one here (device time, or the whole visit for an “all” coupon),
+// and this file owns the coupon catalogue and the discount arithmetic.
 import type { Hono } from 'hono'
 import { canManage, fail, nowIso, audit, type AppContext } from './context'
 import { getSettings } from './db'
-import { localDate } from './billing'
+import { localDate, quoteSession } from './billing'
 
 export type CouponScope = 'order' | 'items' | 'devices' | 'all'
 export type CouponTargetType = 'product' | 'category' | 'device' | 'device_type'
@@ -32,9 +33,9 @@ export type CouponRow = {
   created_at: string
 }
 
-// Device-time coupons have no redemption screen yet (sessions bill on close),
-// so they are not offered: a coupon that cannot be used anywhere is a lie.
-const SCOPES: CouponScope[] = ['order', 'items', 'all']
+// Device-time coupons are redeemed on a play session (see the session coupon
+// routes below), so they are offered again.
+const SCOPES: CouponScope[] = ['order', 'items', 'devices', 'all']
 const TARGET_TYPES: CouponTargetType[] = ['product', 'category']
 const CODE_RE = /^[A-Z0-9_-]{3,24}$/
 const MAX_MINOR = 100_000_000
@@ -206,6 +207,126 @@ export async function evaluateOrderCoupon(
   }
 }
 
+/** What a session coupon is measured against: its live charges. */
+export type SessionCharges = {
+  timeMinor: number
+  itemsMinor: number
+  liveDevices: number
+}
+
+export type SessionCoupon = { code: string; amountMinor: number }
+
+const activeSessionCoupon = (db: D1Database, sessionId: string) =>
+  db
+    .prepare(
+      `SELECT cr.id AS redemption_id, c.*
+         FROM coupon_redemptions cr
+         JOIN coupons c ON c.id = cr.coupon_id
+        WHERE cr.session_id = ? AND cr.voided_at IS NULL
+        LIMIT 1`,
+    )
+    .bind(sessionId)
+    .first<CouponRow & { redemption_id: string }>()
+
+/** A device-time coupon discounts the play time; an “all” coupon also the items. */
+const sessionBase = (coupon: CouponRow, charges: SessionCharges) =>
+  coupon.scope === 'all' ? charges.timeMinor + charges.itemsMinor : charges.timeMinor
+
+const discountOn = (coupon: CouponRow, base: number) => {
+  const raw =
+    coupon.discount_type === 'percent'
+      ? Math.round((base * Number(coupon.percent_bp ?? 0)) / 10_000)
+      : Number(coupon.fixed_minor ?? 0)
+  return Math.min(base, Math.max(0, raw))
+}
+
+/**
+ * The discount the session's applied coupon gives against its current charges.
+ * Re-read on every quote, so a percent coupon follows the time as it grows
+ * instead of freezing the amount it was worth when it was typed.
+ */
+export async function sessionCouponFor(
+  db: D1Database,
+  sessionId: string,
+  charges: SessionCharges,
+): Promise<{ discountMinor: number; coupon: SessionCoupon | null }> {
+  const applied = await activeSessionCoupon(db, sessionId)
+  if (!applied) return { discountMinor: 0, coupon: null }
+  const coupon: SessionCoupon = { code: applied.code, amountMinor: 0 }
+  const base = sessionBase(applied, charges)
+  if (!applied.active || base <= 0) return { discountMinor: 0, coupon }
+  if (applied.scope !== 'devices' && applied.scope !== 'all') return { discountMinor: 0, coupon }
+  if (applied.min_devices > 0 && charges.liveDevices < applied.min_devices)
+    return { discountMinor: 0, coupon }
+  if (applied.min_subtotal_minor > 0 && base < applied.min_subtotal_minor)
+    return { discountMinor: 0, coupon }
+  const discountMinor = discountOn(applied, base)
+  return { discountMinor, coupon: { code: applied.code, amountMinor: discountMinor } }
+}
+
+export type SessionCouponEvaluation =
+  | { ok: true; amountMinor: number }
+  | { ok: false; error: { code: string; message: string } }
+
+/** Whether a coupon can be put on a session right now, and for how much. */
+export function evaluateSessionCoupon(
+  coupon: CouponRow,
+  charges: SessionCharges,
+  today: string,
+): SessionCouponEvaluation {
+  if (!coupon.active)
+    return { ok: false, error: { code: 'coupon_inactive', message: 'This coupon is not active.' } }
+  if (coupon.valid_from && coupon.valid_from > today)
+    return {
+      ok: false,
+      error: { code: 'coupon_scheduled', message: 'This coupon is not valid yet.' },
+    }
+  if (coupon.valid_to && coupon.valid_to < today)
+    return { ok: false, error: { code: 'coupon_expired', message: 'This coupon has expired.' } }
+  if (coupon.max_uses !== null && coupon.used_count >= coupon.max_uses)
+    return {
+      ok: false,
+      error: { code: 'coupon_used_up', message: 'This coupon has reached its usage limit.' },
+    }
+  if (coupon.scope !== 'devices' && coupon.scope !== 'all')
+    return {
+      ok: false,
+      error: {
+        code: 'coupon_scope',
+        message: 'This coupon discounts café orders, not play sessions.',
+      },
+    }
+  const base = sessionBase(coupon, charges)
+  if (base <= 0)
+    return {
+      ok: false,
+      error: { code: 'session_empty', message: 'The session has no charge to discount yet.' },
+    }
+  if (coupon.min_devices > 0 && charges.liveDevices < coupon.min_devices)
+    return {
+      ok: false,
+      error: {
+        code: 'coupon_minimum',
+        message: `This coupon needs at least ${coupon.min_devices} devices.`,
+      },
+    }
+  if (coupon.min_subtotal_minor > 0 && base < coupon.min_subtotal_minor)
+    return {
+      ok: false,
+      error: {
+        code: 'coupon_minimum',
+        message: 'The session is below this coupon’s minimum.',
+      },
+    }
+  const amountMinor = discountOn(coupon, base)
+  if (amountMinor <= 0)
+    return {
+      ok: false,
+      error: { code: 'coupon_zero', message: 'This coupon gives no discount here.' },
+    }
+  return { ok: true, amountMinor }
+}
+
 function couponStatus(coupon: CouponRow, today: string) {
   if (!coupon.active) return 'inactive'
   if (coupon.valid_from && coupon.valid_from > today) return 'scheduled'
@@ -271,15 +392,7 @@ function parseCoupon(body: unknown): ParseResult {
     }
 
   const scope = SCOPES.includes(input.scope as CouponScope) ? (input.scope as CouponScope) : null
-  if (!scope)
-    return {
-      ok: false,
-      code: 'scope',
-      message:
-        input.scope === 'devices'
-          ? 'Device-time coupons are not available yet.'
-          : 'Pick what the coupon discounts.',
-    }
+  if (!scope) return { ok: false, code: 'scope', message: 'Pick what the coupon discounts.' }
 
   const discountType = input.discountType === 'fixed' ? 'fixed' : 'percent'
   let percentBp: number | null = null
@@ -613,6 +726,178 @@ export function registerCoupons(app: Hono<AppContext>) {
       .bind(now, now, id)
       .run()
     await audit(c, 'coupon.delete', 'coupons', id, couponView(before, '1970-01-01', []), null)
+    return c.json({ removed: true })
+  })
+
+  /** The live charges a session coupon is measured against. */
+  async function sessionCharges(
+    db: D1Database,
+    sessionId: string,
+    settings: Awaited<ReturnType<typeof getSettings>>,
+  ): Promise<SessionCharges | null> {
+    if (!settings) return null
+    const quote = await quoteSession(db, sessionId, settings, 'elapsed', undefined, nowIso())
+    if (!quote)
+      return {
+        timeMinor: 0,
+        itemsMinor: 0,
+        liveDevices: 0,
+      }
+    return {
+      timeMinor: quote.timeMinor,
+      itemsMinor: quote.itemsMinor,
+      liveDevices: quote.devices.length,
+    }
+  }
+
+  const sessionTotalsStatement = (
+    db: D1Database,
+    sessionId: string,
+    discountMinor: number,
+    totals: { timeMinor: number; itemsMinor: number; taxMinor: number; paidMinor: number },
+    now: string,
+  ) => {
+    const total = Math.max(0, totals.timeMinor + totals.itemsMinor - discountMinor + totals.taxMinor)
+    return db
+      .prepare(
+        `UPDATE play_sessions SET discount_minor = ?, time_amount_minor = ?,
+           total_minor = ?, balance_minor = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .bind(
+        discountMinor,
+        totals.timeMinor,
+        total,
+        Math.max(0, total - totals.paidMinor),
+        now,
+        sessionId,
+      )
+  }
+
+  // A play session takes one coupon: device time for a “devices” coupon, the
+  // whole visit for an “all” one. It replaces any coupon already on it.
+  app.post('/api/sessions/:id/coupon', async (c) => {
+    const sessionId = c.req.param('id')
+    const session = await c.env.DB.prepare(
+      'SELECT id, status, tax_minor, paid_minor FROM play_sessions WHERE id = ?',
+    )
+      .bind(sessionId)
+      .first<{ id: string; status: string; tax_minor: number; paid_minor: number }>()
+    if (!session) return fail(c, 404, 'session', 'Session not found.')
+    if (session.status !== 'open')
+      return fail(c, 409, 'closed', 'This session is already closed.')
+    const settings = await getSettings(c.env.DB)
+    if (!settings) return fail(c, 503, 'settings', 'Settings are missing.')
+    const body = await c.req.json().catch(() => null)
+    const code = typeof body?.code === 'string' ? body.code.trim() : ''
+    if (!code) return fail(c, 400, 'code', 'Enter a coupon code.')
+    const coupon = await loadCouponByCode(c.env.DB, code)
+    if (!coupon) return fail(c, 404, 'coupon', 'That coupon code is unknown.')
+
+    const charges = await sessionCharges(c.env.DB, sessionId, settings)
+    if (!charges) return fail(c, 503, 'settings', 'Settings are missing.')
+    const evaluation = evaluateSessionCoupon(coupon, charges, localDate(settings))
+    if (!evaluation.ok) return fail(c, 409, evaluation.error.code, evaluation.error.message)
+
+    const existing = await activeSessionCoupon(c.env.DB, sessionId)
+    const now = nowIso()
+    const statements: D1PreparedStatement[] = []
+    if (existing) {
+      statements.push(
+        c.env.DB.prepare('UPDATE coupon_redemptions SET voided_at = ? WHERE id = ?').bind(
+          now,
+          existing.redemption_id,
+        ),
+        c.env.DB.prepare(
+          `UPDATE coupons SET used_count = CASE WHEN used_count > 0 THEN used_count - 1 ELSE 0 END,
+             updated_at = ? WHERE id = ?`,
+        ).bind(now, existing.id),
+      )
+    }
+    statements.push(
+      c.env.DB.prepare(
+        `INSERT INTO coupon_redemptions
+           (id, coupon_id, session_id, amount_minor, lines_json, redeemed_by, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      ).bind(
+        crypto.randomUUID(),
+        coupon.id,
+        sessionId,
+        evaluation.amountMinor,
+        JSON.stringify({
+          scope: coupon.scope,
+          timeMinor: charges.timeMinor,
+          itemsMinor: charges.itemsMinor,
+        }),
+        c.get('staff').id,
+        now,
+      ),
+      c.env.DB.prepare(
+        'UPDATE coupons SET used_count = used_count + 1, updated_at = ? WHERE id = ?',
+      ).bind(now, coupon.id),
+      sessionTotalsStatement(
+        c.env.DB,
+        sessionId,
+        evaluation.amountMinor,
+        {
+          timeMinor: charges.timeMinor,
+          itemsMinor: charges.itemsMinor,
+          taxMinor: Number(session.tax_minor ?? 0),
+          paidMinor: Number(session.paid_minor ?? 0),
+        },
+        now,
+      ),
+    )
+    await c.env.DB.batch(statements)
+    await audit(
+      c,
+      'session.coupon',
+      'play_sessions',
+      sessionId,
+      existing ? { code: existing.code } : null,
+      { code: coupon.code, amountMinor: evaluation.amountMinor },
+    )
+    return c.json({
+      coupon: { code: coupon.code, amountMinor: evaluation.amountMinor },
+    })
+  })
+
+  app.delete('/api/sessions/:id/coupon', async (c) => {
+    const sessionId = c.req.param('id')
+    const session = await c.env.DB.prepare(
+      'SELECT id, status, tax_minor, paid_minor FROM play_sessions WHERE id = ?',
+    )
+      .bind(sessionId)
+      .first<{ id: string; status: string; tax_minor: number; paid_minor: number }>()
+    if (!session) return fail(c, 404, 'session', 'Session not found.')
+    const applied = await activeSessionCoupon(c.env.DB, sessionId)
+    if (!applied) return fail(c, 404, 'coupon', 'No coupon is applied to this session.')
+    const settings = await getSettings(c.env.DB)
+    const charges = await sessionCharges(c.env.DB, sessionId, settings)
+    const now = nowIso()
+    await c.env.DB.batch([
+      c.env.DB.prepare('UPDATE coupon_redemptions SET voided_at = ? WHERE id = ?').bind(
+        now,
+        applied.redemption_id,
+      ),
+      c.env.DB.prepare(
+        `UPDATE coupons SET used_count = CASE WHEN used_count > 0 THEN used_count - 1 ELSE 0 END,
+           updated_at = ? WHERE id = ?`,
+      ).bind(now, applied.id),
+      sessionTotalsStatement(
+        c.env.DB,
+        sessionId,
+        0,
+        {
+          timeMinor: charges?.timeMinor ?? 0,
+          itemsMinor: charges?.itemsMinor ?? 0,
+          taxMinor: Number(session.tax_minor ?? 0),
+          paidMinor: Number(session.paid_minor ?? 0),
+        },
+        now,
+      ),
+    ])
+    await audit(c, 'session.coupon_remove', 'play_sessions', sessionId, { code: applied.code }, null)
     return c.json({ removed: true })
   })
 }

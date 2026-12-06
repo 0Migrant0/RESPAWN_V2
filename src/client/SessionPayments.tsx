@@ -147,6 +147,13 @@ export function CloseDialog({
   const [method, setMethod] = useState('cash')
   const [reference, setReference] = useState('')
   const [loyalty, setLoyalty] = useState<LoyaltySelection>(emptySelection)
+  // The coupon already on the visit, plus the field for typing a new one.
+  const [coupon, setCoupon] = useState<{ code: string; amountMinor: number } | null>(
+    detail.coupon ?? null,
+  )
+  const [couponCode, setCouponCode] = useState('')
+  const [couponBusy, setCouponBusy] = useState(false)
+  const [quoteNonce, setQuoteNonce] = useState(0)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const decimals = detail.currency.decimals
@@ -168,7 +175,42 @@ export function CloseDialog({
       live = false
       clearTimeout(timer)
     }
-  }, [mode, minutes, detail.session.id])
+  }, [mode, minutes, detail.session.id, quoteNonce])
+
+  async function applyCoupon() {
+    const code = couponCode.trim()
+    if (!code) return
+    setCouponBusy(true)
+    setError('')
+    try {
+      const result = await api<{ coupon: { code: string; amountMinor: number } }>(
+        `/api/sessions/${detail.session.id}/coupon`,
+        { method: 'POST', body: JSON.stringify({ code }) },
+      )
+      setCoupon(result.coupon)
+      setCouponCode('')
+      // The discount is recomputed on the server, so ask for a fresh quote.
+      setQuoteNonce((value) => value + 1)
+    } catch (e) {
+      setError(errorText(e))
+    } finally {
+      setCouponBusy(false)
+    }
+  }
+
+  async function removeCoupon() {
+    setCouponBusy(true)
+    setError('')
+    try {
+      await api(`/api/sessions/${detail.session.id}/coupon`, { method: 'DELETE' })
+      setCoupon(null)
+      setQuoteNonce((value) => value + 1)
+    } catch (e) {
+      setError(errorText(e))
+    } finally {
+      setCouponBusy(false)
+    }
+  }
 
   async function submit(event: React.FormEvent) {
     event.preventDefault()
@@ -341,7 +383,10 @@ export function CloseDialog({
             <div className="totals">
               <div><span>الوقت</span><strong dir="ltr">{fmt(quote.timeMinor)}</strong></div>
               <div><span>الأصناف</span><strong dir="ltr">{fmt(quote.itemsMinor)}</strong></div>
-              <div><span>الخصم</span><strong dir="ltr">{fmt(quote.discountMinor)}</strong></div>
+              <div>
+                <span>{coupon ? `الخصم · ${coupon.code}` : 'الخصم'}</span>
+                <strong dir="ltr">{fmt(quote.discountMinor)}</strong>
+              </div>
               {loyaltyDiscount > 0 && (
                 <div>
                   <span>مكافأة بطاقة الولاء · {loyalty.cardCode}</span>
@@ -355,6 +400,54 @@ export function CloseDialog({
                 <strong dir="ltr">{fmt(Math.abs(balance))}</strong>
               </div>
             </div>
+          </div>
+        )}
+
+        {quote && (
+          <div className="coupon-apply">
+            <div className="section-head">
+              <div>
+                <h3>كوبون على الجلسة</h3>
+                <p className="muted tiny">
+                  كوبون «وقت الأجهزة» يخصم من وقت اللعب، وكوبون «الكل» يخصم من وقت اللعب
+                  وأصناف الجلسة معًا.
+                </p>
+              </div>
+            </div>
+            {coupon ? (
+              <div className="coupon-applied">
+                <span className="coupon-code" dir="ltr">{coupon.code}</span>
+                <span className="muted tiny">خصم {fmt(quote.discountMinor)}</span>
+                <button
+                  type="button"
+                  className="quiet tiny-btn danger"
+                  disabled={couponBusy}
+                  onClick={() => void removeCoupon()}
+                >
+                  إزالة
+                </button>
+              </div>
+            ) : (
+              <div className="coupon-entry">
+                <input
+                  className="input"
+                  dir="ltr"
+                  placeholder="RESPAWN10"
+                  maxLength={24}
+                  value={couponCode}
+                  aria-label="رمز الكوبون"
+                  onChange={(e) => setCouponCode(e.target.value.toUpperCase())}
+                />
+                <button
+                  type="button"
+                  className="primary tiny-btn"
+                  disabled={couponBusy || !couponCode.trim()}
+                  onClick={() => void applyCoupon()}
+                >
+                  {couponBusy ? 'جارٍ التطبيق…' : 'تطبيق الكوبون'}
+                </button>
+              </div>
+            )}
           </div>
         )}
 
