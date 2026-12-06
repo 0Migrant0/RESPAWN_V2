@@ -12,9 +12,11 @@ import {
 
 export function SettingsView({
   onSessionChanged,
+  onManageDevices,
   isOwner,
 }: {
   onSessionChanged: () => Promise<void>
+  onManageDevices: () => void
   isOwner: boolean
 }) {
   const [catalog, setCatalog] = useState<Catalog | null>(null)
@@ -291,10 +293,16 @@ export function SettingsView({
           <div>
             <h3>أسعار الساعة الافتراضية</h3>
             <p className="muted tiny">
-              لكل نوع جهاز سعر افتراضي يُستخدم في الحجز والجلسات. اتركه ٠ حتى تحدده.
+              سعر الساعة والأدنى مدة لكل نوع جهاز، ويُطبَّق على كل أجهزة هذا النوع. أما
+              إضافة جهاز أو تعديل اسمه أو حالته أو حذفه فمن قسم «الأجهزة».
             </p>
           </div>
-          <span className="pill" dir="ltr">{prefix}</span>
+          <div className="head-tools">
+            <span className="pill" dir="ltr">{prefix}</span>
+            <button className="quiet tiny-btn" type="button" onClick={onManageDevices}>
+              إدارة الأجهزة
+            </button>
+          </div>
         </div>
         <div className="rate-grid">
           {catalog.types.map((type) => (

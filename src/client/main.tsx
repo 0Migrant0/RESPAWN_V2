@@ -345,7 +345,11 @@ function Shell({
             {view === 'floor' && <FloorView onOpenSession={setSessionId} />}
             {view === 'admin' && <AdminView />}
             {view === 'settings' && (
-              <SettingsView onSessionChanged={onRefresh} isOwner={staff.role === 'superadmin'} />
+              <SettingsView
+                onSessionChanged={onRefresh}
+                onManageDevices={() => go('admin')}
+                isOwner={staff.role === 'superadmin'}
+              />
             )}
             {view === 'bookings' && <BookingsView />}
             {view === 'receipts' && <ReceiptsView onOpen={setReceiptId} />}
