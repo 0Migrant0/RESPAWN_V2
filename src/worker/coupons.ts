@@ -6,7 +6,7 @@
 import type { Hono } from 'hono'
 import { canManage, fail, nowIso, audit, type AppContext } from './context'
 import { getSettings } from './db'
-import { localDate, quoteSession } from './billing'
+import { localDate, quoteSession, type Quote } from './billing'
 
 export type CouponScope = 'order' | 'items' | 'devices' | 'all'
 export type CouponTargetType = 'product' | 'category' | 'device' | 'device_type'
@@ -262,6 +262,30 @@ export async function sessionCouponFor(
     return { discountMinor: 0, coupon }
   const discountMinor = discountOn(applied, base)
   return { discountMinor, coupon: { code: applied.code, amountMinor: discountMinor } }
+}
+
+/**
+ * Put the session's coupon on its quote. The amount is recomputed against the
+ * live charge (a percent coupon follows the growing time), and the totals are
+ * corrected when it differs from what the session last stored, so every screen
+ * that quotes a session shows the same figure close will charge.
+ */
+export async function applySessionCouponToQuote(
+  db: D1Database,
+  sessionId: string,
+  quote: Quote,
+): Promise<SessionCoupon | null> {
+  const { discountMinor, coupon } = await sessionCouponFor(db, sessionId, {
+    timeMinor: quote.timeMinor,
+    itemsMinor: quote.itemsMinor,
+    liveDevices: quote.devices.length,
+  })
+  if (discountMinor !== quote.discountMinor) {
+    quote.discountMinor = discountMinor
+    quote.totalMinor = quote.timeMinor + quote.itemsMinor - discountMinor + quote.taxMinor
+    quote.balanceMinor = quote.totalMinor - quote.paidMinor
+  }
+  return coupon
 }
 
 export type SessionCouponEvaluation =

@@ -7,9 +7,8 @@ import {
   nextReceiptNumber,
   quoteSession,
   type BillingMode,
-  type Quote,
 } from './billing'
-import { sessionCouponFor, type SessionCoupon } from './coupons'
+import { applySessionCouponToQuote } from './coupons'
 import { isDate } from './bookings'
 import { requireApproval } from './approval'
 import {
@@ -101,29 +100,6 @@ async function listPayments(db: D1Database, sessionId: string): Promise<PaymentV
   }))
 }
 
-/**
- * Put the session's coupon on its quote. The amount is recomputed against the
- * live charge (a percent coupon follows the growing time), never trusted from
- * the moment it was typed.
- */
-async function applySessionCoupon(
-  db: D1Database,
-  sessionId: string,
-  quote: Quote,
-): Promise<SessionCoupon | null> {
-  const { discountMinor, coupon } = await sessionCouponFor(db, sessionId, {
-    timeMinor: quote.timeMinor,
-    itemsMinor: quote.itemsMinor,
-    liveDevices: quote.devices.length,
-  })
-  if (discountMinor !== quote.discountMinor) {
-    quote.discountMinor = discountMinor
-    quote.totalMinor = quote.timeMinor + quote.itemsMinor - discountMinor + quote.taxMinor
-    quote.balanceMinor = quote.totalMinor - quote.paidMinor
-  }
-  return coupon
-}
-
 export function registerStage3(app: Hono<AppContext>) {
   app.post('/api/sessions/:id/quote', async (c) => {
     const session = await loadSession(c.env.DB, c.req.param('id'))
@@ -154,7 +130,7 @@ export function registerStage3(app: Hono<AppContext>) {
       nowIso(),
     )
     if (!quote) return fail(c, 404, 'session', 'Session not found.')
-    const coupon = await applySessionCoupon(c.env.DB, session.id, quote)
+    const coupon = await applySessionCouponToQuote(c.env.DB, session.id, quote)
     return c.json({
       quote,
       coupon,
@@ -257,7 +233,7 @@ export function registerStage3(app: Hono<AppContext>) {
       endAt,
     )
     if (!quote) return fail(c, 404, 'session', 'Session not found.')
-    await applySessionCoupon(c.env.DB, session.id, quote)
+    await applySessionCouponToQuote(c.env.DB, session.id, quote)
 
     // The card may ride the session from the desk (a walk-in) or be typed here;
     // either way it is one card for the whole visit. Taking the dialog's card

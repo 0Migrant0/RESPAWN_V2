@@ -390,11 +390,14 @@ describe('portal on Postgres', () => {
     const detail = await call(`/api/sessions/${sessionId}`, { token })
     const detailBody = (await detail.json()) as {
       coupon: { code: string; amountMinor: number } | null
-      totals: { discountMinor: number }
+      totals: { discountMinor: number; timeMinor: number; totalMinor: number }
     }
     expect(detailBody.coupon?.code).toBe('SESSION10')
     expect(detailBody.coupon?.amountMinor).toBe(1_500)
-    expect(detailBody.totals.discountMinor).toBe(1_500)
+    // The open screen quotes the visit live, so its numbers are the close's.
+    expect(detailBody.totals.discountMinor).toBe(quoteBody.quote.discountMinor)
+    expect(detailBody.totals.timeMinor).toBe(quoteBody.quote.timeMinor)
+    expect(detailBody.totals.totalMinor).toBe(quoteBody.quote.totalMinor)
 
     // An order coupon has nothing to discount here.
     await call('/api/coupons', {

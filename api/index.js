@@ -4287,517 +4287,6 @@ function registerStage1(app) {
   });
 }
 
-// src/worker/approval.ts
-var MAX_APPROVAL_ATTEMPTS = 5;
-var APPROVAL_LOCK_MINUTES = 15;
-async function requireApproval(c, amountMinor, rawSecret) {
-  const staff = c.get("staff");
-  if (staff.role === "superadmin")
-    return { ok: true, approvedBy: staff.id };
-  const settings = await getSettings(c.env.DB);
-  const threshold = Number(settings?.approval_threshold_minor ?? 0);
-  if (threshold <= 0 || amountMinor < threshold)
-    return { ok: true, approvedBy: null };
-  const secret = typeof rawSecret === "string" ? rawSecret : "";
-  if (!secret)
-    return {
-      ok: false,
-      response: fail(c, 403, "approval_required", "This amount needs the owner password to approve it.")
-    };
-  const db = c.env.DB;
-  const state = await db.prepare("SELECT failed_attempts, locked_until FROM approval_attempts WHERE staff_id = ?").bind(staff.id).first();
-  const nowMs = Date.now();
-  if (state?.locked_until && new Date(state.locked_until).getTime() > nowMs)
-    return {
-      ok: false,
-      response: fail(c, 423, "approval_locked", `Too many wrong owner passwords. Try again in ${APPROVAL_LOCK_MINUTES} minutes.`)
-    };
-  let attempts = state?.locked_until ? 0 : Number(state?.failed_attempts ?? 0);
-  const owners = await db.prepare(`SELECT id, password_hash FROM staff
-        WHERE role = 'superadmin' AND status = 'active' AND deleted_at IS NULL`).all();
-  for (const owner of owners.results ?? []) {
-    if (await verifySecret(secret, owner.password_hash)) {
-      if (state)
-        await db.prepare("DELETE FROM approval_attempts WHERE staff_id = ?").bind(staff.id).run();
-      return { ok: true, approvedBy: owner.id };
-    }
-  }
-  attempts += 1;
-  const locked = attempts >= MAX_APPROVAL_ATTEMPTS;
-  const lockedUntil = locked ? new Date(nowMs + APPROVAL_LOCK_MINUTES * 60000).toISOString() : null;
-  await db.prepare(`INSERT INTO approval_attempts (staff_id, failed_attempts, locked_until, updated_at)
-       VALUES (?, ?, ?, ?)
-       ON CONFLICT(staff_id) DO UPDATE SET
-         failed_attempts = excluded.failed_attempts,
-         locked_until = excluded.locked_until,
-         updated_at = excluded.updated_at`).bind(staff.id, attempts, lockedUntil, nowIso()).run();
-  if (locked)
-    return {
-      ok: false,
-      response: fail(c, 423, "approval_locked", `Too many wrong owner passwords. Try again in ${APPROVAL_LOCK_MINUTES} minutes.`)
-    };
-  return {
-    ok: false,
-    response: fail(c, 403, "approval_invalid", "The owner password is not correct.")
-  };
-}
-
-// src/worker/sessions.ts
-async function recompute(db, sessionId, orderId) {
-  const totals = await db.prepare(`SELECT COALESCE(SUM(line_total_minor), 0) AS items
-         FROM order_items WHERE order_id = ? AND status = 'active'`).bind(orderId).first();
-  const items = Number(totals?.items ?? 0);
-  await db.batch([
-    db.prepare(`UPDATE orders SET subtotal_minor = ?, item_discount_minor = 0,
-           order_discount_minor = 0, tax_minor = 0,
-           total_minor = ?, updated_at = ?
-         WHERE id = ?`).bind(items, items, nowIso(), orderId),
-    db.prepare(`UPDATE play_sessions SET items_amount_minor = ?,
-           total_minor = time_amount_minor + ? - discount_minor + tax_minor,
-           balance_minor = MAX(0, time_amount_minor + ? - discount_minor + tax_minor - paid_minor),
-           updated_at = ?
-         WHERE id = ?`).bind(items, items, items, nowIso(), sessionId)
-  ]);
-  return items;
-}
-async function openOrder(db, sessionId) {
-  const row = await db.prepare(`SELECT id FROM orders WHERE session_id = ? AND status = 'open' LIMIT 1`).bind(sessionId).first();
-  return row?.id ?? null;
-}
-var itemView = (row) => ({
-  id: row.id,
-  seq: row.seq,
-  name: row.name_snapshot,
-  category: row.category_snapshot,
-  qty: row.qty,
-  unitPriceMinor: row.unit_price_minor,
-  lineTotalMinor: row.line_total_minor,
-  status: row.status,
-  voidReason: row.void_reason,
-  addedAt: row.created_at
-});
-function registerStage2(app) {
-  app.post("/api/sessions", async (c) => {
-    const staff = c.get("staff");
-    const body = await c.req.json().catch(() => null);
-    const tableId = typeof body?.tableId === "string" && body.tableId ? body.tableId : null;
-    const deviceIds = Array.isArray(body?.deviceIds) ? [
-      ...new Set(body.deviceIds.filter((id) => typeof id === "string"))
-    ] : [];
-    let table = null;
-    if (tableId) {
-      table = await c.env.DB.prepare(`SELECT id, name FROM cafe_tables
-          WHERE id = ? AND deleted_at IS NULL AND active = 1`).bind(tableId).first();
-      if (!table)
-        return fail(c, 404, "table", "Table not found or inactive.");
-      const live = await c.env.DB.prepare(`SELECT id FROM play_sessions WHERE table_id = ? AND status = 'open'`).bind(tableId).first();
-      if (live)
-        return fail(c, 409, "session_open", "This table already has a live session.");
-    }
-    if (!tableId && deviceIds.length === 0)
-      return fail(c, 400, "device", "Pick a device or a table to start a session.");
-    if (deviceIds.length) {
-      const marks = deviceIds.map(() => "?").join(",");
-      const available = await c.env.DB.prepare(`SELECT d.id FROM devices d
-          WHERE d.id IN (${marks}) AND d.deleted_at IS NULL AND d.status = 'available'
-            AND NOT EXISTS (
-              SELECT 1 FROM session_devices sd
-               WHERE sd.device_id = d.id AND sd.released_at IS NULL
-            )`).bind(...deviceIds).all();
-      if ((available.results ?? []).length !== deviceIds.length)
-        return fail(c, 400, "device", "A chosen device is not available.");
-    }
-    const settings = await getSettings(c.env.DB);
-    if (!settings)
-      return fail(c, 503, "settings", "Settings are missing.");
-    const rawPlanned = body?.plannedMinutes;
-    let plannedMinutes = null;
-    if (deviceIds.length && rawPlanned !== undefined && rawPlanned !== null && rawPlanned !== "") {
-      const value = Number(rawPlanned);
-      if (!Number.isInteger(value) || value < 15 || value > settings.max_session_minutes)
-        return fail(c, 400, "planned", `Planned time must be between 15 and ${settings.max_session_minutes} minutes.`);
-      plannedMinutes = value;
-    }
-    const sessionId = crypto.randomUUID();
-    const orderId = crypto.randomUUID();
-    const now = nowIso();
-    const program = loyaltyProgram(settings);
-    let bookingId = null;
-    let loyaltyCustomerId = null;
-    if (tableId) {
-      const seated = await c.env.DB.prepare(`SELECT id, loyalty_customer_id FROM bookings
-          WHERE table_id = ? AND status = 'seated'
-          ORDER BY starts_at DESC LIMIT 1`).bind(tableId).first();
-      if (seated) {
-        bookingId = seated.id;
-        loyaltyCustomerId = seated.loyalty_customer_id;
-      }
-    }
-    const loyaltyCode = normalizeCard(body?.loyaltyCode);
-    if (loyaltyCode) {
-      if (!program.enabled)
-        return fail(c, 409, "loyalty_disabled", "Enable the loyalty program first.");
-      const card = await loadCustomerByCode(c.env.DB, loyaltyCode);
-      if (!card)
-        return fail(c, 404, "loyalty_card", "No loyalty card matches that code.");
-      if (card.status !== "active")
-        return fail(c, 409, "loyalty_blocked", "This loyalty card is blocked.");
-      loyaltyCustomerId = card.id;
-    }
-    const plannedEndAt = plannedMinutes ? new Date(new Date(now).getTime() + plannedMinutes * 60000).toISOString() : null;
-    const statements = [
-      c.env.DB.prepare(`INSERT INTO play_sessions
-           (id, booking_id, table_id, status, started_at, planned_end_at,
-            table_rate_minor, loyalty_customer_id, opened_by, created_at, updated_at)
-         VALUES (?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?)`).bind(sessionId, bookingId, tableId, now, plannedEndAt, 0, loyaltyCustomerId, staff.id, now, now),
-      await legacyInsert(c.env.DB, "orders", ["id", "session_id", "table_id", "kind", "status", "created_by", "created_at", "updated_at"], [orderId, sessionId, tableId, "session", "open", staff.id, now, now], {
-        table_label: table?.name ?? "",
-        staff_id: staff.id,
-        staff_name: staff.full_name
-      })
-    ];
-    for (const deviceId of deviceIds)
-      statements.push(c.env.DB.prepare(`INSERT INTO session_devices
-             (id, session_id, device_id, hourly_rate_minor, added_at, added_by)
-           SELECT ?, ?, ?, t.hourly_rate_minor, ?, ?
-             FROM devices d JOIN device_types t ON t.id = d.device_type_id
-            WHERE d.id = ?`).bind(crypto.randomUUID(), sessionId, deviceId, now, staff.id, deviceId));
-    try {
-      await c.env.DB.batch(statements);
-    } catch (error) {
-      if (/UNIQUE constraint/i.test(String(error)))
-        return fail(c, 409, "session_open", "This table or device is already in a live session.");
-      console.error("session start failed", error);
-      return fail(c, 500, "server", "The session could not be started. Please try again.");
-    }
-    await audit(c, "session.start", "play_sessions", sessionId, null, {
-      tableId,
-      bookingId,
-      deviceIds,
-      loyalty: loyaltyCustomerId ? { customerId: loyaltyCustomerId, cardCode: loyaltyCode || null } : null
-    });
-    return c.json({ session: { id: sessionId } }, 201);
-  });
-  app.get("/api/sessions/:id", async (c) => {
-    const id = c.req.param("id");
-    const row = await c.env.DB.prepare(`SELECT ps.*, ct.name AS table_name, s.full_name AS staff_name,
-              lc.card_code AS loyalty_card_code, lc.name AS loyalty_customer_name,
-              (SELECT GROUP_CONCAT(d.label, ' + ')
-                 FROM session_devices sd JOIN devices d ON d.id = sd.device_id
-                WHERE sd.session_id = ps.id) AS device_names
-         FROM play_sessions ps
-         LEFT JOIN cafe_tables ct ON ct.id = ps.table_id
-         LEFT JOIN loyalty_customers lc ON lc.id = ps.loyalty_customer_id
-         JOIN staff s ON s.id = ps.opened_by
-        WHERE ps.id = ?`).bind(id).first();
-    if (!row)
-      return fail(c, 404, "session", "Session not found.");
-    const order = await openOrder(c.env.DB, id);
-    const [devices, menu, settings, availableDevices, moveTables] = await Promise.all([
-      c.env.DB.prepare(`SELECT sd.id, sd.device_id, sd.hourly_rate_minor, sd.added_at,
-                d.label, t.code AS type_code
-           FROM session_devices sd
-           JOIN devices d ON d.id = sd.device_id
-           JOIN device_types t ON t.id = d.device_type_id
-          WHERE sd.session_id = ? AND sd.released_at IS NULL
-          ORDER BY sd.added_at`).bind(id).all(),
-      c.env.DB.prepare(`SELECT p.id, p.name, p.price_minor, c.name AS category
-           FROM products p JOIN product_categories c ON c.id = p.category_id
-          WHERE p.available = 1 AND p.deleted_at IS NULL
-          ORDER BY c.sort_order, p.sort_order, p.name`).all(),
-      getSettings(c.env.DB),
-      c.env.DB.prepare(`SELECT d.id, d.label, t.code AS type_code, t.hourly_rate_minor
-           FROM devices d
-           JOIN device_types t ON t.id = d.device_type_id
-          WHERE d.deleted_at IS NULL AND d.status = 'available'
-            AND d.id NOT IN (SELECT device_id FROM session_devices WHERE released_at IS NULL)
-          ORDER BY t.sort_order, d.label`).all(),
-      c.env.DB.prepare(`SELECT id, name FROM cafe_tables ct
-          WHERE ct.deleted_at IS NULL AND ct.active = 1
-            AND NOT EXISTS (
-              SELECT 1 FROM play_sessions ps
-               WHERE ps.table_id = ct.id AND ps.status = 'open'
-            )
-          ORDER BY ct.sort_order, ct.name`).all()
-    ]);
-    const itemRows = order ? await c.env.DB.prepare(`SELECT id, seq, name_snapshot, category_snapshot, qty, unit_price_minor,
-                  line_total_minor, status, void_reason, created_at
-             FROM order_items WHERE order_id = ? ORDER BY seq`).bind(order).all() : { results: [] };
-    const [paymentsResult, receiptRow, couponRow] = await Promise.all([
-      c.env.DB.prepare(`SELECT p.id, p.amount_minor, p.direction, p.kind, p.method, p.reference,
-                p.created_at, st.full_name AS taken_by_name
-           FROM payments p JOIN staff st ON st.id = p.taken_by
-          WHERE p.session_id = ? AND p.voided_at IS NULL
-          ORDER BY p.created_at`).bind(id).all(),
-      c.env.DB.prepare(`SELECT id FROM receipts WHERE session_id = ? AND kind = 'session' LIMIT 1`).bind(id).first(),
-      c.env.DB.prepare(`SELECT c.code, cr.amount_minor
-           FROM coupon_redemptions cr
-           JOIN coupons c ON c.id = cr.coupon_id
-          WHERE cr.session_id = ? AND cr.voided_at IS NULL
-          LIMIT 1`).bind(id).first()
-    ]);
-    return c.json({
-      session: {
-        id: row.id,
-        tableId: row.table_id,
-        tableName: row.table_name ?? row.device_names ?? "جلسة",
-        status: row.status,
-        startedAt: row.started_at,
-        tableRateMinor: Number(row.table_rate_minor ?? 0),
-        plannedEndAt: row.planned_end_at,
-        endedAt: row.ended_at,
-        openedBy: row.staff_name,
-        billedMinutes: row.billed_minutes,
-        attention: row.status === "open" && settings ? sessionAttention(settings, { started_at: row.started_at, planned_end_at: row.planned_end_at }, new Date) : null
-      },
-      devices: (devices.results ?? []).map((device) => ({
-        id: device.id,
-        deviceId: device.device_id,
-        label: device.label,
-        typeCode: device.type_code,
-        hourlyRateMinor: device.hourly_rate_minor,
-        addedAt: device.added_at
-      })),
-      coupon: couponRow ? { code: couponRow.code, amountMinor: couponRow.amount_minor } : null,
-      loyaltyCard: row.loyalty_customer_id ? {
-        customerId: row.loyalty_customer_id,
-        cardCode: row.loyalty_card_code ?? "",
-        customerName: row.loyalty_customer_name ?? ""
-      } : null,
-      items: (itemRows.results ?? []).map(itemView),
-      menu: (menu.results ?? []).map((product) => ({
-        id: product.id,
-        name: product.name,
-        priceMinor: product.price_minor,
-        category: product.category
-      })),
-      totals: {
-        itemsMinor: row.items_amount_minor,
-        timeMinor: row.time_amount_minor,
-        discountMinor: row.discount_minor,
-        taxMinor: row.tax_minor,
-        totalMinor: row.total_minor,
-        paidMinor: row.paid_minor,
-        balanceMinor: row.status === "open" ? Math.max(0, row.balance_minor) : row.balance_minor,
-        creditMinor: Math.max(0, row.paid_minor - row.total_minor)
-      },
-      currency: {
-        symbol: settings?.currency_symbol ?? "ل.س",
-        decimals: settings?.currency_decimals ?? 0
-      },
-      payments: (paymentsResult.results ?? []).map((payment) => ({
-        id: payment.id,
-        amountMinor: payment.amount_minor,
-        direction: payment.direction,
-        kind: payment.kind,
-        method: payment.method,
-        reference: payment.reference,
-        createdAt: payment.created_at,
-        takenBy: payment.taken_by_name
-      })),
-      receiptId: receiptRow?.id ?? null,
-      canVoid: canManage(c.get("staff")),
-      canAddCustom: canManage(c.get("staff")),
-      availableDevices: row.status === "open" ? (availableDevices.results ?? []).map((device) => ({
-        id: device.id,
-        label: device.label,
-        typeCode: device.type_code,
-        hourlyRateMinor: device.hourly_rate_minor
-      })) : [],
-      tables: row.status === "open" ? (moveTables.results ?? []).map((table) => ({ id: table.id, name: table.name })) : [],
-      canPay: row.status === "open",
-      billing: {
-        maxMinutes: settings?.max_session_minutes ?? 1440,
-        roundingMinutes: settings?.rounding_minutes ?? 1,
-        minimumChargeMinutes: settings?.minimum_charge_minutes ?? 0
-      },
-      wallet: {
-        name: settings?.ewallet_name ?? null,
-        address: settings?.ewallet_address ?? null,
-        hasQr: Boolean(settings?.ewallet_qr_r2_key)
-      }
-    });
-  });
-  app.post("/api/sessions/:id/items", async (c) => {
-    const staff = c.get("staff");
-    const sessionId = c.req.param("id");
-    const session = await c.env.DB.prepare(`SELECT id, status FROM play_sessions WHERE id = ?`).bind(sessionId).first();
-    if (!session)
-      return fail(c, 404, "session", "Session not found.");
-    if (session.status !== "open")
-      return fail(c, 409, "session_closed", "This session is closed.");
-    const orderId = await openOrder(c.env.DB, sessionId);
-    if (!orderId)
-      return fail(c, 409, "order", "This session has no open order.");
-    const body = await c.req.json().catch(() => null);
-    const qty = Number(body?.qty ?? 1);
-    if (!Number.isInteger(qty) || qty < 1 || qty > 99)
-      return fail(c, 400, "qty", "Quantity must be between 1 and 99.");
-    const note = typeof body?.note === "string" ? body.note.trim().slice(0, 200) : null;
-    let name = "";
-    let price = 0;
-    let category = null;
-    let productId = null;
-    if (typeof body?.productId === "string" && body.productId) {
-      const product = await c.env.DB.prepare(`SELECT p.id, p.name, p.price_minor, c.name AS category
-           FROM products p JOIN product_categories c ON c.id = p.category_id
-          WHERE p.id = ? AND p.available = 1 AND p.deleted_at IS NULL`).bind(body.productId).first();
-      if (!product)
-        return fail(c, 404, "product", "That menu item is not available.");
-      productId = product.id;
-      name = product.name;
-      price = product.price_minor;
-      category = product.category;
-    } else {
-      if (!canManage(staff))
-        return fail(c, 403, "role", "Only an admin can add a custom-priced item.");
-      name = typeof body?.name === "string" ? body.name.trim() : "";
-      price = Number(body?.unitPriceMinor);
-      if (name.length < 1 || name.length > 80)
-        return fail(c, 400, "name", "Enter the item name.");
-      if (!Number.isInteger(price) || price < 0 || price > 1e8)
-        return fail(c, 400, "price", "Enter a valid price.");
-      category = "Custom";
-    }
-    const id = crypto.randomUUID();
-    const now = nowIso();
-    await c.env.DB.prepare(`INSERT INTO order_items
-         (id, order_id, seq, product_id, name_snapshot, category_snapshot, qty,
-          unit_price_minor, line_discount_minor, line_total_minor, note,
-          status, added_by, created_at, updated_at)
-       SELECT ?, ?, COALESCE(MAX(seq), 0) + 1, ?, ?, ?, ?, ?, 0, ?, ?, 'active', ?, ?, ?
-         FROM order_items WHERE order_id = ?`).bind(id, orderId, productId, name, category, qty, price, price * qty, note, staff.id, now, now, orderId).run();
-    const itemsMinor = await recompute(c.env.DB, sessionId, orderId);
-    await audit(c, "item.add", "order_items", id, null, {
-      sessionId,
-      name,
-      qty,
-      unitPriceMinor: price
-    });
-    const row = await c.env.DB.prepare(`SELECT id, seq, name_snapshot, category_snapshot, qty, unit_price_minor,
-              line_total_minor, status, void_reason, created_at
-         FROM order_items WHERE id = ?`).bind(id).first();
-    return c.json({ item: row ? itemView(row) : null, totals: { itemsMinor } }, 201);
-  });
-  app.post("/api/order-items/:id/void", async (c) => {
-    const staff = c.get("staff");
-    if (!canManage(staff))
-      return fail(c, 403, "role", "Only an admin can void an item.");
-    const id = c.req.param("id");
-    const item = await c.env.DB.prepare(`SELECT oi.id, oi.status, oi.name_snapshot, oi.line_total_minor,
-              oi.order_id, o.session_id,
-              o.status AS order_status, ps.status AS session_status
-         FROM order_items oi
-         JOIN orders o ON o.id = oi.order_id
-         JOIN play_sessions ps ON ps.id = o.session_id
-        WHERE oi.id = ?`).bind(id).first();
-    if (!item)
-      return fail(c, 404, "item", "Item not found.");
-    if (item.status === "void")
-      return fail(c, 409, "void", "That item is already voided.");
-    if (item.order_status !== "open" || item.session_status !== "open")
-      return fail(c, 409, "closed", "This session is closed; use a refund instead.");
-    const body = await c.req.json().catch(() => null);
-    const reason = typeof body?.reason === "string" && body.reason.trim() ? body.reason.trim().slice(0, 200) : null;
-    const approval = await requireApproval(c, Number(item.line_total_minor ?? 0), body?.approvalSecret);
-    if (!approval.ok)
-      return approval.response;
-    const now = nowIso();
-    await c.env.DB.prepare(`UPDATE order_items SET status = 'void', voided_by = ?, voided_at = ?,
-         void_reason = ?, approval_by = ?, updated_at = ? WHERE id = ?`).bind(staff.id, now, reason, approval.approvedBy, now, id).run();
-    const itemsMinor = await recompute(c.env.DB, item.session_id, item.order_id);
-    await audit(c, "item.void", "order_items", id, { status: "active" }, {
-      status: "void",
-      reason,
-      name: item.name_snapshot,
-      amountMinor: item.line_total_minor,
-      approvedBy: approval.approvedBy
-    });
-    return c.json({ ok: true, totals: { itemsMinor } });
-  });
-  app.post("/api/sessions/:id/devices", async (c) => {
-    const staff = c.get("staff");
-    const session = await c.env.DB.prepare("SELECT id, status FROM play_sessions WHERE id = ?").bind(c.req.param("id")).first();
-    if (!session)
-      return fail(c, 404, "session", "Session not found.");
-    if (session.status !== "open")
-      return fail(c, 409, "closed", "This session is already closed.");
-    const body = await c.req.json().catch(() => null);
-    const deviceId = typeof body?.deviceId === "string" ? body.deviceId : "";
-    if (!deviceId)
-      return fail(c, 400, "device", "Pick a device.");
-    const device = await c.env.DB.prepare(`SELECT d.id, d.label, t.hourly_rate_minor
-         FROM devices d JOIN device_types t ON t.id = d.device_type_id
-        WHERE d.id = ? AND d.deleted_at IS NULL AND d.status = 'available'`).bind(deviceId).first();
-    if (!device)
-      return fail(c, 400, "device", "This device is not available.");
-    const live = await c.env.DB.prepare("SELECT 1 AS live FROM session_devices WHERE device_id = ? AND released_at IS NULL").bind(deviceId).first();
-    if (live)
-      return fail(c, 409, "device_live", "This device is already in a live session.");
-    const id = crypto.randomUUID();
-    const now = nowIso();
-    try {
-      await c.env.DB.prepare(`INSERT INTO session_devices
-           (id, session_id, device_id, hourly_rate_minor, added_at, added_by)
-         VALUES (?, ?, ?, ?, ?, ?)`).bind(id, session.id, device.id, device.hourly_rate_minor, now, staff.id).run();
-    } catch {
-      return fail(c, 409, "device_live", "This device is already in a live session.");
-    }
-    await audit(c, "session.device_add", "session_devices", id, null, {
-      sessionId: session.id,
-      deviceId: device.id,
-      label: device.label,
-      hourlyRateMinor: device.hourly_rate_minor
-    });
-    return c.json({
-      device: {
-        id,
-        deviceId: device.id,
-        label: device.label,
-        hourlyRateMinor: device.hourly_rate_minor,
-        addedAt: now
-      }
-    }, 201);
-  });
-  app.patch("/api/sessions/:id/table", async (c) => {
-    const session = await c.env.DB.prepare(`SELECT ps.id, ps.table_id, ps.status, ct.name AS table_name
-         FROM play_sessions ps LEFT JOIN cafe_tables ct ON ct.id = ps.table_id
-        WHERE ps.id = ?`).bind(c.req.param("id")).first();
-    if (!session)
-      return fail(c, 404, "session", "Session not found.");
-    if (session.status !== "open")
-      return fail(c, 409, "closed", "This session is already closed.");
-    const body = await c.req.json().catch(() => null);
-    const tableId = typeof body?.tableId === "string" ? body.tableId : "";
-    if (!tableId)
-      return fail(c, 400, "table", "Pick a table.");
-    if (tableId === session.table_id)
-      return fail(c, 400, "same_table", "The session is already on this table.");
-    const table = await c.env.DB.prepare(`SELECT id, name FROM cafe_tables
-        WHERE id = ? AND deleted_at IS NULL AND active = 1`).bind(tableId).first();
-    if (!table)
-      return fail(c, 404, "table", "Table not found or inactive.");
-    const live = await c.env.DB.prepare(`SELECT id FROM play_sessions WHERE table_id = ? AND status = 'open'`).bind(tableId).first();
-    if (live)
-      return fail(c, 409, "table_live", "That table already has a live session.");
-    const now = nowIso();
-    try {
-      await c.env.DB.batch([
-        c.env.DB.prepare("UPDATE play_sessions SET table_id = ?, updated_at = ? WHERE id = ?").bind(tableId, now, session.id),
-        c.env.DB.prepare(`UPDATE orders SET table_id = ?, updated_at = ?
-            WHERE session_id = ? AND status = 'open'`).bind(tableId, now, session.id)
-      ]);
-    } catch {
-      return fail(c, 409, "table_live", "That table already has a live session.");
-    }
-    await audit(c, "session.move", "play_sessions", session.id, { tableId: session.table_id }, {
-      tableId,
-      tableName: table.name
-    });
-    return c.json({ table });
-  });
-}
-
 // src/worker/coupons.ts
 var SCOPES = ["order", "items", "devices", "all"];
 var TARGET_TYPES = ["product", "category"];
@@ -4922,6 +4411,19 @@ async function sessionCouponFor(db, sessionId, charges) {
     return { discountMinor: 0, coupon };
   const discountMinor = discountOn(applied, base);
   return { discountMinor, coupon: { code: applied.code, amountMinor: discountMinor } };
+}
+async function applySessionCouponToQuote(db, sessionId, quote) {
+  const { discountMinor, coupon } = await sessionCouponFor(db, sessionId, {
+    timeMinor: quote.timeMinor,
+    itemsMinor: quote.itemsMinor,
+    liveDevices: quote.devices.length
+  });
+  if (discountMinor !== quote.discountMinor) {
+    quote.discountMinor = discountMinor;
+    quote.totalMinor = quote.timeMinor + quote.itemsMinor - discountMinor + quote.taxMinor;
+    quote.balanceMinor = quote.totalMinor - quote.paidMinor;
+  }
+  return coupon;
 }
 function evaluateSessionCoupon(coupon, charges, today) {
   if (!coupon.active)
@@ -5355,6 +4857,538 @@ function registerCoupons(app) {
   });
 }
 
+// src/worker/approval.ts
+var MAX_APPROVAL_ATTEMPTS = 5;
+var APPROVAL_LOCK_MINUTES = 15;
+async function requireApproval(c, amountMinor, rawSecret) {
+  const staff = c.get("staff");
+  if (staff.role === "superadmin")
+    return { ok: true, approvedBy: staff.id };
+  const settings = await getSettings(c.env.DB);
+  const threshold = Number(settings?.approval_threshold_minor ?? 0);
+  if (threshold <= 0 || amountMinor < threshold)
+    return { ok: true, approvedBy: null };
+  const secret = typeof rawSecret === "string" ? rawSecret : "";
+  if (!secret)
+    return {
+      ok: false,
+      response: fail(c, 403, "approval_required", "This amount needs the owner password to approve it.")
+    };
+  const db = c.env.DB;
+  const state = await db.prepare("SELECT failed_attempts, locked_until FROM approval_attempts WHERE staff_id = ?").bind(staff.id).first();
+  const nowMs = Date.now();
+  if (state?.locked_until && new Date(state.locked_until).getTime() > nowMs)
+    return {
+      ok: false,
+      response: fail(c, 423, "approval_locked", `Too many wrong owner passwords. Try again in ${APPROVAL_LOCK_MINUTES} minutes.`)
+    };
+  let attempts = state?.locked_until ? 0 : Number(state?.failed_attempts ?? 0);
+  const owners = await db.prepare(`SELECT id, password_hash FROM staff
+        WHERE role = 'superadmin' AND status = 'active' AND deleted_at IS NULL`).all();
+  for (const owner of owners.results ?? []) {
+    if (await verifySecret(secret, owner.password_hash)) {
+      if (state)
+        await db.prepare("DELETE FROM approval_attempts WHERE staff_id = ?").bind(staff.id).run();
+      return { ok: true, approvedBy: owner.id };
+    }
+  }
+  attempts += 1;
+  const locked = attempts >= MAX_APPROVAL_ATTEMPTS;
+  const lockedUntil = locked ? new Date(nowMs + APPROVAL_LOCK_MINUTES * 60000).toISOString() : null;
+  await db.prepare(`INSERT INTO approval_attempts (staff_id, failed_attempts, locked_until, updated_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(staff_id) DO UPDATE SET
+         failed_attempts = excluded.failed_attempts,
+         locked_until = excluded.locked_until,
+         updated_at = excluded.updated_at`).bind(staff.id, attempts, lockedUntil, nowIso()).run();
+  if (locked)
+    return {
+      ok: false,
+      response: fail(c, 423, "approval_locked", `Too many wrong owner passwords. Try again in ${APPROVAL_LOCK_MINUTES} minutes.`)
+    };
+  return {
+    ok: false,
+    response: fail(c, 403, "approval_invalid", "The owner password is not correct.")
+  };
+}
+
+// src/worker/sessions.ts
+async function recompute(db, sessionId, orderId) {
+  const totals = await db.prepare(`SELECT COALESCE(SUM(line_total_minor), 0) AS items
+         FROM order_items WHERE order_id = ? AND status = 'active'`).bind(orderId).first();
+  const items = Number(totals?.items ?? 0);
+  await db.batch([
+    db.prepare(`UPDATE orders SET subtotal_minor = ?, item_discount_minor = 0,
+           order_discount_minor = 0, tax_minor = 0,
+           total_minor = ?, updated_at = ?
+         WHERE id = ?`).bind(items, items, nowIso(), orderId),
+    db.prepare(`UPDATE play_sessions SET items_amount_minor = ?,
+           total_minor = time_amount_minor + ? - discount_minor + tax_minor,
+           balance_minor = MAX(0, time_amount_minor + ? - discount_minor + tax_minor - paid_minor),
+           updated_at = ?
+         WHERE id = ?`).bind(items, items, items, nowIso(), sessionId)
+  ]);
+  return items;
+}
+async function openOrder(db, sessionId) {
+  const row = await db.prepare(`SELECT id FROM orders WHERE session_id = ? AND status = 'open' LIMIT 1`).bind(sessionId).first();
+  return row?.id ?? null;
+}
+var itemView = (row) => ({
+  id: row.id,
+  seq: row.seq,
+  name: row.name_snapshot,
+  category: row.category_snapshot,
+  qty: row.qty,
+  unitPriceMinor: row.unit_price_minor,
+  lineTotalMinor: row.line_total_minor,
+  status: row.status,
+  voidReason: row.void_reason,
+  addedAt: row.created_at
+});
+function registerStage2(app) {
+  app.post("/api/sessions", async (c) => {
+    const staff = c.get("staff");
+    const body = await c.req.json().catch(() => null);
+    const tableId = typeof body?.tableId === "string" && body.tableId ? body.tableId : null;
+    const deviceIds = Array.isArray(body?.deviceIds) ? [
+      ...new Set(body.deviceIds.filter((id) => typeof id === "string"))
+    ] : [];
+    let table = null;
+    if (tableId) {
+      table = await c.env.DB.prepare(`SELECT id, name FROM cafe_tables
+          WHERE id = ? AND deleted_at IS NULL AND active = 1`).bind(tableId).first();
+      if (!table)
+        return fail(c, 404, "table", "Table not found or inactive.");
+      const live = await c.env.DB.prepare(`SELECT id FROM play_sessions WHERE table_id = ? AND status = 'open'`).bind(tableId).first();
+      if (live)
+        return fail(c, 409, "session_open", "This table already has a live session.");
+    }
+    if (!tableId && deviceIds.length === 0)
+      return fail(c, 400, "device", "Pick a device or a table to start a session.");
+    if (deviceIds.length) {
+      const marks = deviceIds.map(() => "?").join(",");
+      const available = await c.env.DB.prepare(`SELECT d.id FROM devices d
+          WHERE d.id IN (${marks}) AND d.deleted_at IS NULL AND d.status = 'available'
+            AND NOT EXISTS (
+              SELECT 1 FROM session_devices sd
+               WHERE sd.device_id = d.id AND sd.released_at IS NULL
+            )`).bind(...deviceIds).all();
+      if ((available.results ?? []).length !== deviceIds.length)
+        return fail(c, 400, "device", "A chosen device is not available.");
+    }
+    const settings = await getSettings(c.env.DB);
+    if (!settings)
+      return fail(c, 503, "settings", "Settings are missing.");
+    const rawPlanned = body?.plannedMinutes;
+    let plannedMinutes = null;
+    if (deviceIds.length && rawPlanned !== undefined && rawPlanned !== null && rawPlanned !== "") {
+      const value = Number(rawPlanned);
+      if (!Number.isInteger(value) || value < 15 || value > settings.max_session_minutes)
+        return fail(c, 400, "planned", `Planned time must be between 15 and ${settings.max_session_minutes} minutes.`);
+      plannedMinutes = value;
+    }
+    const sessionId = crypto.randomUUID();
+    const orderId = crypto.randomUUID();
+    const now = nowIso();
+    const program = loyaltyProgram(settings);
+    let bookingId = null;
+    let loyaltyCustomerId = null;
+    if (tableId) {
+      const seated = await c.env.DB.prepare(`SELECT id, loyalty_customer_id FROM bookings
+          WHERE table_id = ? AND status = 'seated'
+          ORDER BY starts_at DESC LIMIT 1`).bind(tableId).first();
+      if (seated) {
+        bookingId = seated.id;
+        loyaltyCustomerId = seated.loyalty_customer_id;
+      }
+    }
+    const loyaltyCode = normalizeCard(body?.loyaltyCode);
+    if (loyaltyCode) {
+      if (!program.enabled)
+        return fail(c, 409, "loyalty_disabled", "Enable the loyalty program first.");
+      const card = await loadCustomerByCode(c.env.DB, loyaltyCode);
+      if (!card)
+        return fail(c, 404, "loyalty_card", "No loyalty card matches that code.");
+      if (card.status !== "active")
+        return fail(c, 409, "loyalty_blocked", "This loyalty card is blocked.");
+      loyaltyCustomerId = card.id;
+    }
+    const plannedEndAt = plannedMinutes ? new Date(new Date(now).getTime() + plannedMinutes * 60000).toISOString() : null;
+    const statements = [
+      c.env.DB.prepare(`INSERT INTO play_sessions
+           (id, booking_id, table_id, status, started_at, planned_end_at,
+            table_rate_minor, loyalty_customer_id, opened_by, created_at, updated_at)
+         VALUES (?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?)`).bind(sessionId, bookingId, tableId, now, plannedEndAt, 0, loyaltyCustomerId, staff.id, now, now),
+      await legacyInsert(c.env.DB, "orders", ["id", "session_id", "table_id", "kind", "status", "created_by", "created_at", "updated_at"], [orderId, sessionId, tableId, "session", "open", staff.id, now, now], {
+        table_label: table?.name ?? "",
+        staff_id: staff.id,
+        staff_name: staff.full_name
+      })
+    ];
+    for (const deviceId of deviceIds)
+      statements.push(c.env.DB.prepare(`INSERT INTO session_devices
+             (id, session_id, device_id, hourly_rate_minor, added_at, added_by)
+           SELECT ?, ?, ?, t.hourly_rate_minor, ?, ?
+             FROM devices d JOIN device_types t ON t.id = d.device_type_id
+            WHERE d.id = ?`).bind(crypto.randomUUID(), sessionId, deviceId, now, staff.id, deviceId));
+    try {
+      await c.env.DB.batch(statements);
+    } catch (error) {
+      if (/UNIQUE constraint/i.test(String(error)))
+        return fail(c, 409, "session_open", "This table or device is already in a live session.");
+      console.error("session start failed", error);
+      return fail(c, 500, "server", "The session could not be started. Please try again.");
+    }
+    await audit(c, "session.start", "play_sessions", sessionId, null, {
+      tableId,
+      bookingId,
+      deviceIds,
+      loyalty: loyaltyCustomerId ? { customerId: loyaltyCustomerId, cardCode: loyaltyCode || null } : null
+    });
+    return c.json({ session: { id: sessionId } }, 201);
+  });
+  app.get("/api/sessions/:id", async (c) => {
+    const id = c.req.param("id");
+    const row = await c.env.DB.prepare(`SELECT ps.*, ct.name AS table_name, s.full_name AS staff_name,
+              lc.card_code AS loyalty_card_code, lc.name AS loyalty_customer_name,
+              (SELECT GROUP_CONCAT(d.label, ' + ')
+                 FROM session_devices sd JOIN devices d ON d.id = sd.device_id
+                WHERE sd.session_id = ps.id) AS device_names
+         FROM play_sessions ps
+         LEFT JOIN cafe_tables ct ON ct.id = ps.table_id
+         LEFT JOIN loyalty_customers lc ON lc.id = ps.loyalty_customer_id
+         JOIN staff s ON s.id = ps.opened_by
+        WHERE ps.id = ?`).bind(id).first();
+    if (!row)
+      return fail(c, 404, "session", "Session not found.");
+    const order = await openOrder(c.env.DB, id);
+    const [devices, menu, settings, availableDevices, moveTables] = await Promise.all([
+      c.env.DB.prepare(`SELECT sd.id, sd.device_id, sd.hourly_rate_minor, sd.added_at,
+                d.label, t.code AS type_code
+           FROM session_devices sd
+           JOIN devices d ON d.id = sd.device_id
+           JOIN device_types t ON t.id = d.device_type_id
+          WHERE sd.session_id = ? AND sd.released_at IS NULL
+          ORDER BY sd.added_at`).bind(id).all(),
+      c.env.DB.prepare(`SELECT p.id, p.name, p.price_minor, c.name AS category
+           FROM products p JOIN product_categories c ON c.id = p.category_id
+          WHERE p.available = 1 AND p.deleted_at IS NULL
+          ORDER BY c.sort_order, p.sort_order, p.name`).all(),
+      getSettings(c.env.DB),
+      c.env.DB.prepare(`SELECT d.id, d.label, t.code AS type_code, t.hourly_rate_minor
+           FROM devices d
+           JOIN device_types t ON t.id = d.device_type_id
+          WHERE d.deleted_at IS NULL AND d.status = 'available'
+            AND d.id NOT IN (SELECT device_id FROM session_devices WHERE released_at IS NULL)
+          ORDER BY t.sort_order, d.label`).all(),
+      c.env.DB.prepare(`SELECT id, name FROM cafe_tables ct
+          WHERE ct.deleted_at IS NULL AND ct.active = 1
+            AND NOT EXISTS (
+              SELECT 1 FROM play_sessions ps
+               WHERE ps.table_id = ct.id AND ps.status = 'open'
+            )
+          ORDER BY ct.sort_order, ct.name`).all()
+    ]);
+    const itemRows = order ? await c.env.DB.prepare(`SELECT id, seq, name_snapshot, category_snapshot, qty, unit_price_minor,
+                  line_total_minor, status, void_reason, created_at
+             FROM order_items WHERE order_id = ? ORDER BY seq`).bind(order).all() : { results: [] };
+    const [paymentsResult, receiptRow, couponRow] = await Promise.all([
+      c.env.DB.prepare(`SELECT p.id, p.amount_minor, p.direction, p.kind, p.method, p.reference,
+                p.created_at, st.full_name AS taken_by_name
+           FROM payments p JOIN staff st ON st.id = p.taken_by
+          WHERE p.session_id = ? AND p.voided_at IS NULL
+          ORDER BY p.created_at`).bind(id).all(),
+      c.env.DB.prepare(`SELECT id FROM receipts WHERE session_id = ? AND kind = 'session' LIMIT 1`).bind(id).first(),
+      c.env.DB.prepare(`SELECT c.code, cr.amount_minor
+           FROM coupon_redemptions cr
+           JOIN coupons c ON c.id = cr.coupon_id
+          WHERE cr.session_id = ? AND cr.voided_at IS NULL
+          LIMIT 1`).bind(id).first()
+    ]);
+    let coupon = couponRow ? { code: couponRow.code, amountMinor: couponRow.amount_minor } : null;
+    let liveQuote = null;
+    if (row.status === "open" && settings && couponRow) {
+      const quote = await quoteSession(c.env.DB, id, settings, "elapsed", undefined, new Date().toISOString());
+      if (quote) {
+        const live = await applySessionCouponToQuote(c.env.DB, id, quote);
+        if (live) {
+          coupon = live;
+          liveQuote = quote;
+        }
+      }
+    }
+    return c.json({
+      session: {
+        id: row.id,
+        tableId: row.table_id,
+        tableName: row.table_name ?? row.device_names ?? "جلسة",
+        status: row.status,
+        startedAt: row.started_at,
+        tableRateMinor: Number(row.table_rate_minor ?? 0),
+        plannedEndAt: row.planned_end_at,
+        endedAt: row.ended_at,
+        openedBy: row.staff_name,
+        billedMinutes: row.billed_minutes,
+        attention: row.status === "open" && settings ? sessionAttention(settings, { started_at: row.started_at, planned_end_at: row.planned_end_at }, new Date) : null
+      },
+      devices: (devices.results ?? []).map((device) => ({
+        id: device.id,
+        deviceId: device.device_id,
+        label: device.label,
+        typeCode: device.type_code,
+        hourlyRateMinor: device.hourly_rate_minor,
+        addedAt: device.added_at
+      })),
+      coupon,
+      loyaltyCard: row.loyalty_customer_id ? {
+        customerId: row.loyalty_customer_id,
+        cardCode: row.loyalty_card_code ?? "",
+        customerName: row.loyalty_customer_name ?? ""
+      } : null,
+      items: (itemRows.results ?? []).map(itemView),
+      menu: (menu.results ?? []).map((product) => ({
+        id: product.id,
+        name: product.name,
+        priceMinor: product.price_minor,
+        category: product.category
+      })),
+      totals: liveQuote ? {
+        itemsMinor: liveQuote.itemsMinor,
+        timeMinor: liveQuote.timeMinor,
+        discountMinor: liveQuote.discountMinor,
+        taxMinor: liveQuote.taxMinor,
+        totalMinor: liveQuote.totalMinor,
+        paidMinor: row.paid_minor,
+        balanceMinor: Math.max(0, liveQuote.balanceMinor),
+        creditMinor: Math.max(0, row.paid_minor - liveQuote.totalMinor)
+      } : {
+        itemsMinor: row.items_amount_minor,
+        timeMinor: row.time_amount_minor,
+        discountMinor: row.discount_minor,
+        taxMinor: row.tax_minor,
+        totalMinor: row.total_minor,
+        paidMinor: row.paid_minor,
+        balanceMinor: row.status === "open" ? Math.max(0, row.balance_minor) : row.balance_minor,
+        creditMinor: Math.max(0, row.paid_minor - row.total_minor)
+      },
+      currency: {
+        symbol: settings?.currency_symbol ?? "ل.س",
+        decimals: settings?.currency_decimals ?? 0
+      },
+      payments: (paymentsResult.results ?? []).map((payment) => ({
+        id: payment.id,
+        amountMinor: payment.amount_minor,
+        direction: payment.direction,
+        kind: payment.kind,
+        method: payment.method,
+        reference: payment.reference,
+        createdAt: payment.created_at,
+        takenBy: payment.taken_by_name
+      })),
+      receiptId: receiptRow?.id ?? null,
+      canVoid: canManage(c.get("staff")),
+      canAddCustom: canManage(c.get("staff")),
+      availableDevices: row.status === "open" ? (availableDevices.results ?? []).map((device) => ({
+        id: device.id,
+        label: device.label,
+        typeCode: device.type_code,
+        hourlyRateMinor: device.hourly_rate_minor
+      })) : [],
+      tables: row.status === "open" ? (moveTables.results ?? []).map((table) => ({ id: table.id, name: table.name })) : [],
+      canPay: row.status === "open",
+      billing: {
+        maxMinutes: settings?.max_session_minutes ?? 1440,
+        roundingMinutes: settings?.rounding_minutes ?? 1,
+        minimumChargeMinutes: settings?.minimum_charge_minutes ?? 0
+      },
+      wallet: {
+        name: settings?.ewallet_name ?? null,
+        address: settings?.ewallet_address ?? null,
+        hasQr: Boolean(settings?.ewallet_qr_r2_key)
+      }
+    });
+  });
+  app.post("/api/sessions/:id/items", async (c) => {
+    const staff = c.get("staff");
+    const sessionId = c.req.param("id");
+    const session = await c.env.DB.prepare(`SELECT id, status FROM play_sessions WHERE id = ?`).bind(sessionId).first();
+    if (!session)
+      return fail(c, 404, "session", "Session not found.");
+    if (session.status !== "open")
+      return fail(c, 409, "session_closed", "This session is closed.");
+    const orderId = await openOrder(c.env.DB, sessionId);
+    if (!orderId)
+      return fail(c, 409, "order", "This session has no open order.");
+    const body = await c.req.json().catch(() => null);
+    const qty = Number(body?.qty ?? 1);
+    if (!Number.isInteger(qty) || qty < 1 || qty > 99)
+      return fail(c, 400, "qty", "Quantity must be between 1 and 99.");
+    const note = typeof body?.note === "string" ? body.note.trim().slice(0, 200) : null;
+    let name = "";
+    let price = 0;
+    let category = null;
+    let productId = null;
+    if (typeof body?.productId === "string" && body.productId) {
+      const product = await c.env.DB.prepare(`SELECT p.id, p.name, p.price_minor, c.name AS category
+           FROM products p JOIN product_categories c ON c.id = p.category_id
+          WHERE p.id = ? AND p.available = 1 AND p.deleted_at IS NULL`).bind(body.productId).first();
+      if (!product)
+        return fail(c, 404, "product", "That menu item is not available.");
+      productId = product.id;
+      name = product.name;
+      price = product.price_minor;
+      category = product.category;
+    } else {
+      if (!canManage(staff))
+        return fail(c, 403, "role", "Only an admin can add a custom-priced item.");
+      name = typeof body?.name === "string" ? body.name.trim() : "";
+      price = Number(body?.unitPriceMinor);
+      if (name.length < 1 || name.length > 80)
+        return fail(c, 400, "name", "Enter the item name.");
+      if (!Number.isInteger(price) || price < 0 || price > 1e8)
+        return fail(c, 400, "price", "Enter a valid price.");
+      category = "Custom";
+    }
+    const id = crypto.randomUUID();
+    const now = nowIso();
+    await c.env.DB.prepare(`INSERT INTO order_items
+         (id, order_id, seq, product_id, name_snapshot, category_snapshot, qty,
+          unit_price_minor, line_discount_minor, line_total_minor, note,
+          status, added_by, created_at, updated_at)
+       SELECT ?, ?, COALESCE(MAX(seq), 0) + 1, ?, ?, ?, ?, ?, 0, ?, ?, 'active', ?, ?, ?
+         FROM order_items WHERE order_id = ?`).bind(id, orderId, productId, name, category, qty, price, price * qty, note, staff.id, now, now, orderId).run();
+    const itemsMinor = await recompute(c.env.DB, sessionId, orderId);
+    await audit(c, "item.add", "order_items", id, null, {
+      sessionId,
+      name,
+      qty,
+      unitPriceMinor: price
+    });
+    const row = await c.env.DB.prepare(`SELECT id, seq, name_snapshot, category_snapshot, qty, unit_price_minor,
+              line_total_minor, status, void_reason, created_at
+         FROM order_items WHERE id = ?`).bind(id).first();
+    return c.json({ item: row ? itemView(row) : null, totals: { itemsMinor } }, 201);
+  });
+  app.post("/api/order-items/:id/void", async (c) => {
+    const staff = c.get("staff");
+    if (!canManage(staff))
+      return fail(c, 403, "role", "Only an admin can void an item.");
+    const id = c.req.param("id");
+    const item = await c.env.DB.prepare(`SELECT oi.id, oi.status, oi.name_snapshot, oi.line_total_minor,
+              oi.order_id, o.session_id,
+              o.status AS order_status, ps.status AS session_status
+         FROM order_items oi
+         JOIN orders o ON o.id = oi.order_id
+         JOIN play_sessions ps ON ps.id = o.session_id
+        WHERE oi.id = ?`).bind(id).first();
+    if (!item)
+      return fail(c, 404, "item", "Item not found.");
+    if (item.status === "void")
+      return fail(c, 409, "void", "That item is already voided.");
+    if (item.order_status !== "open" || item.session_status !== "open")
+      return fail(c, 409, "closed", "This session is closed; use a refund instead.");
+    const body = await c.req.json().catch(() => null);
+    const reason = typeof body?.reason === "string" && body.reason.trim() ? body.reason.trim().slice(0, 200) : null;
+    const approval = await requireApproval(c, Number(item.line_total_minor ?? 0), body?.approvalSecret);
+    if (!approval.ok)
+      return approval.response;
+    const now = nowIso();
+    await c.env.DB.prepare(`UPDATE order_items SET status = 'void', voided_by = ?, voided_at = ?,
+         void_reason = ?, approval_by = ?, updated_at = ? WHERE id = ?`).bind(staff.id, now, reason, approval.approvedBy, now, id).run();
+    const itemsMinor = await recompute(c.env.DB, item.session_id, item.order_id);
+    await audit(c, "item.void", "order_items", id, { status: "active" }, {
+      status: "void",
+      reason,
+      name: item.name_snapshot,
+      amountMinor: item.line_total_minor,
+      approvedBy: approval.approvedBy
+    });
+    return c.json({ ok: true, totals: { itemsMinor } });
+  });
+  app.post("/api/sessions/:id/devices", async (c) => {
+    const staff = c.get("staff");
+    const session = await c.env.DB.prepare("SELECT id, status FROM play_sessions WHERE id = ?").bind(c.req.param("id")).first();
+    if (!session)
+      return fail(c, 404, "session", "Session not found.");
+    if (session.status !== "open")
+      return fail(c, 409, "closed", "This session is already closed.");
+    const body = await c.req.json().catch(() => null);
+    const deviceId = typeof body?.deviceId === "string" ? body.deviceId : "";
+    if (!deviceId)
+      return fail(c, 400, "device", "Pick a device.");
+    const device = await c.env.DB.prepare(`SELECT d.id, d.label, t.hourly_rate_minor
+         FROM devices d JOIN device_types t ON t.id = d.device_type_id
+        WHERE d.id = ? AND d.deleted_at IS NULL AND d.status = 'available'`).bind(deviceId).first();
+    if (!device)
+      return fail(c, 400, "device", "This device is not available.");
+    const live = await c.env.DB.prepare("SELECT 1 AS live FROM session_devices WHERE device_id = ? AND released_at IS NULL").bind(deviceId).first();
+    if (live)
+      return fail(c, 409, "device_live", "This device is already in a live session.");
+    const id = crypto.randomUUID();
+    const now = nowIso();
+    try {
+      await c.env.DB.prepare(`INSERT INTO session_devices
+           (id, session_id, device_id, hourly_rate_minor, added_at, added_by)
+         VALUES (?, ?, ?, ?, ?, ?)`).bind(id, session.id, device.id, device.hourly_rate_minor, now, staff.id).run();
+    } catch {
+      return fail(c, 409, "device_live", "This device is already in a live session.");
+    }
+    await audit(c, "session.device_add", "session_devices", id, null, {
+      sessionId: session.id,
+      deviceId: device.id,
+      label: device.label,
+      hourlyRateMinor: device.hourly_rate_minor
+    });
+    return c.json({
+      device: {
+        id,
+        deviceId: device.id,
+        label: device.label,
+        hourlyRateMinor: device.hourly_rate_minor,
+        addedAt: now
+      }
+    }, 201);
+  });
+  app.patch("/api/sessions/:id/table", async (c) => {
+    const session = await c.env.DB.prepare(`SELECT ps.id, ps.table_id, ps.status, ct.name AS table_name
+         FROM play_sessions ps LEFT JOIN cafe_tables ct ON ct.id = ps.table_id
+        WHERE ps.id = ?`).bind(c.req.param("id")).first();
+    if (!session)
+      return fail(c, 404, "session", "Session not found.");
+    if (session.status !== "open")
+      return fail(c, 409, "closed", "This session is already closed.");
+    const body = await c.req.json().catch(() => null);
+    const tableId = typeof body?.tableId === "string" ? body.tableId : "";
+    if (!tableId)
+      return fail(c, 400, "table", "Pick a table.");
+    if (tableId === session.table_id)
+      return fail(c, 400, "same_table", "The session is already on this table.");
+    const table = await c.env.DB.prepare(`SELECT id, name FROM cafe_tables
+        WHERE id = ? AND deleted_at IS NULL AND active = 1`).bind(tableId).first();
+    if (!table)
+      return fail(c, 404, "table", "Table not found or inactive.");
+    const live = await c.env.DB.prepare(`SELECT id FROM play_sessions WHERE table_id = ? AND status = 'open'`).bind(tableId).first();
+    if (live)
+      return fail(c, 409, "table_live", "That table already has a live session.");
+    const now = nowIso();
+    try {
+      await c.env.DB.batch([
+        c.env.DB.prepare("UPDATE play_sessions SET table_id = ?, updated_at = ? WHERE id = ?").bind(tableId, now, session.id),
+        c.env.DB.prepare(`UPDATE orders SET table_id = ?, updated_at = ?
+            WHERE session_id = ? AND status = 'open'`).bind(tableId, now, session.id)
+      ]);
+    } catch {
+      return fail(c, 409, "table_live", "That table already has a live session.");
+    }
+    await audit(c, "session.move", "play_sessions", session.id, { tableId: session.table_id }, {
+      tableId,
+      tableName: table.name
+    });
+    return c.json({ table });
+  });
+}
+
 // src/worker/stage3.ts
 async function loadSession(db, id) {
   return db.prepare(`SELECT ps.id, ps.booking_id, ps.table_id, ps.loyalty_customer_id, ps.status,
@@ -5384,19 +5418,6 @@ async function listPayments(db, sessionId) {
     takenBy: row.taken_by_name
   }));
 }
-async function applySessionCoupon(db, sessionId, quote) {
-  const { discountMinor, coupon } = await sessionCouponFor(db, sessionId, {
-    timeMinor: quote.timeMinor,
-    itemsMinor: quote.itemsMinor,
-    liveDevices: quote.devices.length
-  });
-  if (discountMinor !== quote.discountMinor) {
-    quote.discountMinor = discountMinor;
-    quote.totalMinor = quote.timeMinor + quote.itemsMinor - discountMinor + quote.taxMinor;
-    quote.balanceMinor = quote.totalMinor - quote.paidMinor;
-  }
-  return coupon;
-}
 function registerStage3(app) {
   app.post("/api/sessions/:id/quote", async (c) => {
     const session = await loadSession(c.env.DB, c.req.param("id"));
@@ -5415,7 +5436,7 @@ function registerStage3(app) {
     const quote = await quoteSession(c.env.DB, session.id, settings, mode, mode === "manual" ? minutes : undefined, nowIso());
     if (!quote)
       return fail(c, 404, "session", "Session not found.");
-    const coupon = await applySessionCoupon(c.env.DB, session.id, quote);
+    const coupon = await applySessionCouponToQuote(c.env.DB, session.id, quote);
     return c.json({
       quote,
       coupon,
@@ -5483,7 +5504,7 @@ function registerStage3(app) {
     const quote = await quoteSession(c.env.DB, session.id, settings, mode, mode === "manual" ? minutes : undefined, endAt);
     if (!quote)
       return fail(c, 404, "session", "Session not found.");
-    await applySessionCoupon(c.env.DB, session.id, quote);
+    await applySessionCouponToQuote(c.env.DB, session.id, quote);
     const typedCode = normalizeCard(body?.loyaltyCode);
     const detachCard = !typedCode && body?.loyaltyDetach === true;
     const usesSessionCard = !typedCode && !detachCard && Boolean(session.loyalty_customer_id);

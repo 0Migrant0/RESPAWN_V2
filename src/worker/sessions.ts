@@ -1,6 +1,8 @@
 import type { Hono } from 'hono'
 import { canManage, fail, nowIso, audit, type AppContext } from './context'
 import { getSettings, legacyInsert } from './db'
+import { quoteSession, type Quote } from './billing'
+import { applySessionCouponToQuote } from './coupons'
 import { requireApproval } from './approval'
 import { sessionAttention } from './sessionAttention'
 import {
@@ -392,6 +394,31 @@ export function registerStage2(app: Hono<AppContext>) {
         .first<{ code: string; amount_minor: number }>(),
     ])
 
+    // A coupon is measured against the live charge, exactly as the close does,
+    // so the open screen and checkout show the same discount and totals instead
+    // of the amount frozen when the coupon was typed.
+    let coupon = couponRow
+      ? { code: couponRow.code, amountMinor: couponRow.amount_minor }
+      : null
+    let liveQuote: Quote | null = null
+    if (row.status === 'open' && settings && couponRow) {
+      const quote = await quoteSession(
+        c.env.DB,
+        id,
+        settings,
+        'elapsed',
+        undefined,
+        new Date().toISOString(),
+      )
+      if (quote) {
+        const live = await applySessionCouponToQuote(c.env.DB, id, quote)
+        if (live) {
+          coupon = live
+          liveQuote = quote
+        }
+      }
+    }
+
     return c.json({
       session: {
         id: row.id,
@@ -422,9 +449,7 @@ export function registerStage2(app: Hono<AppContext>) {
         addedAt: device.added_at,
       })),
       // The coupon on the visit, so the register shows what is already applied.
-      coupon: couponRow
-        ? { code: couponRow.code, amountMinor: couponRow.amount_minor }
-        : null,
+      coupon,
       // The card the visit carries, so the register can prefill it at close.
       loyaltyCard: row.loyalty_customer_id
         ? {
@@ -440,19 +465,30 @@ export function registerStage2(app: Hono<AppContext>) {
         priceMinor: product.price_minor,
         category: product.category,
       })),
-      totals: {
-        itemsMinor: row.items_amount_minor,
-        timeMinor: row.time_amount_minor,
-        discountMinor: row.discount_minor,
-        taxMinor: row.tax_minor,
-        totalMinor: row.total_minor,
-        paidMinor: row.paid_minor,
-        // Open sessions have no refund: anything above the current total is
-        // prepaid credit until the close quote bills the time.
-        balanceMinor:
-          row.status === 'open' ? Math.max(0, row.balance_minor) : row.balance_minor,
-        creditMinor: Math.max(0, row.paid_minor - row.total_minor),
-      },
+      totals: liveQuote
+        ? {
+            itemsMinor: liveQuote.itemsMinor,
+            timeMinor: liveQuote.timeMinor,
+            discountMinor: liveQuote.discountMinor,
+            taxMinor: liveQuote.taxMinor,
+            totalMinor: liveQuote.totalMinor,
+            paidMinor: row.paid_minor,
+            balanceMinor: Math.max(0, liveQuote.balanceMinor),
+            creditMinor: Math.max(0, row.paid_minor - liveQuote.totalMinor),
+          }
+        : {
+            itemsMinor: row.items_amount_minor,
+            timeMinor: row.time_amount_minor,
+            discountMinor: row.discount_minor,
+            taxMinor: row.tax_minor,
+            totalMinor: row.total_minor,
+            paidMinor: row.paid_minor,
+            // Open sessions have no refund: anything above the current total is
+            // prepaid credit until the close quote bills the time.
+            balanceMinor:
+              row.status === 'open' ? Math.max(0, row.balance_minor) : row.balance_minor,
+            creditMinor: Math.max(0, row.paid_minor - row.total_minor),
+          },
       currency: {
         symbol: settings?.currency_symbol ?? 'ل.س',
         decimals: settings?.currency_decimals ?? 0,
