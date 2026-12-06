@@ -249,7 +249,7 @@ cutover choice (A: replace in place with import, B: new site) is confirmed.
 
 The same portal also deploys to Vercel, on Postgres instead of D1. `vercel.json`
 builds only the client (`bun run build:vercel` → `dist-vercel`) and rewrites every
-`/api/*` request to the `api/index.js` function (built from `src/vercel/entry.ts`), which runs the same Hono app. The
+`/api/*` request to the `api/index.js` function, which is generated from `src/vercel/entry.ts` by `bun run build:vercel` and committed because Vercel only finds functions that exist in the repository, which runs the same Hono app. The
 Postgres side lives in `src/worker/pg`: `sql.ts` translates each statement from
 the SQLite dialect the portal writes into Postgres, `database.ts` implements the
 D1 interface (`prepare`/`bind`/`first`/`all`/`run`/`batch`) the worker uses, and

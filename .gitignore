@@ -7,4 +7,3 @@ dist/
 !.env.example
 /freebuff-sites-build/
 /dist-vercel/
-/api/index.js

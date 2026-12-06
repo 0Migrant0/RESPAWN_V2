@@ -1,0 +1,7932 @@
+// node_modules/hono/dist/http-exception.js
+var HTTPException = class extends Error {
+  res;
+  status;
+  constructor(status = 500, options) {
+    super(options?.message, { cause: options?.cause });
+    this.res = options?.res;
+    this.status = status;
+  }
+  getResponse() {
+    if (this.res)
+      return new Response(this.res.body, {
+        status: this.status,
+        headers: this.res.headers
+      });
+    return new Response(this.message, { status: this.status });
+  }
+};
+
+// node_modules/hono/dist/request/constants.js
+var GET_MATCH_RESULT = Symbol();
+
+// node_modules/hono/dist/utils/buffer.js
+var bufferToFormData = (arrayBuffer, contentType) => {
+  return new Response(arrayBuffer, { headers: { "Content-Type": contentType.replace(/^[^;]+/, (mediaType) => mediaType.toLowerCase()) } }).formData();
+};
+
+// node_modules/hono/dist/utils/body.js
+var MAX_NESTED_OBJECTS = 1e4;
+var isRawRequest = (request) => ("headers" in request);
+var parseBody = async (request, options = Object.create(null)) => {
+  const { all = false, dot = false } = options;
+  const mediaType = (isRawRequest(request) ? request.headers : request.raw.headers).get("Content-Type")?.split(";")[0].trim().toLowerCase();
+  if (mediaType === "multipart/form-data" || mediaType === "application/x-www-form-urlencoded")
+    return parseFormData(request, {
+      all,
+      dot
+    });
+  return {};
+};
+async function parseFormData(request, options) {
+  if (!isRawRequest(request) && request.bodyCache.formData)
+    return convertFormDataToBodyData(await request.bodyCache.formData, options);
+  const headers = isRawRequest(request) ? request.headers : request.raw.headers;
+  const arrayBuffer = await request.arrayBuffer();
+  const formDataPromise = bufferToFormData(arrayBuffer, headers.get("Content-Type") || "");
+  if (!isRawRequest(request))
+    request.bodyCache.formData = formDataPromise;
+  const formData = await formDataPromise;
+  if (formData)
+    return convertFormDataToBodyData(formData, options);
+  return {};
+}
+function convertFormDataToBodyData(formData, options) {
+  const form = Object.create(null);
+  const nestingState = { count: 0 };
+  formData.forEach((value, key) => {
+    if (!(options.all || key.endsWith("[]")))
+      form[key] = value;
+    else
+      handleParsingAllValues(form, key, value);
+  });
+  if (options.dot)
+    Object.entries(form).forEach(([key, value]) => {
+      if (key.includes(".")) {
+        handleParsingNestedValues(form, key, value, nestingState);
+        delete form[key];
+      }
+    });
+  return form;
+}
+var handleParsingAllValues = (form, key, value) => {
+  if (form[key] !== undefined) {
+    if (Array.isArray(form[key]))
+      form[key].push(value);
+    else
+      form[key] = [form[key], value];
+  } else if (!key.endsWith("[]"))
+    form[key] = value;
+  else
+    form[key] = [value];
+};
+var handleParsingNestedValues = (form, key, value, state) => {
+  if (/(?:^|\.)__proto__\./.test(key))
+    return;
+  let nestedForm = form;
+  const keys = key.split(".", 34);
+  if (keys.length > 33)
+    throwNestingLimitExceeded();
+  keys.forEach((key, index) => {
+    if (index === keys.length - 1)
+      nestedForm[key] = value;
+    else {
+      if (!nestedForm[key] || typeof nestedForm[key] !== "object" || Array.isArray(nestedForm[key]) || nestedForm[key] instanceof File) {
+        if (state.count++ >= MAX_NESTED_OBJECTS)
+          throwNestingLimitExceeded();
+        nestedForm[key] = Object.create(null);
+      }
+      nestedForm = nestedForm[key];
+    }
+  });
+};
+var throwNestingLimitExceeded = () => {
+  throw new Error("Nesting limit exceeded");
+};
+
+// node_modules/hono/dist/utils/url.js
+var splitPath = (path) => {
+  const paths = path.split("/");
+  if (paths[0] === "")
+    paths.shift();
+  return paths;
+};
+var splitRoutingPath = (routePath) => {
+  const { groups, path } = extractGroupsFromPath(routePath);
+  const paths = splitPath(path);
+  return replaceGroupMarks(paths, groups);
+};
+var extractGroupsFromPath = (path) => {
+  const groups = [];
+  path = path.replace(/\{[^}]+\}/g, (match, index) => {
+    const mark = `@${index}`;
+    groups.push([mark, match]);
+    return mark;
+  });
+  return {
+    groups,
+    path
+  };
+};
+var replaceGroupMarks = (paths, groups) => {
+  for (let i = groups.length - 1;i >= 0; i--) {
+    const [mark] = groups[i];
+    for (let j = paths.length - 1;j >= 0; j--)
+      if (paths[j].includes(mark)) {
+        paths[j] = paths[j].replace(mark, groups[i][1]);
+        break;
+      }
+  }
+  return paths;
+};
+var patternCache = {};
+var getPattern = (label, next) => {
+  if (label === "*")
+    return "*";
+  const match = label.match(/^\:([^\{\}]+)(?:\{(.+)\})?$/);
+  if (match) {
+    const cacheKey = `${label}#${next}`;
+    if (!patternCache[cacheKey]) {
+      if (match[2])
+        patternCache[cacheKey] = next && next[0] !== ":" && next[0] !== "*" ? [
+          cacheKey,
+          match[1],
+          new RegExp(`^${match[2]}(?=/${next})`)
+        ] : [
+          label,
+          match[1],
+          new RegExp(`^${match[2]}$`)
+        ];
+      else
+        patternCache[cacheKey] = [
+          label,
+          match[1],
+          true
+        ];
+    }
+    return patternCache[cacheKey];
+  }
+  return null;
+};
+var tryDecode = (str, decoder) => {
+  try {
+    return decoder(str);
+  } catch {
+    return str.replace(/(?:%[0-9A-Fa-f]{2})+/g, (match) => {
+      try {
+        return decoder(match);
+      } catch {
+        return match;
+      }
+    });
+  }
+};
+var decodeURIWithPreservedPercent = (value) => decodeURI(value.includes("%25") ? value.replace(/%25/g, "%2525") : value);
+var getPath = (request) => {
+  const url = request.url;
+  const start = url.indexOf("/", url.indexOf(":") + 4);
+  let i = start;
+  for (;i < url.length; i++) {
+    const charCode = url.charCodeAt(i);
+    if (charCode === 37) {
+      const queryIndex = url.indexOf("?", i);
+      const hashIndex = url.indexOf("#", i);
+      const end = queryIndex === -1 ? hashIndex === -1 ? undefined : hashIndex : hashIndex === -1 ? queryIndex : Math.min(queryIndex, hashIndex);
+      const path = url.slice(start, end);
+      const decoded = tryDecode(path, decodeURIWithPreservedPercent);
+      if (/%(?![0-9A-Fa-f]{2})/.test(path)) {
+        const rewritten = new URL("http://localhost");
+        rewritten.pathname = decoded.replace(/[\\\t\n\r]/g, encodeURIComponent);
+        if (tryDecode(rewritten.pathname, decodeURIWithPreservedPercent) !== decoded)
+          return tryDecode(path.replace(/%(?![0-9A-Fa-f]{2})/g, "%25"), decodeURIWithPreservedPercent);
+      }
+      return decoded;
+    } else if (charCode === 63 || charCode === 35)
+      break;
+  }
+  return url.slice(start, i);
+};
+var getPathNoStrict = (request) => {
+  const result = getPath(request);
+  return result.length > 1 && result.at(-1) === "/" ? result.slice(0, -1) : result;
+};
+var mergePath = (base, sub, ...rest) => {
+  if (rest.length)
+    sub = mergePath(sub, ...rest);
+  return `${base?.[0] === "/" ? "" : "/"}${base}${sub === "/" ? "" : `${base?.at(-1) === "/" ? "" : "/"}${sub?.[0] === "/" ? sub.slice(1) : sub}`}`;
+};
+var checkOptionalParameter = (path) => {
+  if (path.charCodeAt(path.length - 1) !== 63 || !path.includes(":"))
+    return null;
+  const segments = path.split("/");
+  const results = [];
+  let basePath = "";
+  segments.forEach((segment) => {
+    if (segment !== "" && !/\:/.test(segment))
+      basePath += "/" + segment;
+    else if (/\:/.test(segment)) {
+      if (segment.charCodeAt(segment.length - 1) === 63) {
+        if (results.length === 0 && basePath === "")
+          results.push("/");
+        else
+          results.push(basePath);
+        const optionalSegment = segment.slice(0, -1);
+        basePath += "/" + optionalSegment;
+        results.push(basePath);
+      } else
+        basePath += "/" + segment;
+    }
+  });
+  return results.filter((v, i, a) => a.indexOf(v) === i);
+};
+var tryDecodeURIComponent = (str) => str.indexOf("%") !== -1 ? tryDecode(str, decodeURIComponent_) : str;
+var _decodeURI = (value) => {
+  if (value.indexOf("+") !== -1)
+    value = value.replace(/\+/g, " ");
+  return tryDecodeURIComponent(value);
+};
+var _getQueryParam = (url, key, multiple) => {
+  const hashIndex = url.indexOf("#", 8);
+  if (hashIndex !== -1)
+    url = url.slice(0, hashIndex);
+  let encoded;
+  if (!multiple && key && !/[%+&=]/.test(key)) {
+    const queryIndex = url.indexOf("?", 8);
+    let keyIndex = queryIndex;
+    if (keyIndex === -1)
+      return;
+    if (!url.startsWith(key, keyIndex + 1))
+      keyIndex = url.indexOf(`&${key}`, keyIndex + 1);
+    while (keyIndex !== -1) {
+      const trailingKeyCode = url.charCodeAt(keyIndex + key.length + 1);
+      if (trailingKeyCode === 61 || trailingKeyCode === 38 || isNaN(trailingKeyCode)) {
+        if (keyIndex > queryIndex && /(?:^|&)[^=&]*[%+]/.test(url.slice(queryIndex + 1, keyIndex)))
+          break;
+        if (trailingKeyCode === 61) {
+          const valueIndex = keyIndex + key.length + 2;
+          const endIndex = url.indexOf("&", valueIndex);
+          return _decodeURI(url.slice(valueIndex, endIndex === -1 ? undefined : endIndex));
+        }
+        return "";
+      }
+      keyIndex = url.indexOf(`&${key}`, keyIndex + 1);
+    }
+    encoded = /[%+]/.test(url);
+    if (!encoded)
+      return;
+  }
+  const results = Object.create(null);
+  encoded ??= /[%+]/.test(url);
+  let keyIndex = url.indexOf("?", 8);
+  while (keyIndex !== -1) {
+    const nextKeyIndex = url.indexOf("&", keyIndex + 1);
+    let valueIndex = url.indexOf("=", keyIndex);
+    if (valueIndex > nextKeyIndex && nextKeyIndex !== -1)
+      valueIndex = -1;
+    let name = url.slice(keyIndex + 1, valueIndex === -1 ? nextKeyIndex === -1 ? undefined : nextKeyIndex : valueIndex);
+    if (encoded)
+      name = _decodeURI(name);
+    keyIndex = nextKeyIndex;
+    if (name === "")
+      continue;
+    let value;
+    if (valueIndex === -1)
+      value = "";
+    else {
+      value = url.slice(valueIndex + 1, nextKeyIndex === -1 ? undefined : nextKeyIndex);
+      if (encoded)
+        value = _decodeURI(value);
+    }
+    if (multiple) {
+      if (!(results[name] && Array.isArray(results[name])))
+        results[name] = [];
+      results[name].push(value);
+    } else
+      results[name] ??= value;
+  }
+  return key ? results[key] : results;
+};
+var getQueryParam = _getQueryParam;
+var getQueryParams = (url, key) => {
+  return _getQueryParam(url, key, true);
+};
+var decodeURIComponent_ = decodeURIComponent;
+
+// node_modules/hono/dist/request.js
+var HonoRequest = class {
+  raw;
+  #validatedData;
+  #matchResult;
+  routeIndex = 0;
+  path;
+  bodyCache = {};
+  constructor(request, path = "/", matchResult = [[]]) {
+    this.raw = request;
+    this.path = path;
+    this.#matchResult = matchResult;
+  }
+  param(key) {
+    return key ? this.#getDecodedParam(key) : this.#getAllDecodedParams();
+  }
+  #getDecodedParam(key) {
+    const paramKey = this.#matchResult[0][this.routeIndex]?.[1][key];
+    const param = this.#getParamValue(paramKey);
+    return param && tryDecodeURIComponent(param);
+  }
+  #getAllDecodedParams() {
+    const decoded = {};
+    const keys = Object.keys(this.#matchResult[0][this.routeIndex]?.[1] ?? {});
+    for (const key of keys) {
+      const value = this.#getParamValue(this.#matchResult[0][this.routeIndex][1][key]);
+      if (value !== undefined)
+        decoded[key] = tryDecodeURIComponent(value);
+    }
+    return decoded;
+  }
+  #getParamValue(paramKey) {
+    return this.#matchResult[1] ? this.#matchResult[1][paramKey] : paramKey;
+  }
+  query(key) {
+    return getQueryParam(this.url, key);
+  }
+  queries(key) {
+    return getQueryParams(this.url, key);
+  }
+  header(name) {
+    if (name)
+      return this.raw.headers.get(name) ?? undefined;
+    const headerData = Object.create(null);
+    this.raw.headers.forEach((value, key) => {
+      headerData[key] = value;
+    });
+    return headerData;
+  }
+  async parseBody(options) {
+    return parseBody(this, options);
+  }
+  #cachedBody = (key) => {
+    const { bodyCache, raw } = this;
+    const cachedBody = bodyCache[key];
+    if (cachedBody)
+      return cachedBody;
+    for (const anyCachedKey in bodyCache)
+      return bodyCache[anyCachedKey].then((body) => {
+        if (anyCachedKey === "json")
+          body = JSON.stringify(body);
+        const contentType = anyCachedKey === "formData" ? undefined : raw.headers.get("content-type");
+        return new Response(body, { headers: contentType ? { "Content-Type": contentType } : undefined })[key]();
+      });
+    return bodyCache[key] = raw[key]();
+  };
+  json() {
+    return this.#cachedBody("text").then((text) => JSON.parse(text));
+  }
+  text() {
+    return this.#cachedBody("text");
+  }
+  arrayBuffer() {
+    return this.#cachedBody("arrayBuffer");
+  }
+  bytes() {
+    return this.#cachedBody("arrayBuffer").then((buffer) => new Uint8Array(buffer));
+  }
+  blob() {
+    return this.#cachedBody("blob");
+  }
+  formData() {
+    return this.#cachedBody("formData");
+  }
+  addValidatedData(target, data) {
+    (this.#validatedData ??= {})[target] = data;
+  }
+  valid(target) {
+    return this.#validatedData?.[target];
+  }
+  get url() {
+    return this.raw.url;
+  }
+  get method() {
+    return this.raw.method;
+  }
+  get [GET_MATCH_RESULT]() {
+    return this.#matchResult;
+  }
+  get matchedRoutes() {
+    return this.#matchResult[0].map(([[, route]]) => route);
+  }
+  get routePath() {
+    return this.#matchResult[0].map(([[, route]]) => route)[this.routeIndex].path;
+  }
+};
+
+// node_modules/hono/dist/utils/html.js
+var HtmlEscapedCallbackPhase = {
+  Stringify: 1,
+  BeforeStream: 2,
+  Stream: 3
+};
+var raw = (value, callbacks) => {
+  const escapedString = new String(value);
+  escapedString.isEscaped = true;
+  escapedString.callbacks = callbacks;
+  return escapedString;
+};
+var resolveCallback = async (str, phase, preserveCallbacks, context, buffer) => {
+  if (typeof str === "object" && !(str instanceof String)) {
+    if (!(str instanceof Promise))
+      str = str.toString();
+    if (str instanceof Promise)
+      str = await str;
+  }
+  const callbacks = str.callbacks;
+  if (!callbacks?.length)
+    return Promise.resolve(str);
+  if (buffer)
+    buffer[0] += str;
+  else
+    buffer = [str];
+  const resStr = Promise.all(callbacks.map((c) => c({
+    phase,
+    buffer,
+    context
+  }))).then((res) => Promise.all(res.filter(Boolean).map((str) => resolveCallback(str, phase, false, context, buffer))).then(() => buffer[0]));
+  if (preserveCallbacks)
+    return raw(await resStr, callbacks);
+  else
+    return resStr;
+};
+
+// node_modules/hono/dist/context.js
+var TEXT_PLAIN = "text/plain; charset=UTF-8";
+var setDefaultContentType = (contentType, headers) => {
+  return {
+    "Content-Type": contentType,
+    ...headers
+  };
+};
+var createResponseInstance = (body, init) => new Response(body, init);
+var Context = class {
+  #rawRequest;
+  #req;
+  env = {};
+  #var;
+  finalized = false;
+  error;
+  #status;
+  #executionCtx;
+  #res;
+  #layout;
+  #renderer;
+  #notFoundHandler;
+  #preparedHeaders;
+  #matchResult;
+  #path;
+  constructor(req, options) {
+    this.#rawRequest = req;
+    if (options) {
+      this.#executionCtx = options.executionCtx;
+      this.env = options.env;
+      this.#notFoundHandler = options.notFoundHandler;
+      this.#path = options.path;
+      this.#matchResult = options.matchResult;
+    }
+  }
+  get req() {
+    this.#req ??= new HonoRequest(this.#rawRequest, this.#path, this.#matchResult);
+    return this.#req;
+  }
+  get event() {
+    if (this.#executionCtx && "respondWith" in this.#executionCtx)
+      return this.#executionCtx;
+    else
+      throw Error("This context has no FetchEvent");
+  }
+  get executionCtx() {
+    if (this.#executionCtx)
+      return this.#executionCtx;
+    else
+      throw Error("This context has no ExecutionContext");
+  }
+  get res() {
+    return this.#res ||= createResponseInstance(null, { headers: this.#preparedHeaders ??= new Headers });
+  }
+  set res(_res) {
+    if (this.#res && _res) {
+      _res = createResponseInstance(_res.body, _res);
+      for (const [k, v] of this.#res.headers.entries()) {
+        if (k === "content-type")
+          continue;
+        if (k === "set-cookie") {
+          const cookies = this.#res.headers.getSetCookie();
+          _res.headers.delete("set-cookie");
+          for (const cookie of cookies)
+            _res.headers.append("set-cookie", cookie);
+        } else
+          _res.headers.set(k, v);
+      }
+    }
+    this.#res = _res;
+    this.finalized = true;
+  }
+  render = (...args) => {
+    this.#renderer ??= (content) => this.html(content);
+    return this.#renderer(...args);
+  };
+  setLayout = (layout) => this.#layout = layout;
+  getLayout = () => this.#layout;
+  setRenderer = (renderer) => {
+    this.#renderer = renderer;
+  };
+  header = (name, value, options) => {
+    if (this.finalized && !this.#res.bodyUsed)
+      this.#res = createResponseInstance(this.#res.body, this.#res);
+    const headers = this.#res ? this.#res.headers : this.#preparedHeaders ??= new Headers;
+    if (value === undefined)
+      headers.delete(name);
+    else if (options?.append)
+      headers.append(name, value);
+    else
+      headers.set(name, value);
+  };
+  status = (status) => {
+    this.#status = status;
+  };
+  set = (key, value) => {
+    this.#var ??= /* @__PURE__ */ new Map;
+    this.#var.set(key, value);
+  };
+  get = (key) => {
+    return this.#var ? this.#var.get(key) : undefined;
+  };
+  get var() {
+    if (!this.#var)
+      return {};
+    return Object.fromEntries(this.#var);
+  }
+  #newResponse(data, arg, headers) {
+    let responseHeaders = this.#res ? new Headers(this.#res.headers) : this.#preparedHeaders;
+    if (typeof arg === "object" && arg.headers) {
+      responseHeaders ??= new Headers;
+      for (const [key, value] of new Headers(arg.headers))
+        if (key === "set-cookie")
+          responseHeaders.append(key, value);
+        else
+          responseHeaders.set(key, value);
+    }
+    if (headers) {
+      if (!responseHeaders) {
+        let count = 0;
+        for (const k in headers)
+          if (++count > 1 || typeof headers[k] !== "string") {
+            responseHeaders = new Headers;
+            break;
+          }
+      }
+      if (responseHeaders)
+        for (const k in headers) {
+          const v = headers[k];
+          if (typeof v === "string")
+            responseHeaders.set(k, v);
+          else {
+            responseHeaders.delete(k);
+            for (const v2 of v)
+              responseHeaders.append(k, v2);
+          }
+        }
+    }
+    const status = typeof arg === "number" ? arg : arg?.status ?? this.#status;
+    return createResponseInstance(data, {
+      status,
+      headers: responseHeaders ?? headers
+    });
+  }
+  newResponse = (...args) => this.#newResponse(...args);
+  body = (data, arg, headers) => this.#newResponse(data, arg, headers);
+  text = (text, arg, headers) => {
+    return !this.#preparedHeaders && !this.#status && !arg && !headers && !this.finalized ? new Response(text) : this.#newResponse(text, arg, setDefaultContentType(TEXT_PLAIN, headers));
+  };
+  json = (object, arg, headers) => {
+    return this.#newResponse(JSON.stringify(object), arg, setDefaultContentType("application/json", headers));
+  };
+  html = (html, arg, headers) => {
+    const res = (html2) => this.#newResponse(html2, arg, setDefaultContentType("text/html; charset=UTF-8", headers));
+    return typeof html === "object" ? resolveCallback(html, HtmlEscapedCallbackPhase.Stringify, false, {}).then(res) : res(html);
+  };
+  redirect = (location, status) => {
+    const locationString = String(location);
+    this.header("Location", !/[^\x00-\xFF]/.test(locationString) ? locationString : encodeURI(locationString));
+    return this.newResponse(null, status ?? 302);
+  };
+  notFound = () => {
+    this.#notFoundHandler ??= () => createResponseInstance();
+    return this.#notFoundHandler(this);
+  };
+};
+
+// node_modules/hono/dist/compose.js
+var compose = (middleware, onError, onNotFound) => {
+  return (context, next) => {
+    let index = -1;
+    return dispatch(0);
+    async function dispatch(i) {
+      if (i <= index)
+        throw new Error("next() called multiple times");
+      index = i;
+      let res;
+      let isError = false;
+      let handler;
+      if (middleware[i]) {
+        handler = middleware[i][0][0];
+        context.req.routeIndex = i;
+      } else
+        handler = i === middleware.length && next || undefined;
+      if (handler)
+        try {
+          res = await handler(context, () => dispatch(i + 1));
+        } catch (err) {
+          if (err instanceof Error && onError) {
+            context.error = err;
+            res = await onError(err, context);
+            isError = true;
+          } else
+            throw err;
+        }
+      else if (context.finalized === false && onNotFound)
+        res = await onNotFound(context);
+      if (res && (context.finalized === false || isError))
+        context.res = res;
+      return context;
+    }
+  };
+};
+
+// node_modules/hono/dist/helper/route/index.js
+var matchedRoutes = (c) => c.req[GET_MATCH_RESULT][0].map(([[, route]]) => route);
+var routePath = (c, index) => matchedRoutes(c).at(index ?? c.req.routeIndex)?.path ?? "";
+
+// node_modules/hono/dist/router.js
+var METHODS = [
+  "get",
+  "post",
+  "put",
+  "delete",
+  "options",
+  "patch",
+  "query"
+];
+var MESSAGE_MATCHER_IS_ALREADY_BUILT = "Can not add a route since the matcher is already built.";
+var UnsupportedPathError = class extends Error {
+};
+
+// node_modules/hono/dist/utils/constants.js
+var COMPOSED_HANDLER = "__COMPOSED_HANDLER";
+
+// node_modules/hono/dist/utils/mount.js
+var countTrailingSlashes = (path) => {
+  let index = path.length;
+  while (index > 0 && path.charCodeAt(index - 1) === 47)
+    index--;
+  return path.length - index;
+};
+var getPathPrefixLength = (c, pathPrefix, routePath) => {
+  if (!/[:*]/.test(pathPrefix))
+    return pathPrefix.length;
+  const path = c.req.path;
+  const matchResult = c.req[GET_MATCH_RESULT];
+  const paramNames = /* @__PURE__ */ new Set;
+  let length = 0;
+  for (const part of splitRoutingPath(pathPrefix)) {
+    if (part[0] === ":" && part.endsWith("}?"))
+      throw new Error(`mount(): Optional regular expression parameters are not supported in "${routePath}".`);
+    const pattern = getPattern(part);
+    if (pattern && pattern !== "*") {
+      const name = pattern[1];
+      if (paramNames.has(name))
+        throw new Error(`mount(): Duplicate path parameter "${name}" in "${routePath}".`);
+      paramNames.add(name);
+    }
+    if (pattern && pattern !== "*" && pattern[2] !== true) {
+      const value = matchResult.length === 2 ? matchResult[1][matchResult[0][c.req.routeIndex][1][pattern[1]]] : matchResult[0][c.req.routeIndex][1][pattern[1]];
+      length += value.length + 1;
+    } else if (pattern || part.endsWith("*")) {
+      const end = path.indexOf("/", length + 1);
+      length = end === -1 ? path.length : end;
+    } else
+      length += part.length + 1;
+  }
+  return length;
+};
+var createMountedRequest = (c, pathPrefix, routePath) => {
+  if (/[^/]\*$/.test(routePath))
+    throw new Error(`mount(): Wildcard must follow "/" in "${routePath}".`);
+  const prefixLength = getPathPrefixLength(c, pathPrefix, routePath);
+  const path = c.req.path.slice(prefixLength) || "/";
+  if (prefixLength > c.req.path.length || path[0] !== "/" || /\/(?:\.|%2e){1,2}(?:\/|$)/i.test(path))
+    throw new HTTPException(400, { message: "Invalid mounted path" });
+  const rawUrl = c.req.raw.url;
+  if (/^[^/?#]*\/\/[^/?#\\]*[?#\\]/.test(rawUrl))
+    throw new HTTPException(400, { message: "Invalid mounted path" });
+  const rawPathEnd = rawUrl.search(/[?#]/);
+  const rawTrailingSlashes = countTrailingSlashes(rawPathEnd === -1 ? rawUrl : rawUrl.slice(0, rawPathEnd));
+  if (rawTrailingSlashes > 1 && countTrailingSlashes(c.req.path) === rawTrailingSlashes - 1)
+    throw new HTTPException(400, { message: "Invalid mounted path" });
+  const url = new URL(rawUrl);
+  url.pathname = path.replace(/[\\\t\n\r]/g, encodeURIComponent);
+  if (path.includes("%")) {}
+  return new Request(url, c.req.raw);
+};
+
+// node_modules/hono/dist/hono-base.js
+var notFoundHandler = (c) => {
+  return c.text("404 Not Found", 404);
+};
+var errorHandler = (err, c) => {
+  if ("getResponse" in err) {
+    const res = err.getResponse();
+    return c.newResponse(res.body, res);
+  }
+  console.error(err);
+  return c.text("Internal Server Error", 500);
+};
+var Hono = class Hono {
+  get;
+  post;
+  put;
+  delete;
+  options;
+  patch;
+  query;
+  all;
+  on;
+  use;
+  router;
+  getPath;
+  _basePath = "/";
+  #path = "/";
+  routes = [];
+  constructor(options = {}) {
+    [...METHODS, "all"].forEach((method) => {
+      this[method] = (args1, ...args) => {
+        const methodName = method.toUpperCase();
+        if (typeof args1 === "string")
+          this.#path = args1;
+        else
+          this.#addRoute(methodName, this.#path, args1);
+        args.forEach((handler) => {
+          this.#addRoute(methodName, this.#path, handler);
+        });
+        return this;
+      };
+    });
+    this.on = (method, path, ...handlers) => {
+      for (const p of [path].flat()) {
+        this.#path = p;
+        for (const m of [method].flat()) {
+          const methodName = m.toUpperCase();
+          for (const handler of handlers)
+            this.#addRoute(methodName, this.#path, handler);
+        }
+      }
+      return this;
+    };
+    this.use = (arg1, ...handlers) => {
+      if (typeof arg1 === "string")
+        this.#path = arg1;
+      else {
+        this.#path = "*";
+        handlers.unshift(arg1);
+      }
+      handlers.forEach((handler) => {
+        this.#addRoute("ALL", this.#path, handler);
+      });
+      return this;
+    };
+    const { strict, ...optionsWithoutStrict } = options;
+    Object.assign(this, optionsWithoutStrict);
+    this.getPath = strict ?? true ? options.getPath ?? getPath : getPathNoStrict;
+  }
+  #clone() {
+    const clone = new Hono({
+      router: this.router,
+      getPath: this.getPath
+    });
+    clone.errorHandler = this.errorHandler;
+    clone.#notFoundHandler = this.#notFoundHandler;
+    clone.routes = this.routes;
+    return clone;
+  }
+  #notFoundHandler = notFoundHandler;
+  errorHandler = errorHandler;
+  route(path, app) {
+    const subApp = this.basePath(path);
+    app.routes.map((r) => {
+      let handler;
+      if (app.errorHandler === errorHandler)
+        handler = r.handler;
+      else {
+        handler = async (c, next) => (await compose([], app.errorHandler)(c, () => r.handler(c, next))).res;
+        handler[COMPOSED_HANDLER] = r.handler;
+      }
+      subApp.#addRoute(r.method, r.path, handler, r.basePath);
+    });
+    return this;
+  }
+  basePath(path) {
+    const subApp = this.#clone();
+    subApp._basePath = mergePath(this._basePath, path);
+    return subApp;
+  }
+  onError = (handler) => {
+    this.errorHandler = handler;
+    return this;
+  };
+  notFound = (handler) => {
+    this.#notFoundHandler = handler;
+    return this;
+  };
+  mount(path, applicationHandler, options) {
+    let replaceRequest;
+    let optionHandler;
+    if (options) {
+      if (typeof options === "function")
+        optionHandler = options;
+      else {
+        optionHandler = options.optionHandler;
+        if (options.replaceRequest === false)
+          replaceRequest = (request) => request;
+        else
+          replaceRequest = options.replaceRequest;
+      }
+    }
+    const getOptions = optionHandler ? (c) => {
+      const options = optionHandler(c);
+      return Array.isArray(options) ? options : [options];
+    } : (c) => {
+      let executionContext = undefined;
+      try {
+        executionContext = c.executionCtx;
+      } catch {}
+      return [c.env, executionContext];
+    };
+    const defaultReplaceRequest = (c) => {
+      const mountedRoutePath = routePath(c);
+      return createMountedRequest(c, mountedRoutePath.replace(/\/?\*$/, ""), mountedRoutePath);
+    };
+    const handler = async (c, next) => {
+      const res = await applicationHandler(replaceRequest ? replaceRequest(c.req.raw) : defaultReplaceRequest(c), ...getOptions(c));
+      if (res)
+        return res;
+      await next();
+    };
+    this.#addRoute("ALL", mergePath(path, "*"), handler);
+    return this;
+  }
+  #addRoute(method, path, handler, baseRoutePath) {
+    path = mergePath(this._basePath, path);
+    const r = {
+      basePath: baseRoutePath !== undefined ? mergePath(this._basePath, baseRoutePath) : this._basePath,
+      path,
+      method,
+      handler
+    };
+    this.router.add(method, path, [handler, r]);
+    this.routes.push(r);
+  }
+  #handleError(err, c) {
+    if (err instanceof Error)
+      return this.errorHandler(err, c);
+    throw err;
+  }
+  #dispatch(request, executionCtx, env, method) {
+    if (method === "HEAD")
+      return (async () => new Response(null, await this.#dispatch(request, executionCtx, env, "GET")))();
+    const path = this.getPath(request, { env });
+    const matchResult = this.router.match(method, path);
+    const c = new Context(request, {
+      path,
+      matchResult,
+      env,
+      executionCtx,
+      notFoundHandler: this.#notFoundHandler
+    });
+    if (matchResult[0].length === 1) {
+      let res;
+      try {
+        res = matchResult[0][0][0][0](c, async () => {
+          c.res = await this.#notFoundHandler(c);
+        });
+      } catch (err) {
+        return this.#handleError(err, c);
+      }
+      return res instanceof Promise ? res.then((resolved) => resolved || (c.finalized ? c.res : this.#notFoundHandler(c))).catch((err) => this.#handleError(err, c)) : res ?? this.#notFoundHandler(c);
+    }
+    const composed = compose(matchResult[0], this.errorHandler, this.#notFoundHandler);
+    return (async () => {
+      try {
+        const context = await composed(c);
+        if (!context.finalized)
+          throw new Error("Context is not finalized. Did you forget to return a Response object or `await next()`?");
+        return context.res;
+      } catch (err) {
+        return this.#handleError(err, c);
+      }
+    })();
+  }
+  fetch = (request, ...rest) => {
+    return this.#dispatch(request, rest[1], rest[0], request.method);
+  };
+  request = (input, requestInit, Env, executionCtx) => {
+    if (input instanceof Request)
+      return this.fetch(requestInit ? new Request(input, requestInit) : input, Env, executionCtx);
+    input = input.toString();
+    return this.fetch(new Request(/^https?:\/\//.test(input) ? input : `http://localhost${mergePath("/", input)}`, requestInit), Env, executionCtx);
+  };
+  fire = () => {
+    addEventListener("fetch", (event) => {
+      event.respondWith(this.#dispatch(event.request, event, undefined, event.request.method));
+    });
+  };
+};
+
+// node_modules/hono/dist/router/utils.js
+var createNullObject = () => Object.create(null);
+
+// node_modules/hono/dist/router/reg-exp-router/matcher.js
+var emptyParam = [];
+function match(method, path) {
+  const matchers = this.buildAllMatchers();
+  const match = (method, path) => {
+    const matcher = matchers[method] || matchers["ALL"];
+    const staticMatch = matcher[2][path];
+    if (staticMatch)
+      return staticMatch;
+    const match = path.match(matcher[0]);
+    if (!match)
+      return [[], emptyParam];
+    const index = match.indexOf("", 1);
+    return [matcher[1][index], match];
+  };
+  this.match = match;
+  return match(method, path);
+}
+
+// node_modules/hono/dist/router/reg-exp-router/node.js
+var LABEL_REG_EXP_STR = "[^/]+";
+var ONLY_WILDCARD_REG_EXP_STR = "[^]*";
+var TAIL_WILDCARD_REG_EXP_STR = "(?:|/[^]*)";
+var PATH_ERROR = Symbol();
+var regExpMetaChars = /* @__PURE__ */ new Set(".\\+*[^]$()");
+function compareKey(a, b) {
+  if (a.length === 1)
+    return b.length === 1 ? a < b ? -1 : 1 : -1;
+  if (b.length === 1)
+    return 1;
+  if (a === "[^]*" || a === "(?:|/[^]*)")
+    return b === "[^]*" ? -1 : 1;
+  else if (b === "[^]*" || b === "(?:|/[^]*)")
+    return -1;
+  if (a === "[^/]+")
+    return 1;
+  else if (b === "[^/]+")
+    return -1;
+  return a.length === b.length ? a < b ? -1 : 1 : b.length - a.length;
+}
+var Node = class Node {
+  #index;
+  #varIndex;
+  #children = createNullObject();
+  insert(tokens, index, paramMap, context, keys) {
+    let node = this;
+    for (let i = 0, len = tokens.length;i < len; i++) {
+      const token = tokens[i];
+      const pattern = token.length === 1 ? token === "*" ? i === len - 1 ? [
+        "",
+        "",
+        ONLY_WILDCARD_REG_EXP_STR
+      ] : [
+        "",
+        "",
+        LABEL_REG_EXP_STR
+      ] : null : token === "/*" ? [
+        "",
+        "",
+        TAIL_WILDCARD_REG_EXP_STR
+      ] : token.match(/^\:([^\{\}]+)(?:\{(.+)\})?$/);
+      let nextNode;
+      if (pattern) {
+        const name = pattern[1];
+        let regexpStr = pattern[2] || "[^/]+";
+        if (name && pattern[2]) {
+          if (new RegExp(regexpStr).test(""))
+            throw PATH_ERROR;
+          regexpStr = regexpStr.replace(/^\((?!\?:)(?=[^)]+\)$)/, "(?:");
+          if (/\((?!\?:)/.test(regexpStr))
+            throw PATH_ERROR;
+          if (regexpStr.length === 1 && regExpMetaChars.has(regexpStr))
+            throw PATH_ERROR;
+        }
+        keys.push(regexpStr);
+        nextNode = node.#children[regexpStr];
+        if (!nextNode) {
+          if (regexpStr !== "[^]*" && regexpStr !== "(?:|/[^]*)") {
+            for (const k in node.#children)
+              if ((regexpStr.length > 1 || k.length > 1) && k !== "[^]*" && k !== "(?:|/[^]*)")
+                throw PATH_ERROR;
+          }
+          nextNode = node.#children[regexpStr] = new Node;
+        }
+        if (name !== "") {
+          nextNode.#varIndex ??= context.varIndex++;
+          paramMap.push([name, nextNode.#varIndex]);
+        }
+      } else {
+        keys.push(token);
+        nextNode = node.#children[token];
+        if (!nextNode) {
+          for (const k in node.#children)
+            if (k.length > 1 && k !== "[^]*" && k !== "(?:|/[^]*)")
+              throw PATH_ERROR;
+          nextNode = node.#children[token] = new Node;
+        }
+      }
+      node = nextNode;
+    }
+    if (node.#index !== undefined)
+      throw PATH_ERROR;
+    node.#index = index;
+  }
+  buildRegExpStr() {
+    const strList = Object.keys(this.#children).sort(compareKey).map((k) => {
+      const c = this.#children[k];
+      const childStr = c.buildRegExpStr();
+      return childStr === "" ? "" : (typeof c.#varIndex === "number" ? `(${k})@${c.#varIndex}` : regExpMetaChars.has(k) ? `\\${k}` : k) + childStr;
+    }).filter(Boolean);
+    if (typeof this.#index === "number" && this.#index !== -1)
+      strList.unshift(`#${this.#index}`);
+    if (strList.length === 0)
+      return "";
+    if (strList.length === 1)
+      return strList[0];
+    return "(?:" + strList.join("|") + ")";
+  }
+};
+
+// node_modules/hono/dist/router/reg-exp-router/trie.js
+var Trie = class {
+  #context = { varIndex: 0 };
+  #root = new Node;
+  #index = 0;
+  paths = createNullObject();
+  insert(path, isStatic) {
+    const keys = [];
+    if (isStatic) {
+      this.#root.insert(path.split(""), -1, [], this.#context, keys);
+      this.paths[path] = [
+        -1,
+        [],
+        keys
+      ];
+      return;
+    }
+    const paramAssoc = [];
+    const groups = [];
+    let markedPath = path;
+    for (let i = 0;; ) {
+      let replaced = false;
+      markedPath = markedPath.replace(/\{(?:\{[\d,]+\}|[^}])+\}/g, (m) => {
+        const mark = `@\\${i}`;
+        groups[i] = [mark, m];
+        i++;
+        replaced = true;
+        return mark;
+      });
+      if (!replaced)
+        break;
+    }
+    const tokens = markedPath.match(/(?::[^\/]+)|(?:\/\*$)|./gs) || [];
+    for (let i = groups.length - 1;i >= 0; i--) {
+      const [mark] = groups[i];
+      for (let j = tokens.length - 1;j >= 0; j--)
+        if (tokens[j].indexOf(mark) !== -1) {
+          tokens[j] = tokens[j].replace(mark, groups[i][1]);
+          break;
+        }
+    }
+    this.#root.insert(tokens, this.#index, paramAssoc, this.#context, keys);
+    this.paths[path] = [
+      this.#index++,
+      paramAssoc,
+      keys
+    ];
+  }
+  buildRegExp() {
+    let regexp = this.#root.buildRegExpStr();
+    if (regexp === "")
+      return [
+        /^$/,
+        [],
+        []
+      ];
+    let captureIndex = 0;
+    const indexReplacementMap = [];
+    const paramReplacementMap = [];
+    regexp = regexp.replace(/#(\d+)|@(\d+)|\.\*\$/g, (_, handlerIndex, paramIndex) => {
+      if (handlerIndex !== undefined) {
+        indexReplacementMap[++captureIndex] = Number(handlerIndex);
+        return "$()";
+      }
+      if (paramIndex !== undefined) {
+        paramReplacementMap[Number(paramIndex)] = ++captureIndex;
+        return "";
+      }
+      return "";
+    });
+    return [
+      new RegExp(`^${regexp}`),
+      indexReplacementMap,
+      paramReplacementMap
+    ];
+  }
+};
+
+// node_modules/hono/dist/router/reg-exp-router/router.js
+function endsWithWildcard(keys) {
+  const tail = keys[keys.length - 1];
+  return tail === "[^]*" || tail === "(?:|/[^]*)";
+}
+function covers(wildcard, target) {
+  const last = wildcard.length - 1;
+  for (let i = 0;i < last; i++)
+    if (wildcard[i] !== target[i])
+      return false;
+  return wildcard[last] === "[^]*" || target.length === last || target[last] === "/";
+}
+var RegExpRouter = class {
+  name = "RegExpRouter";
+  #handlers;
+  #tries;
+  constructor() {
+    this.#handlers = { ["ALL"]: [] };
+    this.#tries = { ["ALL"]: new Trie };
+  }
+  #insertPath(method, path) {
+    try {
+      this.#tries[method].insert(path, !/\*|\/:/.test(path));
+    } catch (e) {
+      throw e === PATH_ERROR ? new UnsupportedPathError(path) : e;
+    }
+  }
+  add(method, path, handler) {
+    const handlers = this.#handlers;
+    if (!handlers)
+      throw new Error(MESSAGE_MATCHER_IS_ALREADY_BUILT);
+    const tries = this.#tries;
+    if (!handlers[method]) {
+      tries[method] = new Trie;
+      handlers[method] = [...handlers["ALL"]];
+      for (const p in tries["ALL"].paths)
+        this.#insertPath(method, p);
+    }
+    if (path === "/*")
+      path = "*";
+    const methods = method === "ALL" ? Object.keys(handlers) : [method];
+    const paths = checkOptionalParameter(path) || [path];
+    for (const path of paths)
+      for (const m of methods) {
+        if (!tries[m].paths[path])
+          this.#insertPath(m, path);
+        handlers[m].push([handler, path]);
+      }
+  }
+  match = match;
+  buildAllMatchers() {
+    const matchers = createNullObject();
+    for (const method of Object.keys(this.#handlers))
+      matchers[method] = this.#buildMatcher(method);
+    this.#handlers = this.#tries = undefined;
+    return matchers;
+  }
+  #buildMatcher(method) {
+    const handlers = this.#handlers[method];
+    const trie = this.#tries[method];
+    const staticMap = createNullObject();
+    const handlerData = [];
+    const [regexp, indexReplacementMap, paramReplacementMap] = trie.buildRegExp();
+    const own = createNullObject();
+    const entries = handlers.map(([h, p], i) => {
+      (own[p] ??= []).push(i);
+      return [h, trie.paths[p][1].reduceRight((map, [key, varIndex]) => {
+        map[key] = paramReplacementMap[varIndex];
+        return map;
+      }, createNullObject())];
+    });
+    const wildcards = Object.keys(own).filter((p) => endsWithWildcard(trie.paths[p][2]));
+    for (const path in trie.paths) {
+      const [index, , keys] = trie.paths[path];
+      const indexes = [...own[path]];
+      for (const p of wildcards)
+        if (p !== path && covers(trie.paths[p][2], keys))
+          indexes.push(...own[p]);
+      const data = indexes.sort((a, b) => a - b).map((i) => entries[i]);
+      if (index === -1) {
+        const last = Math.max(-1, ...data.flatMap(([, map]) => Object.values(map)));
+        staticMap[path] = [data, last === -1 ? emptyParam : path.match(regexp).slice(0, last + 1)];
+      } else
+        handlerData[index] = data;
+    }
+    return [
+      regexp,
+      indexReplacementMap.map((i) => handlerData[i]),
+      staticMap
+    ];
+  }
+};
+
+// node_modules/hono/dist/router/smart-router/router.js
+var SmartRouter = class {
+  name = "SmartRouter";
+  #routers = [];
+  #routes = [];
+  constructor(init) {
+    this.#routers = init.routers;
+  }
+  add(method, path, handler) {
+    if (!this.#routes)
+      throw new Error(MESSAGE_MATCHER_IS_ALREADY_BUILT);
+    this.#routes.push([
+      method,
+      path,
+      handler
+    ]);
+  }
+  match(method, path) {
+    if (!this.#routes)
+      throw new Error("Fatal error");
+    const routers = this.#routers;
+    const routes = this.#routes;
+    const len = routers.length;
+    let i = 0;
+    let res;
+    for (;i < len; i++) {
+      const router = routers[i];
+      try {
+        for (let i = 0, len = routes.length;i < len; i++)
+          router.add(...routes[i]);
+        res = router.match(method, path);
+      } catch (e) {
+        if (e instanceof UnsupportedPathError)
+          continue;
+        throw e;
+      }
+      this.match = router.match.bind(router);
+      this.#routers = [router];
+      this.#routes = undefined;
+      break;
+    }
+    if (i === len)
+      throw new Error("Fatal error");
+    this.name = `SmartRouter + ${this.activeRouter.name}`;
+    return res;
+  }
+  get activeRouter() {
+    if (this.#routes || this.#routers.length !== 1)
+      throw new Error("No active router has been determined yet.");
+    return this.#routers[0];
+  }
+};
+
+// node_modules/hono/dist/router/trie-router/node.js
+var emptyParams = createNullObject();
+var order = 0;
+var Node2 = class Node {
+  #methods = [];
+  #children = createNullObject();
+  #patterns = [];
+  #pattern;
+  #params = emptyParams;
+  insert(method, path, handler) {
+    let curNode = this;
+    const parts = splitRoutingPath(path);
+    const possibleKeys = /* @__PURE__ */ new Set;
+    let i = 0;
+    for (const p of parts) {
+      const nextP = parts[++i];
+      const pattern = getPattern(p, nextP) || (nextP === undefined && p && p.indexOf("*") === p.length - 1 ? p : null);
+      const isParam = Array.isArray(pattern);
+      const key = isParam ? pattern[0] : pattern || p;
+      const child = curNode.#children[key] ||= new Node;
+      if (pattern && !child.#pattern) {
+        child.#pattern = pattern;
+        curNode.#patterns.push(child);
+      }
+      curNode = child;
+      if (isParam)
+        possibleKeys.add(pattern[1]);
+    }
+    curNode.#methods.push({ [method]: {
+      handler,
+      possibleKeys: [...possibleKeys],
+      score: ++order
+    } });
+  }
+  #pushHandlerSets(handlerSets, node, method, nodeParams, params) {
+    for (let i = 0, len = node.#methods.length;i < len; i++) {
+      const m = node.#methods[i];
+      const handlerSet = m[method] || m["ALL"];
+      if (handlerSet) {
+        handlerSet.params = createNullObject();
+        handlerSets.push(handlerSet);
+        for (let i = 0, len = handlerSet.possibleKeys.length;i < len; i++) {
+          const key = handlerSet.possibleKeys[i];
+          handlerSet.params[key] = params?.[key] && !i ? params[key] : nodeParams[key] ?? params?.[key];
+        }
+      }
+    }
+  }
+  search(method, path) {
+    const handlerSets = [];
+    this.#params = emptyParams;
+    let curNodes = [this];
+    const parts = splitPath(path);
+    const curNodesQueue = [];
+    const len = parts.length;
+    let partOffsets = null;
+    for (let i = 0;i < len; i++) {
+      const part = parts[i];
+      const isLast = i === len - 1;
+      const tempNodes = [];
+      for (let j = 0, len2 = curNodes.length;j < len2; j++) {
+        const node = curNodes[j];
+        const nextNode = node.#children[part];
+        if (nextNode) {
+          nextNode.#params = node.#params;
+          if (isLast) {
+            if (nextNode.#children["*"])
+              this.#pushHandlerSets(handlerSets, nextNode.#children["*"], method, node.#params);
+            this.#pushHandlerSets(handlerSets, nextNode, method, node.#params);
+          } else
+            tempNodes.push(nextNode);
+        }
+        for (const child of node.#patterns) {
+          const pattern = child.#pattern;
+          const params = node.#params === emptyParams ? {} : { ...node.#params };
+          if (typeof pattern === "string") {
+            if (pattern === "*" || part.startsWith(pattern.slice(0, -1))) {
+              this.#pushHandlerSets(handlerSets, child, method, node.#params);
+              if (pattern === "*") {
+                child.#params = params;
+                tempNodes.push(child);
+              }
+            }
+            continue;
+          }
+          const [, name, matcher] = pattern;
+          if (!part && matcher === true)
+            continue;
+          if (matcher !== true) {
+            if (!partOffsets) {
+              partOffsets = [];
+              let offset = path[0] === "/" ? 1 : 0;
+              for (let p = 0;p < len; p++) {
+                partOffsets[p] = offset;
+                offset += parts[p].length + 1;
+              }
+            }
+            const restPathString = path.slice(partOffsets[i]);
+            const m = matcher.exec(restPathString);
+            if (m) {
+              if (!Object.hasOwn(params, name))
+                params[name] = m[0];
+              this.#pushHandlerSets(handlerSets, child, method, node.#params, params);
+              if (m[0].length === restPathString.length && child.#children["*"])
+                this.#pushHandlerSets(handlerSets, child.#children["*"], method, node.#params, params);
+              for (const _ in child.#children) {
+                child.#params = params;
+                const componentCount = m[0].match(/\//g)?.length ?? 0;
+                (curNodesQueue[componentCount] ||= []).push(child);
+                break;
+              }
+              continue;
+            }
+          }
+          if (matcher === true || matcher.test(part)) {
+            if (!Object.hasOwn(params, name))
+              params[name] = part;
+            if (isLast) {
+              this.#pushHandlerSets(handlerSets, child, method, params, node.#params);
+              if (child.#children["*"])
+                this.#pushHandlerSets(handlerSets, child.#children["*"], method, params, node.#params);
+            } else {
+              child.#params = params;
+              tempNodes.push(child);
+            }
+          }
+        }
+      }
+      const shifted = curNodesQueue.shift();
+      curNodes = shifted ? tempNodes.concat(shifted) : tempNodes;
+    }
+    if (handlerSets[1])
+      handlerSets.sort((a, b) => {
+        return a.score - b.score;
+      });
+    return [handlerSets.map(({ handler, params }) => [handler, params])];
+  }
+};
+
+// node_modules/hono/dist/router/trie-router/router.js
+var TrieRouter = class {
+  name = "TrieRouter";
+  #node = new Node2;
+  add(method, path, handler) {
+    for (const result of checkOptionalParameter(path) || [path])
+      this.#node.insert(method, result, handler);
+  }
+  match(method, path) {
+    return this.#node.search(method, path);
+  }
+};
+
+// node_modules/hono/dist/hono.js
+var Hono2 = class extends Hono {
+  constructor(options = {}) {
+    super(options);
+    this.router = options.router ?? new SmartRouter({ routers: [new RegExpRouter, new TrieRouter] });
+  }
+};
+
+// node_modules/hono/dist/middleware/body-limit/index.js
+var ERROR_MESSAGE = "Payload Too Large";
+var bodyLimit = (options) => {
+  const onError = options.onError || (() => {
+    const res = new Response(ERROR_MESSAGE, { status: 413 });
+    throw new HTTPException(413, { res });
+  });
+  const maxSize = options.maxSize;
+  return async function bodyLimit(c, next) {
+    if (!c.req.raw.body)
+      return next();
+    const hasTransferEncoding = c.req.raw.headers.has("transfer-encoding");
+    if (c.req.raw.headers.has("content-length") && !hasTransferEncoding)
+      return parseInt(c.req.raw.headers.get("content-length") || "0", 10) > maxSize ? onError(c) : next();
+    let size = 0;
+    let buffer = /* @__PURE__ */ new Uint8Array(0);
+    const rawReader = c.req.raw.body.getReader();
+    for (;; ) {
+      const { done, value } = await rawReader.read();
+      if (done)
+        break;
+      const offset = size;
+      size += value.length;
+      if (size > maxSize)
+        return onError(c);
+      if (size > buffer.length) {
+        const grown = new Uint8Array(Math.min(maxSize, Math.max(size, buffer.length * 2)));
+        grown.set(buffer.subarray(0, offset));
+        buffer = grown;
+      }
+      buffer.set(value, offset);
+    }
+    c.req.raw = new Request(c.req.raw, { body: buffer.subarray(0, size) });
+    return next();
+  };
+};
+
+// src/worker/auth.ts
+var COOKIE = "respawn_session";
+var ITERATIONS = 1e5;
+var SESSION_HOURS = 12;
+var MAX_FAILED = 5;
+var LOCK_MINUTES = 15;
+var enc = new TextEncoder;
+function toBase64(bytes) {
+  let binary = "";
+  for (const byte of bytes)
+    binary += String.fromCharCode(byte);
+  return btoa(binary);
+}
+function fromBase64(value) {
+  const binary = atob(value);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0;i < binary.length; i += 1)
+    bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+async function hashSecret(secret) {
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const key = await crypto.subtle.importKey("raw", enc.encode(secret), "PBKDF2", false, [
+    "deriveBits"
+  ]);
+  const bits = await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt, iterations: ITERATIONS }, key, 256);
+  return `pbkdf2$${ITERATIONS}$${toBase64(salt)}$${toBase64(new Uint8Array(bits))}`;
+}
+async function verifySecret(secret, stored) {
+  if (!stored)
+    return false;
+  const [scheme, rawIterations, rawSalt, rawHash] = stored.split("$");
+  if (scheme !== "pbkdf2" || !rawIterations || !rawSalt || !rawHash)
+    return false;
+  const iterations = Number(rawIterations);
+  if (!Number.isFinite(iterations) || iterations < 1e4 || iterations > 2000000)
+    return false;
+  try {
+    const key = await crypto.subtle.importKey("raw", enc.encode(secret), "PBKDF2", false, [
+      "deriveBits"
+    ]);
+    const bits = await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt: fromBase64(rawSalt), iterations }, key, 256);
+    const expected = fromBase64(rawHash);
+    const actual = new Uint8Array(bits);
+    if (expected.length !== actual.length)
+      return false;
+    let diff = 0;
+    for (let i = 0;i < expected.length; i += 1)
+      diff |= expected[i] ^ actual[i];
+    return diff === 0;
+  } catch {
+    return false;
+  }
+}
+async function sha2562(value) {
+  const digest = await crypto.subtle.digest("SHA-256", enc.encode(value));
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+function newToken() {
+  const bytes = crypto.getRandomValues(new Uint8Array(32));
+  return toBase64(bytes).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+function readCookie(request, name) {
+  const header = request.headers.get("Cookie");
+  if (!header)
+    return null;
+  for (const part of header.split(";")) {
+    const [key, ...rest] = part.trim().split("=");
+    if (key === name)
+      return rest.join("=") || null;
+  }
+  return null;
+}
+function sessionCookie(token, request) {
+  const secure = new URL(request.url).protocol === "https:";
+  return [
+    `${COOKIE}=${token}`,
+    "Path=/",
+    "HttpOnly",
+    "SameSite=Lax",
+    `Max-Age=${SESSION_HOURS * 3600}`,
+    secure ? "Secure" : ""
+  ].filter(Boolean).join("; ");
+}
+function clearedCookie() {
+  return `${COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`;
+}
+var sessionTokenHeader = "x-session-token";
+var sessionCookieName = COOKIE;
+var sessionHours = SESSION_HOURS;
+var maxFailedAttempts = MAX_FAILED;
+var lockMinutes = LOCK_MINUTES;
+function sameOrigin(request, env) {
+  const fetchSite = request.headers.get("Sec-Fetch-Site");
+  if (fetchSite === "same-origin" || fetchSite === "none")
+    return true;
+  if (fetchSite && fetchSite !== "same-site")
+    return false;
+  const origin = request.headers.get("Origin");
+  if (!origin)
+    return true;
+  try {
+    const actual = new URL(origin);
+    if (env.APP_ORIGIN)
+      return actual.origin === new URL(env.APP_ORIGIN).origin;
+    const requestUrl = new URL(request.url);
+    const hosts = [
+      request.headers.get("X-Forwarded-Host"),
+      request.headers.get("Host"),
+      requestUrl.host
+    ].flatMap((value) => value ? value.split(",") : []).map((value) => value.trim().toLowerCase()).filter(Boolean);
+    return hosts.includes(actual.host.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+// src/worker/schema.ts
+var schemaVersion = "0001";
+var schemaStatements = [
+  `CREATE TABLE IF NOT EXISTS staff (
+    id               TEXT PRIMARY KEY,
+    full_name        TEXT NOT NULL,
+    role             TEXT NOT NULL CHECK (role IN ('superadmin','admin','employee')),
+    login_kind       TEXT NOT NULL CHECK (login_kind IN ('email','username')),
+    email            TEXT,
+    username         TEXT,
+    password_hash    TEXT,
+    pin_hash         TEXT,
+    phone            TEXT,
+    hourly_rate_minor INTEGER CHECK (hourly_rate_minor IS NULL OR hourly_rate_minor >= 0),
+    status           TEXT NOT NULL DEFAULT 'active'
+                       CHECK (status IN ('active','suspended','archived')),
+    failed_attempts  INTEGER NOT NULL DEFAULT 0,
+    locked_until     TEXT,
+    last_login_at    TEXT,
+    created_by       TEXT REFERENCES staff(id),
+    created_at       TEXT NOT NULL,
+    updated_at       TEXT NOT NULL,
+    deleted_at       TEXT,
+    CHECK (
+      (login_kind = 'email'    AND email    IS NOT NULL AND password_hash IS NOT NULL) OR
+      (login_kind = 'username' AND username IS NOT NULL AND pin_hash      IS NOT NULL)
+    )
+  ) STRICT`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS staff_email_uq    ON staff(email)    WHERE email    IS NOT NULL`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS staff_username_uq ON staff(username) WHERE username IS NOT NULL`,
+  `CREATE INDEX IF NOT EXISTS staff_role_idx ON staff(role, status)`,
+  `CREATE TABLE IF NOT EXISTS staff_sessions (
+    id           TEXT PRIMARY KEY,
+    staff_id     TEXT NOT NULL REFERENCES staff(id) ON DELETE CASCADE,
+    token_hash   TEXT NOT NULL UNIQUE,
+    created_at   TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL,
+    expires_at   TEXT NOT NULL,
+    revoked_at   TEXT,
+    ip           TEXT,
+    user_agent   TEXT
+  ) STRICT`,
+  `CREATE INDEX IF NOT EXISTS staff_sessions_staff_idx ON staff_sessions(staff_id, expires_at)`,
+  `CREATE TABLE IF NOT EXISTS settings (
+    id                        TEXT PRIMARY KEY CHECK (id = 'default'),
+    cafe_name                 TEXT NOT NULL,
+    currency                  TEXT NOT NULL DEFAULT 'SYP',
+    currency_symbol           TEXT NOT NULL DEFAULT 'ل.س',
+    currency_decimals         INTEGER NOT NULL DEFAULT 0 CHECK (currency_decimals BETWEEN 0 AND 2),
+    timezone                  TEXT NOT NULL DEFAULT 'Asia/Damascus',
+    default_locale            TEXT NOT NULL DEFAULT 'ar' CHECK (default_locale IN ('ar','en')),
+    tax_rate_bp               INTEGER NOT NULL DEFAULT 0 CHECK (tax_rate_bp BETWEEN 0 AND 10000),
+    tax_inclusive             INTEGER NOT NULL DEFAULT 0 CHECK (tax_inclusive IN (0,1)),
+    max_session_minutes       INTEGER NOT NULL DEFAULT 1440 CHECK (max_session_minutes BETWEEN 15 AND 1440),
+    rounding_minutes          INTEGER NOT NULL DEFAULT 1 CHECK (rounding_minutes IN (1,5,10,15,30)),
+    minimum_charge_minutes    INTEGER NOT NULL DEFAULT 0 CHECK (minimum_charge_minutes BETWEEN 0 AND 240),
+    closing_time              TEXT NOT NULL DEFAULT '04:00',
+    approval_threshold_minor  INTEGER NOT NULL DEFAULT 500000 CHECK (approval_threshold_minor >= 0),
+    receipt_number_prefix     TEXT NOT NULL DEFAULT 'RSP',
+    receipt_footer            TEXT,
+    ewallet_name              TEXT,
+    ewallet_address           TEXT,
+    ewallet_qr_r2_key         TEXT,
+    updated_by                TEXT REFERENCES staff(id),
+    updated_at                TEXT NOT NULL
+  ) STRICT`,
+  `CREATE TABLE IF NOT EXISTS shifts (
+    id                 TEXT PRIMARY KEY,
+    staff_id           TEXT NOT NULL REFERENCES staff(id),
+    register           TEXT NOT NULL DEFAULT 'main',
+    opened_at          TEXT NOT NULL,
+    closed_at          TEXT,
+    opening_float_minor INTEGER NOT NULL DEFAULT 0 CHECK (opening_float_minor >= 0),
+    expected_minor      INTEGER,
+    counted_minor       INTEGER,
+    variance_minor      INTEGER,
+    notes              TEXT,
+    status             TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','closed')),
+    closed_by          TEXT REFERENCES staff(id),
+    CHECK ((status = 'open'   AND closed_at IS NULL)
+        OR (status = 'closed' AND closed_at IS NOT NULL))
+  ) STRICT`,
+  `CREATE INDEX IF NOT EXISTS shifts_open_idx ON shifts(status, opened_at)`,
+  `CREATE INDEX IF NOT EXISTS shifts_staff_idx ON shifts(staff_id, opened_at)`,
+  `CREATE TABLE IF NOT EXISTS shift_tenders (
+    shift_id       TEXT NOT NULL REFERENCES shifts(id) ON DELETE CASCADE,
+    method         TEXT NOT NULL CHECK (method IN ('cash','card','ewallet','transfer','other')),
+    expected_minor INTEGER NOT NULL DEFAULT 0,
+    counted_minor  INTEGER,
+    variance_minor INTEGER,
+    note           TEXT,
+    PRIMARY KEY (shift_id, method)
+  ) STRICT`,
+  `CREATE TABLE IF NOT EXISTS device_types (
+    id                TEXT PRIMARY KEY,
+    code              TEXT NOT NULL UNIQUE,
+    name              TEXT NOT NULL,
+    hourly_rate_minor INTEGER NOT NULL CHECK (hourly_rate_minor >= 0),
+    min_minutes       INTEGER NOT NULL DEFAULT 0 CHECK (min_minutes BETWEEN 0 AND 240),
+    sort_order        INTEGER NOT NULL DEFAULT 0,
+    active            INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0,1)),
+    created_at        TEXT NOT NULL,
+    updated_at        TEXT NOT NULL
+  ) STRICT`,
+  `CREATE TABLE IF NOT EXISTS devices (
+    id             TEXT PRIMARY KEY,
+    device_type_id TEXT NOT NULL REFERENCES device_types(id),
+    label          TEXT NOT NULL,
+    serial         TEXT,
+    status         TEXT NOT NULL DEFAULT 'available'
+                     CHECK (status IN ('available','maintenance','retired')),
+    notes          TEXT,
+    created_at     TEXT NOT NULL,
+    updated_at     TEXT NOT NULL,
+    deleted_at     TEXT
+  ) STRICT`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS devices_label_uq ON devices(label) WHERE deleted_at IS NULL`,
+  `CREATE INDEX IF NOT EXISTS devices_type_idx ON devices(device_type_id, status)`,
+  `CREATE TABLE IF NOT EXISTS cafe_tables (
+    id                TEXT PRIMARY KEY,
+    name              TEXT NOT NULL,
+    zone              TEXT NOT NULL DEFAULT 'main'
+                        CHECK (zone IN ('main','vip','outdoor','counter')),
+    seats             INTEGER NOT NULL DEFAULT 2 CHECK (seats BETWEEN 1 AND 30),
+    hourly_rate_minor INTEGER CHECK (hourly_rate_minor IS NULL OR hourly_rate_minor >= 0),
+    sort_order        INTEGER NOT NULL DEFAULT 0,
+    active            INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0,1)),
+    created_at        TEXT NOT NULL,
+    updated_at        TEXT NOT NULL,
+    deleted_at        TEXT
+  ) STRICT`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS cafe_tables_name_uq ON cafe_tables(name) WHERE deleted_at IS NULL`,
+  `CREATE TABLE IF NOT EXISTS cafe_table_devices (
+    table_id   TEXT NOT NULL REFERENCES cafe_tables(id) ON DELETE CASCADE,
+    device_id  TEXT NOT NULL REFERENCES devices(id)     ON DELETE CASCADE,
+    slot_label TEXT,
+    PRIMARY KEY (table_id, device_id)
+  ) STRICT`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS cafe_table_devices_device_uq ON cafe_table_devices(device_id)`,
+  `CREATE TABLE IF NOT EXISTS product_categories (
+    id         TEXT PRIMARY KEY,
+    name       TEXT NOT NULL,
+    name_en    TEXT,
+    kind       TEXT NOT NULL DEFAULT 'cafe'
+                 CHECK (kind IN ('cafe','snack','service','other')),
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    active     INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0,1)),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  ) STRICT`,
+  `CREATE TABLE IF NOT EXISTS products (
+    id           TEXT PRIMARY KEY,
+    category_id  TEXT NOT NULL REFERENCES product_categories(id),
+    name         TEXT NOT NULL,
+    name_en      TEXT,
+    sku          TEXT,
+    price_minor  INTEGER NOT NULL CHECK (price_minor >= 0),
+    cost_minor   INTEGER CHECK (cost_minor IS NULL OR cost_minor >= 0),
+    taxable      INTEGER NOT NULL DEFAULT 1 CHECK (taxable IN (0,1)),
+    available    INTEGER NOT NULL DEFAULT 1 CHECK (available IN (0,1)),
+    sort_order   INTEGER NOT NULL DEFAULT 0,
+    created_at   TEXT NOT NULL,
+    updated_at   TEXT NOT NULL,
+    deleted_at   TEXT
+  ) STRICT`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS products_sku_uq ON products(sku) WHERE sku IS NOT NULL AND deleted_at IS NULL`,
+  `CREATE INDEX IF NOT EXISTS products_cat_idx ON products(category_id, available)`,
+  `CREATE TABLE IF NOT EXISTS bookings (
+    id              TEXT PRIMARY KEY,
+    code            TEXT NOT NULL UNIQUE,
+    customer_name   TEXT NOT NULL,
+    customer_phone  TEXT,
+    table_id        TEXT REFERENCES cafe_tables(id),
+    starts_at       TEXT NOT NULL,
+    ends_at         TEXT NOT NULL,
+    status          TEXT NOT NULL DEFAULT 'confirmed'
+                      CHECK (status IN ('pending','confirmed','seated','completed','cancelled','no_show')),
+    source          TEXT NOT NULL DEFAULT 'walk_in'
+                      CHECK (source IN ('walk_in','phone','online')),
+    expected_guests INTEGER NOT NULL DEFAULT 1 CHECK (expected_guests BETWEEN 1 AND 30),
+    notes           TEXT,
+    created_by      TEXT NOT NULL REFERENCES staff(id),
+    created_at      TEXT NOT NULL,
+    updated_at      TEXT NOT NULL,
+    cancelled_at    TEXT,
+    cancel_reason   TEXT,
+    cancelled_by    TEXT REFERENCES staff(id),
+    CHECK (ends_at > starts_at)
+  ) STRICT`,
+  `CREATE INDEX IF NOT EXISTS bookings_table_time_idx ON bookings(table_id, starts_at)`,
+  `CREATE INDEX IF NOT EXISTS bookings_time_idx ON bookings(starts_at, status)`,
+  `CREATE TABLE IF NOT EXISTS booking_devices (
+    booking_id        TEXT NOT NULL REFERENCES bookings(id) ON DELETE CASCADE,
+    device_id         TEXT NOT NULL REFERENCES devices(id),
+    hourly_rate_minor INTEGER NOT NULL CHECK (hourly_rate_minor >= 0),
+    PRIMARY KEY (booking_id, device_id)
+  ) STRICT`,
+  `CREATE TABLE IF NOT EXISTS play_sessions (
+    id                TEXT PRIMARY KEY,
+    booking_id        TEXT REFERENCES bookings(id),
+    table_id          TEXT REFERENCES cafe_tables(id),
+    status            TEXT NOT NULL DEFAULT 'open'
+                        CHECK (status IN ('open','closed','void')),
+    started_at        TEXT NOT NULL,
+    planned_end_at    TEXT,
+    ended_at          TEXT,
+    billed_minutes    INTEGER CHECK (billed_minutes IS NULL OR billed_minutes BETWEEN 0 AND 1440),
+    time_amount_minor INTEGER NOT NULL DEFAULT 0,
+    items_amount_minor INTEGER NOT NULL DEFAULT 0,
+    discount_minor    INTEGER NOT NULL DEFAULT 0,
+    tax_minor         INTEGER NOT NULL DEFAULT 0,
+    total_minor       INTEGER NOT NULL DEFAULT 0,
+    paid_minor        INTEGER NOT NULL DEFAULT 0,
+    balance_minor     INTEGER NOT NULL DEFAULT 0,
+    opened_by         TEXT NOT NULL REFERENCES staff(id),
+    closed_by         TEXT REFERENCES staff(id),
+    shift_id          TEXT REFERENCES shifts(id),
+    close_reason      TEXT CHECK (close_reason IS NULL OR close_reason IN ('normal','void','system')),
+    notes             TEXT,
+    created_at        TEXT NOT NULL,
+    updated_at        TEXT NOT NULL,
+    CHECK ((status = 'open' AND ended_at IS NULL) OR (status <> 'open' AND ended_at IS NOT NULL))
+  ) STRICT`,
+  `CREATE INDEX IF NOT EXISTS play_sessions_open_idx  ON play_sessions(status, table_id)`,
+  `CREATE INDEX IF NOT EXISTS play_sessions_shift_idx ON play_sessions(shift_id)`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS play_sessions_one_open_per_table
+    ON play_sessions(table_id) WHERE status = 'open'`,
+  `CREATE TABLE IF NOT EXISTS session_devices (
+    id                TEXT PRIMARY KEY,
+    session_id        TEXT NOT NULL REFERENCES play_sessions(id) ON DELETE CASCADE,
+    device_id         TEXT NOT NULL REFERENCES devices(id),
+    hourly_rate_minor INTEGER NOT NULL CHECK (hourly_rate_minor >= 0),
+    minutes_billed    INTEGER NOT NULL DEFAULT 0 CHECK (minutes_billed BETWEEN 0 AND 1440),
+    amount_minor      INTEGER NOT NULL DEFAULT 0,
+    added_at          TEXT NOT NULL,
+    released_at       TEXT,
+    added_by          TEXT NOT NULL REFERENCES staff(id)
+  ) STRICT`,
+  `CREATE INDEX IF NOT EXISTS session_devices_session_idx ON session_devices(session_id)`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS session_devices_live_uq ON session_devices(device_id) WHERE released_at IS NULL`,
+  `CREATE TABLE IF NOT EXISTS orders (
+    id                TEXT PRIMARY KEY,
+    session_id        TEXT REFERENCES play_sessions(id),
+    table_id          TEXT REFERENCES cafe_tables(id),
+    kind              TEXT NOT NULL CHECK (kind IN ('session','counter','takeaway')),
+    status            TEXT NOT NULL DEFAULT 'open'
+                        CHECK (status IN ('open','settled','void')),
+    subtotal_minor        INTEGER NOT NULL DEFAULT 0,
+    item_discount_minor   INTEGER NOT NULL DEFAULT 0,
+    order_discount_minor  INTEGER NOT NULL DEFAULT 0,
+    tax_minor             INTEGER NOT NULL DEFAULT 0,
+    total_minor           INTEGER NOT NULL DEFAULT 0,
+    paid_minor            INTEGER NOT NULL DEFAULT 0,
+    shift_id          TEXT REFERENCES shifts(id),
+    created_by        TEXT NOT NULL REFERENCES staff(id),
+    created_at        TEXT NOT NULL,
+    updated_at        TEXT NOT NULL,
+    settled_at        TEXT,
+    voided_at         TEXT,
+    void_reason       TEXT,
+    CHECK ((kind = 'session') = (session_id IS NOT NULL))
+  ) STRICT`,
+  `CREATE INDEX IF NOT EXISTS orders_open_idx    ON orders(status, created_at)`,
+  `CREATE INDEX IF NOT EXISTS orders_session_idx ON orders(session_id)`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS orders_one_open_per_session
+    ON orders(session_id) WHERE status = 'open' AND session_id IS NOT NULL`,
+  `CREATE TABLE IF NOT EXISTS order_items (
+    id                  TEXT PRIMARY KEY,
+    order_id            TEXT NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+    seq                 INTEGER NOT NULL,
+    product_id          TEXT REFERENCES products(id),
+    name_snapshot       TEXT NOT NULL,
+    category_snapshot   TEXT,
+    qty                 INTEGER NOT NULL CHECK (qty BETWEEN 1 AND 99),
+    unit_price_minor    INTEGER NOT NULL CHECK (unit_price_minor >= 0),
+    line_discount_minor INTEGER NOT NULL DEFAULT 0,
+    line_total_minor    INTEGER NOT NULL,
+    note                TEXT,
+    status              TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','void')),
+    void_reason         TEXT,
+    voided_by           TEXT REFERENCES staff(id),
+    voided_at           TEXT,
+    approval_by         TEXT REFERENCES staff(id),
+    added_by            TEXT NOT NULL REFERENCES staff(id),
+    created_at          TEXT NOT NULL,
+    updated_at          TEXT NOT NULL,
+    deleted_at          TEXT,
+    CHECK (status = 'active' OR voided_at IS NOT NULL)
+  ) STRICT`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS order_items_seq_uq  ON order_items(order_id, seq)`,
+  `CREATE INDEX IF NOT EXISTS order_items_order_idx ON order_items(order_id, status)`,
+  `CREATE TABLE IF NOT EXISTS events (
+    id            TEXT PRIMARY KEY,
+    title         TEXT NOT NULL,
+    description   TEXT,
+    starts_at     TEXT NOT NULL,
+    ends_at       TEXT,
+    zone          TEXT,
+    capacity      INTEGER NOT NULL DEFAULT 0 CHECK (capacity >= 0),
+    price_minor   INTEGER NOT NULL DEFAULT 0 CHECK (price_minor >= 0),
+    status        TEXT NOT NULL DEFAULT 'draft'
+                    CHECK (status IN ('draft','published','cancelled','completed')),
+    created_by    TEXT NOT NULL REFERENCES staff(id),
+    created_at    TEXT NOT NULL,
+    updated_at    TEXT NOT NULL,
+    cancelled_at  TEXT,
+    cancel_reason TEXT,
+    CHECK (ends_at IS NULL OR ends_at > starts_at)
+  ) STRICT`,
+  `CREATE INDEX IF NOT EXISTS events_time_idx   ON events(starts_at, status)`,
+  `CREATE INDEX IF NOT EXISTS events_status_idx ON events(status, starts_at)`,
+  `CREATE TABLE IF NOT EXISTS event_tickets (
+    id             TEXT PRIMARY KEY,
+    event_id       TEXT NOT NULL REFERENCES events(id),
+    code           TEXT NOT NULL UNIQUE,
+    customer_name  TEXT NOT NULL,
+    customer_phone TEXT,
+    seats          INTEGER NOT NULL DEFAULT 1 CHECK (seats BETWEEN 1 AND 20),
+    amount_minor   INTEGER NOT NULL DEFAULT 0 CHECK (amount_minor >= 0),
+    status         TEXT NOT NULL DEFAULT 'reserved'
+                     CHECK (status IN ('reserved','paid','checked_in','cancelled','no_show')),
+    created_by     TEXT NOT NULL REFERENCES staff(id),
+    created_at     TEXT NOT NULL,
+    updated_at     TEXT NOT NULL,
+    checked_in_at  TEXT,
+    cancelled_at   TEXT
+  ) STRICT`,
+  `CREATE INDEX IF NOT EXISTS event_tickets_event_idx ON event_tickets(event_id, status)`,
+  `CREATE TABLE IF NOT EXISTS payments (
+    id              TEXT PRIMARY KEY,
+    booking_id      TEXT REFERENCES bookings(id),
+    session_id      TEXT REFERENCES play_sessions(id),
+    order_id        TEXT REFERENCES orders(id),
+    event_ticket_id TEXT REFERENCES event_tickets(id),
+    shift_id        TEXT REFERENCES shifts(id),
+    amount_minor    INTEGER NOT NULL CHECK (amount_minor > 0),
+    direction       INTEGER NOT NULL CHECK (direction IN (1,-1)),
+    kind            TEXT NOT NULL CHECK (kind IN ('deposit','part','settle','refund','adjustment')),
+    method          TEXT NOT NULL CHECK (method IN ('cash','card','ewallet','transfer','other')),
+    reference       TEXT,
+    note            TEXT,
+    taken_by        TEXT NOT NULL REFERENCES staff(id),
+    approved_by     TEXT REFERENCES staff(id),
+    created_at      TEXT NOT NULL,
+    voided_at       TEXT,
+    void_reason     TEXT,
+    CHECK ((CASE WHEN session_id IS NOT NULL THEN 1 ELSE 0 END)
+         + (CASE WHEN order_id IS NOT NULL THEN 1 ELSE 0 END)
+         + (CASE WHEN booking_id IS NOT NULL THEN 1 ELSE 0 END)
+         + (CASE WHEN event_ticket_id IS NOT NULL THEN 1 ELSE 0 END) >= 1),
+    CHECK (kind <> 'refund' OR direction = -1)
+  ) STRICT`,
+  `CREATE INDEX IF NOT EXISTS payments_session_idx ON payments(session_id, created_at)`,
+  `CREATE INDEX IF NOT EXISTS payments_order_idx   ON payments(order_id, created_at)`,
+  `CREATE INDEX IF NOT EXISTS payments_booking_idx ON payments(booking_id, created_at)`,
+  `CREATE INDEX IF NOT EXISTS payments_shift_idx   ON payments(shift_id, method)`,
+  `CREATE INDEX IF NOT EXISTS payments_day_idx     ON payments(created_at)`,
+  `CREATE TABLE IF NOT EXISTS coupons (
+    id                       TEXT PRIMARY KEY,
+    code                     TEXT NOT NULL,
+    description              TEXT,
+    scope                    TEXT NOT NULL CHECK (scope IN ('order','items','devices','all')),
+    discount_type            TEXT NOT NULL CHECK (discount_type IN ('percent','fixed')),
+    percent_bp               INTEGER CHECK (percent_bp BETWEEN 1 AND 10000),
+    fixed_minor              INTEGER CHECK (fixed_minor > 0),
+    max_uses                 INTEGER CHECK (max_uses IS NULL OR max_uses > 0),
+    used_count               INTEGER NOT NULL DEFAULT 0,
+    max_uses_per_customer    INTEGER NOT NULL DEFAULT 1,
+    min_subtotal_minor       INTEGER NOT NULL DEFAULT 0,
+    min_qty                  INTEGER NOT NULL DEFAULT 0,
+    min_devices              INTEGER NOT NULL DEFAULT 0,
+    stackable                INTEGER NOT NULL DEFAULT 0 CHECK (stackable IN (0,1)),
+    applies_to_device_type_id TEXT REFERENCES device_types(id),
+    applies_to_category_id    TEXT REFERENCES product_categories(id),
+    valid_from               TEXT,
+    valid_to                 TEXT,
+    active                   INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0,1)),
+    created_by               TEXT NOT NULL REFERENCES staff(id),
+    created_at               TEXT NOT NULL,
+    updated_at               TEXT NOT NULL,
+    deleted_at               TEXT,
+    CHECK ((discount_type = 'percent' AND percent_bp IS NOT NULL AND fixed_minor IS NULL)
+        OR (discount_type = 'fixed'   AND fixed_minor IS NOT NULL AND percent_bp IS NULL)),
+    CHECK (valid_to IS NULL OR valid_from IS NULL OR valid_to > valid_from)
+  ) STRICT`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS coupons_code_uq ON coupons(code) WHERE deleted_at IS NULL`,
+  `CREATE INDEX IF NOT EXISTS coupons_active_idx ON coupons(active, valid_to)`,
+  `CREATE TABLE IF NOT EXISTS coupon_targets (
+    coupon_id   TEXT NOT NULL REFERENCES coupons(id) ON DELETE CASCADE,
+    target_type TEXT NOT NULL CHECK (target_type IN ('product','category','device','device_type')),
+    target_id   TEXT NOT NULL,
+    PRIMARY KEY (coupon_id, target_type, target_id)
+  ) STRICT`,
+  `CREATE TABLE IF NOT EXISTS coupon_redemptions (
+    id              TEXT PRIMARY KEY,
+    coupon_id       TEXT NOT NULL REFERENCES coupons(id),
+    order_id        TEXT REFERENCES orders(id),
+    session_id      TEXT REFERENCES play_sessions(id),
+    event_ticket_id TEXT REFERENCES event_tickets(id),
+    customer_key    TEXT,
+    amount_minor    INTEGER NOT NULL CHECK (amount_minor >= 0),
+    lines_json      TEXT NOT NULL,
+    redeemed_by     TEXT NOT NULL REFERENCES staff(id),
+    created_at      TEXT NOT NULL,
+    voided_at       TEXT,
+    CHECK ((CASE WHEN order_id IS NOT NULL THEN 1 ELSE 0 END)
+         + (CASE WHEN session_id IS NOT NULL THEN 1 ELSE 0 END)
+         + (CASE WHEN event_ticket_id IS NOT NULL THEN 1 ELSE 0 END) >= 1)
+  ) STRICT`,
+  `CREATE INDEX IF NOT EXISTS coupon_redemptions_coupon_idx ON coupon_redemptions(coupon_id, created_at)`,
+  `CREATE INDEX IF NOT EXISTS coupon_redemptions_customer_idx ON coupon_redemptions(coupon_id, customer_key)`,
+  `CREATE TABLE IF NOT EXISTS receipts (
+    id                 TEXT PRIMARY KEY,
+    kind               TEXT NOT NULL CHECK (kind IN ('session','order','event','refund','shift','z_report')),
+    number             TEXT NOT NULL UNIQUE,
+    seq_date           TEXT NOT NULL,
+    seq_no             INTEGER NOT NULL,
+    session_id         TEXT REFERENCES play_sessions(id),
+    order_id           TEXT REFERENCES orders(id),
+    event_ticket_id    TEXT REFERENCES event_tickets(id),
+    shift_id           TEXT REFERENCES shifts(id),
+    subtotal_minor     INTEGER NOT NULL DEFAULT 0,
+    item_discount_minor INTEGER NOT NULL DEFAULT 0,
+    order_discount_minor INTEGER NOT NULL DEFAULT 0,
+    tax_minor          INTEGER NOT NULL DEFAULT 0,
+    total_minor        INTEGER NOT NULL,
+    paid_minor         INTEGER NOT NULL DEFAULT 0,
+    refund_minor       INTEGER NOT NULL DEFAULT 0 CHECK (refund_minor >= 0),
+    currency           TEXT NOT NULL,
+    payload_json       TEXT NOT NULL,
+    pdf_r2_key         TEXT,
+    issued_by          TEXT NOT NULL REFERENCES staff(id),
+    issued_at          TEXT NOT NULL,
+    reprint_count      INTEGER NOT NULL DEFAULT 0,
+    last_reprint_at    TEXT,
+    voided_at          TEXT,
+    void_reason        TEXT
+  ) STRICT`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS receipts_seq_uq ON receipts(seq_date, seq_no)`,
+  `CREATE INDEX IF NOT EXISTS receipts_issued_idx ON receipts(issued_at)`,
+  `CREATE INDEX IF NOT EXISTS receipts_session_idx ON receipts(session_id)`,
+  `CREATE TABLE IF NOT EXISTS report_runs (
+    id            TEXT PRIMARY KEY,
+    kind          TEXT NOT NULL CHECK (kind IN ('daily','weekly','monthly','shift','custom')),
+    format        TEXT NOT NULL CHECK (format IN ('pdf','xlsx')),
+    period_start  TEXT NOT NULL,
+    period_end    TEXT NOT NULL,
+    filters_json  TEXT,
+    status        TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','ready','failed')),
+    r2_key        TEXT,
+    bytes         INTEGER,
+    error         TEXT,
+    generated_by  TEXT NOT NULL REFERENCES staff(id),
+    created_at    TEXT NOT NULL,
+    completed_at  TEXT
+  ) STRICT`,
+  `CREATE INDEX IF NOT EXISTS report_runs_created_idx ON report_runs(created_at)`,
+  `CREATE TABLE IF NOT EXISTS backups (
+    id                 TEXT PRIMARY KEY,
+    kind               TEXT NOT NULL CHECK (kind IN ('manual','scheduled','pre_migration')),
+    status             TEXT NOT NULL DEFAULT 'pending'
+                       CHECK (status IN ('pending','ready','failed','restored')),
+    schema_version     INTEGER NOT NULL,
+    r2_key             TEXT,
+    bytes              INTEGER,
+    table_counts_json  TEXT,
+    checksum           TEXT,
+    note               TEXT,
+    created_by         TEXT REFERENCES staff(id),
+    created_at         TEXT NOT NULL,
+    completed_at       TEXT,
+    restore_tested_at  TEXT
+  ) STRICT`,
+  `CREATE INDEX IF NOT EXISTS backups_created_idx ON backups(created_at)`,
+  `CREATE TABLE IF NOT EXISTS audit_log (
+    id          TEXT PRIMARY KEY,
+    actor_id    TEXT REFERENCES staff(id),
+    actor_role  TEXT,
+    action      TEXT NOT NULL,
+    entity_type TEXT NOT NULL,
+    entity_id   TEXT NOT NULL,
+    before_json TEXT,
+    after_json  TEXT,
+    ip          TEXT,
+    created_at  TEXT NOT NULL
+  ) STRICT`,
+  `CREATE INDEX IF NOT EXISTS audit_entity_idx ON audit_log(entity_type, entity_id, created_at)`,
+  `CREATE INDEX IF NOT EXISTS audit_actor_idx  ON audit_log(actor_id, created_at)`,
+  `CREATE INDEX IF NOT EXISTS audit_action_idx ON audit_log(action, created_at)`,
+  `CREATE TABLE IF NOT EXISTS _schema_migrations (
+    version    TEXT PRIMARY KEY,
+    applied_at TEXT NOT NULL
+  ) STRICT`
+];
+function createTableStatement(table, as = table) {
+  const prefix = `CREATE TABLE IF NOT EXISTS ${table} (`;
+  const found = schemaStatements.find((sql) => sql.startsWith(prefix));
+  return found ? found.replace(prefix, `CREATE TABLE "${as}" (`) : null;
+}
+var schemaMigrations = [
+  {
+    version: "0001",
+    legacyVersions: ["0003"],
+    apply: async (db) => {
+      const column = await db.prepare(`SELECT COUNT(*) AS n FROM pragma_table_info('play_sessions')
+            WHERE name = 'table_rate_minor'`).first();
+      if (Number(column?.n ?? 0) > 0)
+        return;
+      await db.prepare("ALTER TABLE play_sessions ADD COLUMN table_rate_minor INTEGER NOT NULL DEFAULT 0").run();
+    }
+  },
+  {
+    version: "0002",
+    apply: async (db) => {
+      const column = await db.prepare(`SELECT COUNT(*) AS n FROM pragma_table_info('staff_sessions')
+            WHERE name = 'device_id'`).first();
+      if (Number(column?.n ?? 0) > 0)
+        return;
+      await db.prepare("ALTER TABLE staff_sessions ADD COLUMN device_id TEXT").run();
+    }
+  },
+  {
+    version: "0003",
+    apply: async (db) => {
+      await db.prepare(`          CREATE TABLE IF NOT EXISTS app_secrets (
+            name       TEXT PRIMARY KEY,
+            value      TEXT NOT NULL,
+            created_at TEXT NOT NULL
+          ) STRICT`).run();
+    }
+  },
+  {
+    version: "0004",
+    apply: async (db) => {
+      await db.prepare(`CREATE TABLE IF NOT EXISTS approval_attempts (
+            staff_id        TEXT PRIMARY KEY REFERENCES staff(id) ON DELETE CASCADE,
+            failed_attempts INTEGER NOT NULL DEFAULT 0,
+            locked_until    TEXT,
+            updated_at      TEXT NOT NULL
+          ) STRICT`).run();
+    }
+  },
+  {
+    version: "0005",
+    apply: async (db) => {
+      const column = await db.prepare(`SELECT "notnull" AS nn FROM pragma_table_info('play_sessions')
+            WHERE name = 'table_id'`).first();
+      if (!column || Number(column.nn) === 0)
+        return;
+      await db.batch([
+        db.prepare("DROP INDEX IF EXISTS play_sessions_open_idx"),
+        db.prepare("DROP INDEX IF EXISTS play_sessions_one_open_per_table"),
+        db.prepare("ALTER TABLE play_sessions DROP COLUMN table_id"),
+        db.prepare("ALTER TABLE play_sessions ADD COLUMN table_id TEXT REFERENCES cafe_tables(id)"),
+        db.prepare("CREATE INDEX IF NOT EXISTS play_sessions_open_idx ON play_sessions(status, table_id)"),
+        db.prepare(`CREATE UNIQUE INDEX IF NOT EXISTS play_sessions_one_open_per_table
+             ON play_sessions(table_id) WHERE status = 'open'`)
+      ]);
+    }
+  },
+  {
+    version: "0006",
+    apply: async (db) => {
+      await db.batch([
+        db.prepare(`CREATE TABLE IF NOT EXISTS loyalty_customers (
+              id                   TEXT PRIMARY KEY,
+              card_code            TEXT NOT NULL UNIQUE,
+              name                 TEXT NOT NULL,
+              phone                TEXT,
+              notes                TEXT,
+              points_balance       INTEGER NOT NULL DEFAULT 0 CHECK (points_balance >= 0),
+              lifetime_points      INTEGER NOT NULL DEFAULT 0 CHECK (lifetime_points >= 0),
+              lifetime_spend_minor INTEGER NOT NULL DEFAULT 0 CHECK (lifetime_spend_minor >= 0),
+              last_visit_at        TEXT,
+              status               TEXT NOT NULL DEFAULT 'active'
+                                     CHECK (status IN ('active','blocked')),
+              created_by           TEXT REFERENCES staff(id),
+              created_at           TEXT NOT NULL,
+              updated_at           TEXT NOT NULL
+            ) STRICT`),
+        db.prepare("CREATE INDEX IF NOT EXISTS loyalty_customers_phone_idx ON loyalty_customers(phone)"),
+        db.prepare("CREATE INDEX IF NOT EXISTS loyalty_customers_name_idx ON loyalty_customers(name COLLATE NOCASE)"),
+        db.prepare(`CREATE TABLE IF NOT EXISTS loyalty_ledger (
+              id            TEXT PRIMARY KEY,
+              customer_id   TEXT NOT NULL REFERENCES loyalty_customers(id) ON DELETE CASCADE,
+              kind          TEXT NOT NULL CHECK (kind IN ('earn','redeem','adjust')),
+              points        INTEGER NOT NULL CHECK (points <> 0),
+              balance_after INTEGER NOT NULL CHECK (balance_after >= 0),
+              value_minor   INTEGER NOT NULL DEFAULT 0 CHECK (value_minor >= 0),
+              session_id    TEXT REFERENCES play_sessions(id),
+              order_id      TEXT REFERENCES orders(id),
+              receipt_id    TEXT REFERENCES receipts(id),
+              note          TEXT,
+              actor_id      TEXT REFERENCES staff(id),
+              created_at    TEXT NOT NULL
+            ) STRICT`),
+        db.prepare("CREATE INDEX IF NOT EXISTS loyalty_ledger_customer_idx ON loyalty_ledger(customer_id, created_at)"),
+        db.prepare(`CREATE UNIQUE INDEX IF NOT EXISTS loyalty_ledger_earn_uq
+               ON loyalty_ledger(receipt_id) WHERE kind = 'earn' AND receipt_id IS NOT NULL`)
+      ]);
+      const settingsColumns = await db.prepare(`SELECT name FROM pragma_table_info('settings')`).all();
+      const present = new Set((settingsColumns.results ?? []).map((row) => row.name));
+      const settingsAdditions = [
+        ["loyalty_enabled", "INTEGER NOT NULL DEFAULT 0"],
+        ["loyalty_earn_rate_minor", "INTEGER NOT NULL DEFAULT 1000"],
+        ["loyalty_earn_points", "INTEGER NOT NULL DEFAULT 1"],
+        ["loyalty_point_value_minor", "INTEGER NOT NULL DEFAULT 50"],
+        ["loyalty_min_redeem_points", "INTEGER NOT NULL DEFAULT 10"],
+        ["loyalty_max_redeem_bp", "INTEGER NOT NULL DEFAULT 5000"]
+      ];
+      const settingsStatements = settingsAdditions.filter(([name]) => !present.has(name)).map(([name, type]) => db.prepare(`ALTER TABLE settings ADD COLUMN ${name} ${type}`));
+      if (settingsStatements.length)
+        await db.batch(settingsStatements);
+      const receiptColumns = await db.prepare(`SELECT name FROM pragma_table_info('receipts')`).all();
+      const receiptPresent = new Set((receiptColumns.results ?? []).map((row) => row.name));
+      const receiptAdditions = [
+        ["loyalty_customer_id", "TEXT REFERENCES loyalty_customers(id)"],
+        ["loyalty_discount_minor", "INTEGER NOT NULL DEFAULT 0"],
+        ["loyalty_points_earned", "INTEGER NOT NULL DEFAULT 0"],
+        ["loyalty_points_redeemed", "INTEGER NOT NULL DEFAULT 0"]
+      ];
+      const receiptStatements = receiptAdditions.filter(([name]) => !receiptPresent.has(name)).map(([name, type]) => db.prepare(`ALTER TABLE receipts ADD COLUMN ${name} ${type}`));
+      if (receiptStatements.length)
+        await db.batch(receiptStatements);
+    }
+  },
+  {
+    version: "0007",
+    apply: async (db) => {
+      const stamped = await db.prepare(`SELECT COUNT(*) AS n FROM pragma_table_info('loyalty_customers')
+            WHERE name = 'stamps'`).first();
+      if (Number(stamped?.n ?? 0) === 0) {
+        await db.batch([
+          db.prepare("DROP TABLE IF EXISTS loyalty_ledger"),
+          db.prepare("DROP TABLE IF EXISTS loyalty_customers_stamps"),
+          db.prepare(`CREATE TABLE loyalty_customers_stamps (
+                id                   TEXT PRIMARY KEY,
+                card_code            TEXT NOT NULL UNIQUE,
+                name                 TEXT NOT NULL,
+                phone                TEXT,
+                notes                TEXT,
+                stamps               INTEGER NOT NULL DEFAULT 0 CHECK (stamps >= 0),
+                rewards              INTEGER NOT NULL DEFAULT 0 CHECK (rewards >= 0),
+                lifetime_stamps      INTEGER NOT NULL DEFAULT 0 CHECK (lifetime_stamps >= 0),
+                lifetime_spend_minor INTEGER NOT NULL DEFAULT 0 CHECK (lifetime_spend_minor >= 0),
+                last_visit_at        TEXT,
+                status               TEXT NOT NULL DEFAULT 'active'
+                                       CHECK (status IN ('active','blocked')),
+                created_by           TEXT REFERENCES staff(id),
+                created_at           TEXT NOT NULL,
+                updated_at           TEXT NOT NULL
+              ) STRICT`),
+          db.prepare(`INSERT INTO loyalty_customers_stamps
+                 (id, card_code, name, phone, notes, lifetime_spend_minor,
+                  last_visit_at, status, created_by, created_at, updated_at)
+               SELECT id, card_code, name, phone, notes, lifetime_spend_minor,
+                      last_visit_at, status, created_by, created_at, updated_at
+                 FROM loyalty_customers`),
+          db.prepare("DROP TABLE IF EXISTS loyalty_customers"),
+          db.prepare("ALTER TABLE loyalty_customers_stamps RENAME TO loyalty_customers"),
+          db.prepare("CREATE INDEX IF NOT EXISTS loyalty_customers_phone_idx ON loyalty_customers(phone)"),
+          db.prepare("CREATE INDEX IF NOT EXISTS loyalty_customers_name_idx ON loyalty_customers(name COLLATE NOCASE)"),
+          db.prepare(`CREATE TABLE loyalty_ledger (
+                id            TEXT PRIMARY KEY,
+                customer_id   TEXT NOT NULL REFERENCES loyalty_customers(id) ON DELETE CASCADE,
+                kind          TEXT NOT NULL CHECK (kind IN ('stamp','reward','redeem','adjust')),
+                stamps_after  INTEGER NOT NULL CHECK (stamps_after >= 0),
+                rewards_after INTEGER NOT NULL CHECK (rewards_after >= 0),
+                value_minor   INTEGER NOT NULL DEFAULT 0 CHECK (value_minor >= 0),
+                booking_id    TEXT REFERENCES bookings(id),
+                session_id    TEXT REFERENCES play_sessions(id),
+                order_id      TEXT REFERENCES orders(id),
+                receipt_id    TEXT REFERENCES receipts(id),
+                note          TEXT,
+                actor_id      TEXT REFERENCES staff(id),
+                created_at    TEXT NOT NULL
+              ) STRICT`),
+          db.prepare("CREATE INDEX IF NOT EXISTS loyalty_ledger_customer_idx ON loyalty_ledger(customer_id, created_at)"),
+          db.prepare(`CREATE UNIQUE INDEX IF NOT EXISTS loyalty_ledger_stamp_uq
+                 ON loyalty_ledger(booking_id) WHERE kind = 'stamp' AND booking_id IS NOT NULL`),
+          db.prepare(`CREATE UNIQUE INDEX IF NOT EXISTS loyalty_ledger_redeem_uq
+                 ON loyalty_ledger(receipt_id) WHERE kind = 'redeem' AND receipt_id IS NOT NULL`)
+        ]);
+      }
+      const settingsColumns = await db.prepare(`SELECT name FROM pragma_table_info('settings')`).all();
+      const settingsPresent = new Set((settingsColumns.results ?? []).map((row) => row.name));
+      const settingsAdditions = [
+        ["loyalty_stamp_goal", "INTEGER NOT NULL DEFAULT 8"],
+        ["loyalty_stamp_trigger", "TEXT NOT NULL DEFAULT 'honored'"],
+        ["loyalty_reward_kind", "TEXT NOT NULL DEFAULT 'percent'"],
+        ["loyalty_reward_bp", "INTEGER NOT NULL DEFAULT 1000"],
+        ["loyalty_reward_minor", "INTEGER NOT NULL DEFAULT 0"]
+      ];
+      const addSettings = settingsAdditions.filter(([name]) => !settingsPresent.has(name)).map(([name, type]) => db.prepare(`ALTER TABLE settings ADD COLUMN ${name} ${type}`));
+      if (addSettings.length)
+        await db.batch(addSettings);
+      const legacySettings = [
+        "loyalty_earn_rate_minor",
+        "loyalty_earn_points",
+        "loyalty_point_value_minor",
+        "loyalty_min_redeem_points",
+        "loyalty_max_redeem_bp"
+      ].filter((name) => settingsPresent.has(name));
+      for (const name of legacySettings)
+        await db.prepare(`ALTER TABLE settings DROP COLUMN ${name}`).run();
+      const receiptColumns = await db.prepare(`SELECT name FROM pragma_table_info('receipts')`).all();
+      const receiptPresent = new Set((receiptColumns.results ?? []).map((row) => row.name));
+      if (!receiptPresent.has("loyalty_reward_used"))
+        await db.prepare("ALTER TABLE receipts ADD COLUMN loyalty_reward_used INTEGER NOT NULL DEFAULT 0").run();
+      for (const name of ["loyalty_points_earned", "loyalty_points_redeemed"])
+        if (receiptPresent.has(name))
+          await db.prepare(`ALTER TABLE receipts DROP COLUMN ${name}`).run();
+      const bookingColumns = await db.prepare(`SELECT name FROM pragma_table_info('bookings')`).all();
+      const bookingPresent = new Set((bookingColumns.results ?? []).map((row) => row.name));
+      if (!bookingPresent.has("loyalty_customer_id")) {
+        await db.batch([
+          db.prepare("ALTER TABLE bookings ADD COLUMN loyalty_customer_id TEXT REFERENCES loyalty_customers(id)"),
+          db.prepare("CREATE INDEX IF NOT EXISTS bookings_loyalty_idx ON bookings(loyalty_customer_id)")
+        ]);
+      }
+    }
+  },
+  {
+    version: "0008",
+    apply: async (db) => {
+      const column = await db.prepare(`SELECT COUNT(*) AS n FROM pragma_table_info('play_sessions')
+            WHERE name = 'loyalty_customer_id'`).first();
+      if (Number(column?.n ?? 0) === 0)
+        await db.prepare("ALTER TABLE play_sessions ADD COLUMN loyalty_customer_id TEXT REFERENCES loyalty_customers(id)").run();
+      await db.prepare(`CREATE UNIQUE INDEX IF NOT EXISTS loyalty_ledger_stamp_session_uq
+             ON loyalty_ledger(session_id) WHERE kind = 'stamp' AND session_id IS NOT NULL`).run();
+    }
+  }
+];
+var seedVersion = "0002";
+function defaultSettingsStatement(now) {
+  return `INSERT OR IGNORE INTO settings
+    (id, cafe_name, currency, currency_symbol, currency_decimals, timezone,
+     default_locale, max_session_minutes, tax_rate_bp, approval_threshold_minor, updated_at)
+    VALUES ('default', 'Respawn PlayStation & Cafe', 'SYP', 'ل.س', 0,
+     'Asia/Damascus', 'ar', 1440, 0, 500000, '${now}')`;
+}
+function seedStatements(now) {
+  const tables = [
+    ["Table 1", 1],
+    ["Table 2", 2],
+    ["Table 3", 3],
+    ["Table 4", 4],
+    ["Table 5", 5],
+    ["Table 6", 6],
+    ["Table 7", 7],
+    ["Table 8", 8]
+  ];
+  const categories = [
+    ["مشروبات", "Drinks", "cafe", 1],
+    ["سناكس", "Snacks", "snack", 2],
+    ["خدمات", "Services", "service", 3]
+  ];
+  const types = [
+    ["PS5", "PlayStation 5", 1],
+    ["PS4", "PlayStation 4", 2],
+    ["VR", "VR headset", 3]
+  ];
+  const statements = [defaultSettingsStatement(now)];
+  for (const [name, sort] of tables)
+    statements.push(`INSERT OR IGNORE INTO cafe_tables
+        (id, name, zone, seats, sort_order, created_at, updated_at)
+        VALUES ('seed-table-${sort}', '${name}', 'main', 2, ${sort}, '${now}', '${now}')`);
+  for (const [name, nameEn, kind, sort] of categories)
+    statements.push(`INSERT OR IGNORE INTO product_categories
+        (id, name, name_en, kind, sort_order, created_at, updated_at)
+        VALUES ('seed-cat-${sort}', '${name}', '${nameEn}', '${kind}', ${sort}, '${now}', '${now}')`);
+  for (const [code, name, sort] of types)
+    statements.push(`INSERT OR IGNORE INTO device_types
+        (id, code, name, hourly_rate_minor, min_minutes, sort_order, created_at, updated_at)
+        VALUES ('seed-type-${code.toLowerCase()}', '${code}', '${name}', 0, 0, ${sort}, '${now}', '${now}')`);
+  return statements;
+}
+
+// src/worker/db.ts
+var ready = new WeakMap;
+async function applyStatements(db, statements) {
+  for (let i = 0;i < statements.length; i += 20) {
+    const chunk = statements.slice(i, i + 20);
+    await db.batch(chunk.map((sql) => db.prepare(sql)));
+  }
+}
+async function tableNames(db) {
+  const rows = await db.prepare(`SELECT name FROM sqlite_master
+        WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf%'`).all();
+  return (rows.results ?? []).map((row) => row.name);
+}
+async function tableColumns(db, table) {
+  const rows = await db.prepare(`SELECT name FROM pragma_table_info('${table}')`).all();
+  return new Set((rows.results ?? []).map((row) => row.name));
+}
+var columnCache = new WeakMap;
+function tableShape(db, table) {
+  let tables = columnCache.get(db);
+  if (!tables) {
+    tables = new Map;
+    columnCache.set(db, tables);
+  }
+  let pending = tables.get(table);
+  if (!pending) {
+    pending = tableColumns(db, table);
+    tables.set(table, pending);
+  }
+  return pending;
+}
+async function legacyInsert(db, table, columns, values, legacy) {
+  const present = await tableShape(db, table);
+  const names = [...columns];
+  const bound = [...values];
+  for (const [name, value] of Object.entries(legacy)) {
+    if (!present.has(name))
+      continue;
+    names.push(name);
+    bound.push(value);
+  }
+  return db.prepare(`INSERT INTO ${table} (${names.join(", ")})
+       VALUES (${names.map(() => "?").join(", ")})`).bind(...bound);
+}
+function isoStampSql(column) {
+  return `CASE WHEN ${column} NOT GLOB '*[^0-9]*' AND length(${column}) >= 12
+            THEN strftime('%Y-%m-%dT%H:%M:%fZ', CAST(${column} AS REAL) / 1000, 'unixepoch')
+          WHEN ${column} NOT GLOB '*[^0-9]*' AND length(${column}) >= 9
+            THEN strftime('%Y-%m-%dT%H:%M:%fZ', CAST(${column} AS REAL), 'unixepoch')
+          ELSE ${column} END`;
+}
+async function auditStatement(db, entry) {
+  const id = crypto.randomUUID();
+  const columns = [
+    "id",
+    "actor_id",
+    "actor_role",
+    "action",
+    "entity_type",
+    "entity_id",
+    "before_json",
+    "after_json",
+    "created_at"
+  ];
+  const values = [
+    id,
+    entry.actorId,
+    entry.actorRole,
+    entry.action,
+    entry.entityType,
+    entry.entityId,
+    entry.before ? JSON.stringify(entry.before) : null,
+    entry.after ? JSON.stringify(entry.after) : null,
+    new Date().toISOString()
+  ];
+  const present = await tableShape(db, "audit_log");
+  if (present.has("actor_name")) {
+    columns.push("actor_name");
+    values.push(entry.actorName);
+  }
+  if (present.has("entity")) {
+    columns.push("entity");
+    values.push(entry.entityType);
+  }
+  if (present.has("summary")) {
+    columns.push("summary");
+    values.push(entry.action);
+  }
+  const statement = db.prepare(`INSERT INTO audit_log (${columns.join(", ")})
+       VALUES (${columns.map(() => "?").join(", ")})`).bind(...values);
+  return { statement, id };
+}
+async function writeAudit(db, entry) {
+  const { statement, id } = await auditStatement(db, entry);
+  await statement.run();
+  return id;
+}
+async function convergeTables(db) {
+  for (const table of await tableNames(db)) {
+    const create = createTableStatement(table, `${table}__converging`);
+    if (!create)
+      continue;
+    const current = await tableColumns(db, table);
+    await db.prepare(`DROP TABLE IF EXISTS "${table}__converging"`).run();
+    try {
+      await db.prepare(create).run();
+    } catch (error) {
+      console.error("schema converge: cannot read the current shape of", table, error);
+      continue;
+    }
+    const expected = await db.prepare(`SELECT name, type, "notnull" AS required, dflt_value AS fallback
+           FROM pragma_table_info('${table}__converging')`).all();
+    const additions = (expected.results ?? []).filter((column) => !current.has(column.name)).map((column) => {
+      const type = column.type || "TEXT";
+      const required = Number(column.required) && column.fallback !== null ? " NOT NULL" : "";
+      const fallback = column.fallback !== null ? ` DEFAULT ${column.fallback}` : "";
+      return `ALTER TABLE "${table}" ADD COLUMN "${column.name}" ${type}${required}${fallback}`;
+    });
+    await db.prepare(`DROP TABLE IF EXISTS "${table}__converging"`).run();
+    for (const sql of additions) {
+      try {
+        await db.prepare(sql).run();
+      } catch (error) {
+        console.error("schema converge: cannot add a column to", table, error);
+      }
+    }
+  }
+}
+async function ensureSettingsRow(db) {
+  const current = await db.prepare(`SELECT COUNT(*) AS n FROM settings WHERE id = 'default'`).first();
+  if (Number(current?.n ?? 0) > 0)
+    return;
+  const columns = await db.prepare(`SELECT name, type, "notnull" AS required, dflt_value AS fallback
+         FROM pragma_table_info('settings')`).all();
+  const present = new Set((columns.results ?? []).map((column) => column.name));
+  const saved = new Map;
+  if (present.has("key") && present.has("value")) {
+    const rows = await db.prepare(`SELECT "key", "value" FROM settings WHERE "key" IS NOT NULL`).all().catch(() => null);
+    for (const row of rows?.results ?? [])
+      saved.set(String(row.key), String(row.value));
+    const business = saved.get("business_name");
+    if (business !== undefined)
+      saved.set("cafe_name", business);
+  }
+  const now = new Date().toISOString();
+  const names = [];
+  const values = [];
+  for (const column of columns.results ?? []) {
+    const key = column.name.toLowerCase();
+    const type = (column.type || "TEXT").toUpperCase();
+    if (key === "id") {
+      names.push(`"${column.name}"`);
+      values.push("default");
+      continue;
+    }
+    const kept = saved.get(key);
+    const required = Number(column.required) === 1 && column.fallback === null;
+    if (kept === undefined && !required)
+      continue;
+    names.push(`"${column.name}"`);
+    if (kept !== undefined)
+      values.push(/INT|REAL|NUM|DEC/.test(type) ? Number(kept) || 0 : kept);
+    else if (key === "cafe_name")
+      values.push("Respawn PlayStation & Cafe");
+    else if (key === "currency")
+      values.push("SYP");
+    else if (key === "currency_symbol")
+      values.push("ل.س");
+    else if (key === "timezone")
+      values.push("Asia/Damascus");
+    else if (key === "default_locale")
+      values.push("ar");
+    else if (key === "closing_time")
+      values.push("04:00");
+    else if (key === "receipt_number_prefix")
+      values.push("RSP");
+    else if (key.endsWith("_at"))
+      values.push(now);
+    else if (/INT|REAL|NUM|DEC/.test(type))
+      values.push(0);
+    else
+      values.push("");
+  }
+  try {
+    await db.prepare(`INSERT INTO settings (${names.join(", ")}) VALUES (${names.map(() => "?").join(", ")})`).bind(...values).run();
+  } catch (error) {
+    console.error("settings row: cannot be created", error);
+  }
+}
+async function hasVersion(db, version) {
+  const row = await db.prepare("SELECT version FROM _schema_migrations WHERE version = ?").bind(version).first();
+  return Boolean(row);
+}
+var migrationKey = (version) => `schema-migration:${version}`;
+async function applyMigrations(db) {
+  for (const migration of schemaMigrations) {
+    const key = migrationKey(migration.version);
+    const legacy = [];
+    for (const version of migration.legacyVersions ?? [])
+      if (await hasVersion(db, version))
+        legacy.push(version);
+    if (await hasVersion(db, key)) {
+      if (legacy.length)
+        await db.batch(legacy.map((version) => db.prepare("DELETE FROM _schema_migrations WHERE version = ?").bind(version)));
+      continue;
+    }
+    await migration.apply(db);
+    const statements = [
+      db.prepare("INSERT OR IGNORE INTO _schema_migrations (version, applied_at) VALUES (?, ?)").bind(key, new Date().toISOString()),
+      ...legacy.map((version) => db.prepare("DELETE FROM _schema_migrations WHERE version = ?").bind(version))
+    ];
+    await db.batch(statements);
+  }
+}
+var convergeKey = "schema-converge:0001";
+var normalizeKey = "schema-normalize:0001";
+async function normalizeRows(db) {
+  await db.batch([
+    db.prepare(`UPDATE staff SET status = 'active' WHERE status IS NULL OR status = ''`),
+    db.prepare(`UPDATE staff SET failed_attempts = 0 WHERE failed_attempts IS NULL`),
+    db.prepare(`UPDATE staff SET login_kind = 'email' WHERE login_kind IS NULL`),
+    db.prepare(`UPDATE settings SET updated_at = ? WHERE updated_at IS NULL`).bind(new Date().toISOString())
+  ]);
+}
+async function initialize(db) {
+  await db.prepare("CREATE TABLE IF NOT EXISTS _schema_migrations (version TEXT PRIMARY KEY, applied_at TEXT NOT NULL) STRICT").run();
+  if (!await hasVersion(db, convergeKey)) {
+    await convergeTables(db);
+    await db.prepare("INSERT OR IGNORE INTO _schema_migrations (version, applied_at) VALUES (?, ?)").bind(convergeKey, new Date().toISOString()).run();
+  }
+  if (!await hasVersion(db, schemaVersion)) {
+    await applyStatements(db, schemaStatements);
+    await db.prepare("INSERT OR IGNORE INTO _schema_migrations (version, applied_at) VALUES (?, ?)").bind(schemaVersion, new Date().toISOString()).run();
+  }
+  await applyMigrations(db);
+  if (!await hasVersion(db, seedVersion)) {
+    await applyStatements(db, seedStatements(new Date().toISOString()));
+    await db.prepare("INSERT OR IGNORE INTO _schema_migrations (version, applied_at) VALUES (?, ?)").bind(seedVersion, new Date().toISOString()).run();
+  }
+  if (!await hasVersion(db, normalizeKey)) {
+    await normalizeRows(db);
+    await db.prepare("INSERT OR IGNORE INTO _schema_migrations (version, applied_at) VALUES (?, ?)").bind(normalizeKey, new Date().toISOString()).run();
+  }
+  await ensureSettingsRow(db);
+}
+function ensureSchema(db) {
+  let pending = ready.get(db);
+  if (!pending) {
+    pending = (async () => {
+      try {
+        await initialize(db);
+      } catch (error) {
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        await initialize(db);
+      }
+    })().catch((error) => {
+      ready.delete(db);
+      throw error;
+    });
+    ready.set(db, pending);
+  }
+  return pending;
+}
+async function getSettings(db) {
+  return db.prepare("SELECT * FROM settings WHERE id = ?").bind("default").first();
+}
+var publicStaff = (row) => ({
+  id: row.id,
+  fullName: row.full_name,
+  role: row.role,
+  loginKind: row.login_kind,
+  email: row.email,
+  username: row.username
+});
+async function countRows(db) {
+  const names = [
+    "staff",
+    "device_types",
+    "devices",
+    "cafe_tables",
+    "product_categories",
+    "products",
+    "bookings",
+    "play_sessions",
+    "orders",
+    "payments",
+    "loyalty_customers"
+  ];
+  const out = {};
+  const rows = await db.batch(names.map((name) => db.prepare(`SELECT COUNT(*) AS n FROM ${name}`)));
+  rows.forEach((result, index) => {
+    out[names[index]] = Number(result.results?.[0]?.n ?? 0);
+  });
+  return out;
+}
+
+// src/worker/context.ts
+var fail = (c, status, code, message) => c.json({ error: { code, message } }, status);
+var nowIso = () => new Date().toISOString();
+async function audit(c, action, entityType, entityId, before, after) {
+  const staff = c.get("staff");
+  await writeAudit(c.env.DB, {
+    actorId: staff.id,
+    actorRole: staff.role,
+    actorName: staff.full_name,
+    action,
+    entityType,
+    entityId,
+    before,
+    after
+  });
+}
+function canManage(staff) {
+  return staff.role === "superadmin" || staff.role === "admin";
+}
+
+// src/worker/billing.ts
+async function quoteSession(db, sessionId, settings, mode, manualMinutes, endAt) {
+  const session = await db.prepare(`SELECT ps.id, ps.started_at, ps.table_rate_minor, ps.items_amount_minor,
+              ps.discount_minor, ps.tax_minor, ps.paid_minor, ps.time_amount_minor,
+              ct.name AS table_name
+         FROM play_sessions ps
+         LEFT JOIN cafe_tables ct ON ct.id = ps.table_id
+        WHERE ps.id = ?`).bind(sessionId).first();
+  if (!session)
+    return null;
+  const result = await db.prepare(`SELECT sd.id, sd.added_at, sd.hourly_rate_minor,
+              d.label, t.code AS type_code, t.min_minutes
+         FROM session_devices sd
+         JOIN devices d ON d.id = sd.device_id
+         JOIN device_types t ON t.id = d.device_type_id
+        WHERE sd.session_id = ? AND sd.released_at IS NULL
+        ORDER BY sd.added_at`).bind(sessionId).all();
+  const maxMinutes = settings.max_session_minutes;
+  const end = new Date(endAt).getTime();
+  const rounding = settings.rounding_minutes;
+  const floorMinutes = settings.minimum_charge_minutes;
+  const liveDevices = result.results ?? [];
+  const manualValue = mode === "manual" && liveDevices.length > 0 && Number.isFinite(manualMinutes) ? Math.round(manualMinutes) : null;
+  const devices = liveDevices.map((row) => {
+    const raw = Math.max(0, Math.floor((end - new Date(row.added_at).getTime()) / 60000));
+    let minutes = manualValue !== null ? manualValue : rounding > 1 && raw > 0 ? Math.ceil(raw / rounding) * rounding : raw;
+    minutes = Math.max(minutes, floorMinutes, row.min_minutes);
+    minutes = Math.min(minutes, maxMinutes);
+    const amountMinor = Math.round(minutes * row.hourly_rate_minor / 60);
+    return {
+      id: row.id,
+      label: row.label,
+      typeCode: row.type_code,
+      minutes,
+      rateMinor: row.hourly_rate_minor,
+      amountMinor
+    };
+  });
+  const tableRateMinor = 0;
+  const rawTable = Math.max(0, Math.floor((end - new Date(session.started_at).getTime()) / 60000));
+  const elapsedMinutes = Math.min(rawTable, maxMinutes);
+  let tableMinutes = manualValue !== null ? manualValue : rounding > 1 && rawTable > 0 ? Math.ceil(rawTable / rounding) * rounding : rawTable;
+  tableMinutes = Math.min(Math.max(tableMinutes, floorMinutes), maxMinutes);
+  const table = tableRateMinor > 0 ? {
+    label: session.table_name ?? "طاولة",
+    minutes: tableMinutes,
+    rateMinor: tableRateMinor,
+    amountMinor: Math.round(tableMinutes * tableRateMinor / 60)
+  } : null;
+  const devicesMinor = devices.reduce((total, device) => total + device.amountMinor, 0);
+  const timeMinor = devicesMinor + (table?.amountMinor ?? 0);
+  const billedMinutes = devices.reduce((max, device) => Math.max(max, device.minutes), table ? table.minutes : 0);
+  const totalMinor = timeMinor + session.items_amount_minor - session.discount_minor + session.tax_minor;
+  return {
+    devices,
+    table,
+    billedMinutes,
+    elapsedMinutes,
+    timeMinor,
+    itemsMinor: session.items_amount_minor,
+    discountMinor: session.discount_minor,
+    taxMinor: session.tax_minor,
+    totalMinor,
+    paidMinor: session.paid_minor,
+    balanceMinor: totalMinor - session.paid_minor,
+    maxMinutes
+  };
+}
+function localDate(settings, at = new Date) {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: settings.timezone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit"
+  }).format(at);
+}
+async function nextReceiptNumber(db, settings, at = new Date) {
+  const seqDate = localDate(settings, at);
+  const row = await db.prepare("SELECT COALESCE(MAX(seq_no), 0) + 1 AS next FROM receipts WHERE seq_date = ?").bind(seqDate).first();
+  const seqNo = Number(row?.next ?? 1);
+  return {
+    number: `${settings.receipt_number_prefix}-${seqDate.replaceAll("-", "")}-${String(seqNo).padStart(4, "0")}`,
+    seqDate,
+    seqNo
+  };
+}
+var PAYMENT_METHODS = ["cash", "card", "ewallet", "transfer", "other"];
+var isPaymentMethod = (value) => typeof value === "string" && PAYMENT_METHODS.includes(value);
+
+// src/worker/loyalty.ts
+var loyaltyProgram = (settings) => ({
+  enabled: Boolean(settings.loyalty_enabled),
+  stampGoal: Math.max(1, Number(settings.loyalty_stamp_goal ?? 8)),
+  stampTrigger: settings.loyalty_stamp_trigger === "created" ? "created" : "honored",
+  rewardKind: settings.loyalty_reward_kind === "fixed" ? "fixed" : "percent",
+  rewardBp: Number(settings.loyalty_reward_bp ?? 0),
+  rewardMinor: Number(settings.loyalty_reward_minor ?? 0)
+});
+var customerView = (row) => ({
+  id: row.id,
+  cardCode: row.card_code,
+  name: row.name,
+  phone: row.phone,
+  notes: row.notes,
+  stamps: Number(row.stamps ?? 0),
+  rewards: Number(row.rewards ?? 0),
+  lifetimeStamps: Number(row.lifetime_stamps ?? 0),
+  lifetimeSpendMinor: Number(row.lifetime_spend_minor ?? 0),
+  lastVisitAt: row.last_visit_at,
+  status: row.status,
+  createdAt: row.created_at
+});
+var CARD_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+function newCardCode() {
+  const bytes = crypto.getRandomValues(new Uint8Array(8));
+  const chars = Array.from(bytes, (byte) => CARD_ALPHABET[byte % CARD_ALPHABET.length]);
+  return `LY-${chars.slice(0, 4).join("")}-${chars.slice(4).join("")}`;
+}
+var normalizeCard = (value) => typeof value === "string" ? value.trim().toUpperCase() : "";
+var loadCustomerByCode = (db, code) => db.prepare("SELECT * FROM loyalty_customers WHERE UPPER(card_code) = ?").bind(normalizeCard(code)).first();
+function rewardDiscount(program, eligibleMinor) {
+  const eligible = Math.max(0, Math.floor(eligibleMinor));
+  if (eligible === 0)
+    return 0;
+  const raw = program.rewardKind === "fixed" ? Math.max(0, Math.floor(program.rewardMinor)) : Math.max(0, Math.floor(eligible * Math.max(0, program.rewardBp) / 1e4));
+  return Math.min(raw, eligible);
+}
+function planReward(program, card, eligibleMinor) {
+  const stamps = Math.max(0, Math.floor(card.stamps));
+  const rewards = Math.max(0, Math.floor(card.rewards));
+  const discount = rewardDiscount(program, eligibleMinor);
+  const base = { stamps, goal: program.stampGoal, rewards, discountMinor: 0, available: false };
+  if (rewards <= 0)
+    return { ...base, reason: "no_reward" };
+  if (discount <= 0)
+    return { ...base, reason: "small_ticket" };
+  return { ...base, discountMinor: discount, available: true, reason: null };
+}
+function planStamp(program, stamps, rewards) {
+  const goal = Math.max(1, program.stampGoal);
+  const stampsBefore = Math.max(0, Math.floor(stamps));
+  const rewardsBefore = Math.max(0, Math.floor(rewards));
+  const next = stampsBefore + 1;
+  if (next >= goal)
+    return {
+      stampsBefore,
+      rewardsBefore,
+      stampsAfter: 0,
+      rewardsAfter: rewardsBefore + 1,
+      completed: true
+    };
+  return {
+    stampsBefore,
+    rewardsBefore,
+    stampsAfter: next,
+    rewardsAfter: rewardsBefore,
+    completed: false
+  };
+}
+async function applyReward(db, settings, input) {
+  const code = normalizeCard(input.code);
+  if (!code)
+    return { ok: true, ticket: null };
+  const program = loyaltyProgram(settings);
+  if (!program.enabled)
+    return {
+      ok: false,
+      error: { code: "loyalty_disabled", message: "The loyalty program is not enabled." }
+    };
+  const customer = await loadCustomerByCode(db, code);
+  if (!customer)
+    return {
+      ok: false,
+      error: { code: "loyalty_card", message: "No loyalty card matches that code." }
+    };
+  if (customer.status !== "active")
+    return {
+      ok: false,
+      error: { code: "loyalty_blocked", message: "This loyalty card is blocked." }
+    };
+  const plan = planReward(program, { stamps: Number(customer.stamps ?? 0), rewards: Number(customer.rewards ?? 0) }, input.eligibleMinor);
+  const redeemed = input.useReward !== false && plan.available;
+  const discountMinor = redeemed ? plan.discountMinor : 0;
+  return {
+    ok: true,
+    ticket: {
+      customerId: customer.id,
+      cardCode: customer.card_code,
+      customerName: customer.name,
+      rewardUsed: redeemed ? 1 : 0,
+      discountMinor,
+      stamps: plan.stamps,
+      goal: plan.goal,
+      rewardsAfter: redeemed ? plan.rewards - 1 : plan.rewards,
+      spendMinor: Math.max(0, Math.floor(input.eligibleMinor) - discountMinor)
+    }
+  };
+}
+function loyaltyStatements(db, ticket, receiptId, at, refs = {}) {
+  const statements = [];
+  if (ticket.rewardUsed === 1)
+    statements.push(db.prepare(`INSERT INTO loyalty_ledger
+             (id, customer_id, kind, stamps_after, rewards_after, value_minor,
+              session_id, order_id, receipt_id, note, actor_id, created_at)
+           VALUES (?, ?, 'redeem', ?, ?, ?, ?, ?, ?, ?, ?, ?)`).bind(crypto.randomUUID(), ticket.customerId, ticket.stamps, ticket.rewardsAfter, ticket.discountMinor, refs.sessionId ?? null, refs.orderId ?? null, receiptId, `Used a card reward on receipt ${receiptId}`, null, at));
+  statements.push(db.prepare(`UPDATE loyalty_customers
+            SET rewards = rewards - ?, lifetime_spend_minor = lifetime_spend_minor + ?,
+                last_visit_at = ?, updated_at = ?
+          WHERE id = ?`).bind(ticket.rewardUsed, ticket.spendMinor, at, at, ticket.customerId));
+  return statements;
+}
+function stampStatements(db, input) {
+  const insert = db.prepare(`INSERT INTO loyalty_ledger
+       (id, customer_id, kind, stamps_after, rewards_after, value_minor,
+        booking_id, session_id, note, actor_id, created_at)
+     VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`);
+  const statements = [
+    insert.bind(crypto.randomUUID(), input.customerId, "stamp", input.plan.stampsAfter, input.plan.rewardsAfter, input.bookingId ?? null, input.sessionId ?? null, input.note ?? "Visit stamp", null, input.at)
+  ];
+  if (input.plan.completed)
+    statements.push(insert.bind(crypto.randomUUID(), input.customerId, "reward", 0, input.plan.rewardsAfter, null, null, `Card filled at ${input.goal} stamps`, null, input.at));
+  statements.push(db.prepare(`UPDATE loyalty_customers
+            SET stamps = ?, rewards = rewards + ?, lifetime_stamps = lifetime_stamps + 1,
+                last_visit_at = ?, updated_at = ?
+          WHERE id = ?`).bind(input.plan.stampsAfter, input.plan.completed ? 1 : 0, input.at, input.at, input.customerId));
+  return statements;
+}
+var MAX_MINOR = 1e8;
+var trim = (value, max) => typeof value === "string" ? value.trim().slice(0, max) : "";
+var phoneKey = (value) => value.replace(/[^\d+]/g, "");
+function registerLoyalty(app) {
+  app.get("/api/loyalty/status", async (c) => {
+    const settings = await getSettings(c.env.DB);
+    if (!settings)
+      return fail(c, 503, "settings", "Settings are missing.");
+    return c.json({ program: loyaltyProgram(settings) });
+  });
+  app.get("/api/loyalty", async (c) => {
+    const settings = await getSettings(c.env.DB);
+    if (!settings)
+      return fail(c, 503, "settings", "Settings are missing.");
+    const query = (c.req.query("q") ?? "").trim();
+    const like = `%${query.replace(/[%_]/g, "")}%`;
+    const rows = await c.env.DB.prepare(`SELECT * FROM loyalty_customers
+        WHERE ? = '' OR name LIKE ? OR phone LIKE ? OR card_code LIKE ?
+        ORDER BY last_visit_at DESC NULLS LAST, created_at DESC
+        LIMIT 60`).bind(query, like, like, like).all();
+    const totals = await c.env.DB.prepare(`SELECT COUNT(*) AS cards,
+              COALESCE(SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END), 0) AS active,
+              COALESCE(SUM(stamps), 0) AS stamps,
+              COALESCE(SUM(rewards), 0) AS rewards
+         FROM loyalty_customers`).first();
+    return c.json({
+      program: loyaltyProgram(settings),
+      customers: (rows.results ?? []).map(customerView),
+      counts: {
+        cards: Number(totals?.cards ?? 0),
+        active: Number(totals?.active ?? 0),
+        stampsCurrent: Number(totals?.stamps ?? 0),
+        rewardsOutstanding: Number(totals?.rewards ?? 0)
+      },
+      canAdjust: canManage(c.get("staff")),
+      currency: { symbol: settings.currency_symbol, decimals: settings.currency_decimals }
+    });
+  });
+  app.get("/api/loyalty/customers/:id", async (c) => {
+    const row = await c.env.DB.prepare("SELECT * FROM loyalty_customers WHERE id = ?").bind(c.req.param("id")).first();
+    if (!row)
+      return fail(c, 404, "loyalty_card", "Loyalty card not found.");
+    const ledger = await c.env.DB.prepare(`SELECT l.id, l.kind, l.stamps_after, l.rewards_after, l.value_minor, l.note,
+              l.created_at, l.receipt_id, l.session_id, l.order_id, l.booking_id,
+              b.code AS booking_code, r.number AS receipt_number,
+              s.full_name AS actor_name
+         FROM loyalty_ledger l
+         LEFT JOIN staff s ON s.id = l.actor_id
+         LEFT JOIN receipts r ON r.id = l.receipt_id
+         LEFT JOIN bookings b ON b.id = l.booking_id
+        WHERE l.customer_id = ?
+        ORDER BY l.created_at DESC
+        LIMIT 80`).bind(row.id).all();
+    const settings = await getSettings(c.env.DB);
+    return c.json({
+      customer: customerView(row),
+      program: settings ? loyaltyProgram(settings) : null,
+      ledger: (ledger.results ?? []).map((entry) => ({
+        id: entry.id,
+        kind: entry.kind,
+        stampsAfter: Number(entry.stamps_after),
+        rewardsAfter: Number(entry.rewards_after),
+        valueMinor: Number(entry.value_minor),
+        note: entry.note,
+        createdAt: entry.created_at,
+        receiptId: entry.receipt_id,
+        receiptNumber: entry.receipt_number,
+        sessionId: entry.session_id,
+        orderId: entry.order_id,
+        bookingId: entry.booking_id,
+        bookingCode: entry.booking_code,
+        actorName: entry.actor_name
+      })),
+      canAdjust: canManage(c.get("staff")),
+      currency: settings ? { symbol: settings.currency_symbol, decimals: settings.currency_decimals } : { symbol: "", decimals: 0 }
+    });
+  });
+  app.post("/api/loyalty/customers", async (c) => {
+    const settings = await getSettings(c.env.DB);
+    if (!settings)
+      return fail(c, 503, "settings", "Settings are missing.");
+    if (!settings.loyalty_enabled)
+      return fail(c, 409, "loyalty_disabled", "Enable the loyalty program first.");
+    const body = await c.req.json().catch(() => null);
+    const name = trim(body?.name, 60);
+    const phone = phoneKey(trim(body?.phone, 24)) || null;
+    const notes = trim(body?.notes, 200) || null;
+    if (name.length < 2)
+      return fail(c, 400, "name", "Enter the customer name.");
+    if (phone && (phone.length < 6 || phone.length > 20))
+      return fail(c, 400, "phone", "Enter a valid phone number.");
+    if (phone) {
+      const existing = await c.env.DB.prepare("SELECT id, card_code FROM loyalty_customers WHERE phone = ?").bind(phone).first();
+      if (existing)
+        return fail(c, 409, "phone_taken", `That phone already has card ${existing.card_code}.`);
+    }
+    let cardCode = newCardCode();
+    for (let attempt = 0;attempt < 5; attempt += 1) {
+      const clash = await c.env.DB.prepare("SELECT 1 AS n FROM loyalty_customers WHERE card_code = ?").bind(cardCode).first();
+      if (!clash)
+        break;
+      cardCode = newCardCode();
+    }
+    const id = crypto.randomUUID();
+    const now = nowIso();
+    try {
+      await c.env.DB.prepare(`INSERT INTO loyalty_customers
+           (id, card_code, name, phone, notes, stamps, rewards, lifetime_stamps,
+            lifetime_spend_minor, status, created_by, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 0, 0, 0, 0, 'active', ?, ?, ?)`).bind(id, cardCode, name, phone, notes, c.get("staff").id, now, now).run();
+    } catch {
+      return fail(c, 409, "card_taken", "Could not issue a unique card code; try again.");
+    }
+    await audit(c, "loyalty.card_new", "loyalty_customers", id, null, {
+      cardCode,
+      name,
+      phone
+    });
+    const row = await c.env.DB.prepare("SELECT * FROM loyalty_customers WHERE id = ?").bind(id).first();
+    return c.json({ customer: row ? customerView(row) : null }, 201);
+  });
+  app.patch("/api/loyalty/customers/:id", async (c) => {
+    if (!canManage(c.get("staff")))
+      return fail(c, 403, "role", "Only an admin can edit a loyalty card.");
+    const id = c.req.param("id");
+    const before = await c.env.DB.prepare("SELECT * FROM loyalty_customers WHERE id = ?").bind(id).first();
+    if (!before)
+      return fail(c, 404, "loyalty_card", "Loyalty card not found.");
+    const body = await c.req.json().catch(() => null);
+    const name = body?.name === undefined ? before.name : trim(body.name, 60);
+    const phone = body?.phone === undefined ? before.phone : phoneKey(trim(body.phone, 24)) || null;
+    const notes = body?.notes === undefined ? before.notes : trim(body.notes, 200) || null;
+    const status = body?.status === undefined ? before.status : body.status === "blocked" ? "blocked" : "active";
+    if (name.length < 2)
+      return fail(c, 400, "name", "Enter the customer name.");
+    if (phone && (phone.length < 6 || phone.length > 20))
+      return fail(c, 400, "phone", "Enter a valid phone number.");
+    if (phone) {
+      const clash = await c.env.DB.prepare("SELECT id FROM loyalty_customers WHERE phone = ? AND id <> ?").bind(phone, id).first();
+      if (clash)
+        return fail(c, 409, "phone_taken", "Another card already uses that phone.");
+    }
+    const now = nowIso();
+    await c.env.DB.prepare(`UPDATE loyalty_customers SET name = ?, phone = ?, notes = ?, status = ?, updated_at = ?
+        WHERE id = ?`).bind(name, phone, notes, status, now, id).run();
+    await audit(c, "loyalty.card_update", "loyalty_customers", id, customerView(before), {
+      name,
+      phone,
+      notes,
+      status
+    });
+    const row = await c.env.DB.prepare("SELECT * FROM loyalty_customers WHERE id = ?").bind(id).first();
+    return c.json({ customer: row ? customerView(row) : null });
+  });
+  app.post("/api/loyalty/customers/:id/adjust", async (c) => {
+    if (!canManage(c.get("staff")))
+      return fail(c, 403, "role", "Only an admin can adjust a loyalty card.");
+    const id = c.req.param("id");
+    const customer = await c.env.DB.prepare("SELECT * FROM loyalty_customers WHERE id = ?").bind(id).first();
+    if (!customer)
+      return fail(c, 404, "loyalty_card", "Loyalty card not found.");
+    const body = await c.req.json().catch(() => null);
+    const stamps = Number(body?.stamps ?? 0);
+    const rewards = Number(body?.rewards ?? 0);
+    const note = trim(body?.note, 160);
+    if (!Number.isInteger(stamps) || !Number.isInteger(rewards) || stamps === 0 && rewards === 0 || Math.abs(stamps) > 1000 || Math.abs(rewards) > 100)
+      return fail(c, 400, "loyalty_stamps", "Enter a whole, non-zero change of stamps or rewards.");
+    if (note.length < 3)
+      return fail(c, 400, "loyalty_note", "Write why the card changed.");
+    const stampsAfter = Number(customer.stamps ?? 0) + stamps;
+    const rewardsAfter = Number(customer.rewards ?? 0) + rewards;
+    if (stampsAfter < 0 || rewardsAfter < 0)
+      return fail(c, 409, "loyalty_balance", "The card does not hold that much.");
+    const now = nowIso();
+    const ledgerId = crypto.randomUUID();
+    await c.env.DB.batch([
+      c.env.DB.prepare(`INSERT INTO loyalty_ledger
+           (id, customer_id, kind, stamps_after, rewards_after, value_minor,
+            note, actor_id, created_at)
+         VALUES (?, ?, 'adjust', ?, ?, 0, ?, ?, ?)`).bind(ledgerId, id, stampsAfter, rewardsAfter, note, c.get("staff").id, now),
+      c.env.DB.prepare(`UPDATE loyalty_customers
+            SET stamps = ?, rewards = ?,
+                lifetime_stamps = lifetime_stamps + ?,
+                updated_at = ?
+          WHERE id = ?`).bind(stampsAfter, rewardsAfter, stamps > 0 ? stamps : 0, now, id)
+    ]);
+    await audit(c, "loyalty.adjust", "loyalty_customers", id, { stamps: Number(customer.stamps ?? 0), rewards: Number(customer.rewards ?? 0) }, { stamps: stampsAfter, rewards: rewardsAfter, stamped: stamps, rewarded: rewards, note, ledgerId });
+    return c.json({ stamps: stampsAfter, rewards: rewardsAfter });
+  });
+  app.post("/api/loyalty/quote", async (c) => {
+    const settings = await getSettings(c.env.DB);
+    if (!settings)
+      return fail(c, 503, "settings", "Settings are missing.");
+    const program = loyaltyProgram(settings);
+    const body = await c.req.json().catch(() => null);
+    const code = normalizeCard(body?.code);
+    const eligibleMinor = Number(body?.eligibleMinor);
+    if (!code)
+      return fail(c, 400, "loyalty_card", "Enter the card code.");
+    if (!Number.isInteger(eligibleMinor) || eligibleMinor < 0 || eligibleMinor > MAX_MINOR)
+      return fail(c, 400, "amount", "Enter a valid ticket amount.");
+    const customer = await loadCustomerByCode(c.env.DB, code);
+    if (!customer)
+      return fail(c, 404, "loyalty_card", "No loyalty card matches that code.");
+    if (customer.status !== "active")
+      return fail(c, 409, "loyalty_blocked", "This loyalty card is blocked.");
+    if (!program.enabled)
+      return fail(c, 409, "loyalty_disabled", "The loyalty program is not enabled.");
+    const reward = planReward(program, { stamps: Number(customer.stamps ?? 0), rewards: Number(customer.rewards ?? 0) }, eligibleMinor);
+    return c.json({
+      customer: { cardCode: customer.card_code, name: customer.name },
+      reward: {
+        stamps: reward.stamps,
+        goal: reward.goal,
+        rewards: reward.rewards,
+        discountMinor: reward.discountMinor,
+        available: reward.available,
+        reason: reward.reason
+      }
+    });
+  });
+  app.patch("/api/loyalty/settings", async (c) => {
+    if (c.get("staff").role !== "superadmin")
+      return fail(c, 403, "role", "Only the owner can change the loyalty program.");
+    const settings = await getSettings(c.env.DB);
+    if (!settings)
+      return fail(c, 503, "settings", "Settings are missing.");
+    const body = await c.req.json().catch(() => null);
+    const enabled = body?.enabled === undefined ? Boolean(settings.loyalty_enabled) : Boolean(body.enabled);
+    const stampGoal = Number(body?.stampGoal ?? settings.loyalty_stamp_goal);
+    const stampTrigger = body?.stampTrigger ?? settings.loyalty_stamp_trigger;
+    const rewardKind = body?.rewardKind ?? settings.loyalty_reward_kind;
+    const rewardBp = Number(body?.rewardBp ?? settings.loyalty_reward_bp);
+    const rewardMinor = Number(body?.rewardMinor ?? settings.loyalty_reward_minor);
+    if (!Number.isInteger(stampGoal) || stampGoal < 1 || stampGoal > 50)
+      return fail(c, 400, "loyalty_goal", "Stamps per card must be 1 to 50.");
+    if (stampTrigger !== "honored" && stampTrigger !== "created")
+      return fail(c, 400, "loyalty_trigger", "Pick when a booking stamps the card.");
+    if (rewardKind !== "percent" && rewardKind !== "fixed")
+      return fail(c, 400, "loyalty_kind", "Pick a percentage or a fixed reward.");
+    if (!Number.isInteger(rewardBp) || rewardBp < 1 || rewardBp > 1e4)
+      return fail(c, 400, "loyalty_reward", "The reward percentage must be 1% to 100%.");
+    if (!Number.isInteger(rewardMinor) || rewardMinor < 0 || rewardMinor > MAX_MINOR || rewardKind === "fixed" && rewardMinor < 1)
+      return fail(c, 400, "loyalty_value", "Enter the reward amount.");
+    const before = loyaltyProgram(settings);
+    const now = nowIso();
+    await c.env.DB.prepare(`UPDATE settings SET
+         loyalty_enabled = ?, loyalty_stamp_goal = ?, loyalty_stamp_trigger = ?,
+         loyalty_reward_kind = ?, loyalty_reward_bp = ?, loyalty_reward_minor = ?,
+         updated_by = ?, updated_at = ?
+       WHERE id = 'default'`).bind(enabled ? 1 : 0, stampGoal, stampTrigger, rewardKind, rewardBp, rewardMinor, c.get("staff").id, now).run();
+    const after = {
+      enabled,
+      stampGoal,
+      stampTrigger,
+      rewardKind,
+      rewardBp,
+      rewardMinor
+    };
+    await audit(c, "loyalty.settings", "settings", "default", before, after);
+    return c.json({ program: after });
+  });
+}
+
+// src/worker/bookings.ts
+var LIVE_STATUSES = ["pending", "confirmed", "seated"];
+var SOURCES = ["walk_in", "phone", "online"];
+var FLOW = {
+  confirm: ["pending"],
+  seat: ["pending", "confirmed"],
+  complete: ["seated"],
+  no_show: ["pending", "confirmed"],
+  cancel: ["pending", "confirmed", "seated"]
+};
+var TARGET = {
+  confirm: "confirmed",
+  seat: "seated",
+  complete: "completed",
+  no_show: "no_show",
+  cancel: "cancelled"
+};
+var baseSelect = `
+  SELECT b.id, b.code, b.customer_name, b.customer_phone, b.table_id, b.starts_at, b.ends_at,
+         b.status, b.source, b.expected_guests, b.notes, b.created_by, b.created_at,
+         b.cancelled_at, b.cancel_reason, b.loyalty_customer_id,
+         ct.name AS table_name, s.full_name AS created_by_name,
+         lc.card_code AS loyalty_card_code, lc.name AS loyalty_customer_name,
+         (SELECT GROUP_CONCAT(d.label, '، ')
+            FROM booking_devices bd JOIN devices d ON d.id = bd.device_id
+           WHERE bd.booking_id = b.id) AS device_labels,
+         (SELECT COUNT(*) FROM booking_devices bd WHERE bd.booking_id = b.id) AS devices_count
+    FROM bookings b
+    LEFT JOIN cafe_tables ct ON ct.id = b.table_id
+    LEFT JOIN loyalty_customers lc ON lc.id = b.loyalty_customer_id
+    JOIN staff s ON s.id = b.created_by`;
+var bookingView = (row, now) => ({
+  id: row.id,
+  code: row.code,
+  customerName: row.customer_name,
+  customerPhone: row.customer_phone,
+  tableId: row.table_id,
+  tableName: row.table_name,
+  startsAt: row.starts_at,
+  endsAt: row.ends_at,
+  status: row.status,
+  source: row.source,
+  expectedGuests: row.expected_guests,
+  notes: row.notes,
+  devices: row.device_labels ? row.device_labels.split("، ") : [],
+  devicesCount: Number(row.devices_count ?? 0),
+  loyaltyCard: row.loyalty_customer_id ? {
+    customerId: row.loyalty_customer_id,
+    cardCode: row.loyalty_card_code ?? "",
+    customerName: row.loyalty_customer_name ?? ""
+  } : null,
+  createdBy: row.created_by_name,
+  createdAt: row.created_at,
+  cancelledReason: row.cancel_reason,
+  isNow: LIVE_STATUSES.includes(row.status) && new Date(row.starts_at).getTime() <= now && new Date(row.ends_at).getTime() > now
+});
+function zoneOffsetMs(timeZone, at) {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    hour12: false,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit"
+  }).formatToParts(at);
+  const get = (type) => Number(parts.find((part) => part.type === type)?.value ?? 0);
+  const asUtc = Date.UTC(get("year"), get("month") - 1, get("day"), get("hour") % 24, get("minute"), get("second"));
+  return asUtc - Math.floor(at.getTime() / 1000) * 1000;
+}
+function dayStart(settings, date) {
+  const [year, month, day] = date.split("-").map(Number);
+  const guess = Date.UTC(year, month - 1, day);
+  const offset = zoneOffsetMs(settings.timezone, new Date(guess));
+  return new Date(guess - offset);
+}
+function isDate(value) {
+  return typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value) && !Number.isNaN(Date.parse(`${value}T00:00:00Z`));
+}
+async function nextCode(db, settings) {
+  const date = localDate(settings);
+  const prefix = `BK-${date.replaceAll("-", "")}-`;
+  const row = await db.prepare(`SELECT COALESCE(MAX(CAST(substr(code, ?) AS INTEGER)), 0) + 1 AS next
+         FROM bookings WHERE code LIKE ?`).bind(prefix.length + 1, `${prefix}%`).first();
+  return `${prefix}${String(Number(row?.next ?? 1)).padStart(4, "0")}`;
+}
+async function tableDevices(db, tableId) {
+  const result = await db.prepare(`SELECT d.id, d.label, d.status, t.hourly_rate_minor
+         FROM cafe_table_devices ctd
+         JOIN devices d ON d.id = ctd.device_id
+         JOIN device_types t ON t.id = d.device_type_id
+        WHERE ctd.table_id = ? AND d.deleted_at IS NULL AND d.status <> 'retired'`).bind(tableId).all();
+  return result.results ?? [];
+}
+function outOfService(devices, ids) {
+  const byId = new Map(devices.map((device) => [device.id, device]));
+  for (const id of ids) {
+    const device = byId.get(id);
+    if (device && device.status !== "available")
+      return device.label;
+  }
+  return null;
+}
+async function conflict(db, tableId, deviceIds, startsAt, endsAt, excludeId) {
+  const deviceClause = deviceIds.length ? `OR bd.device_id IN (${deviceIds.map(() => "?").join(",")})` : "";
+  const binds = [endsAt, startsAt, tableId, ...deviceIds];
+  if (excludeId)
+    binds.push(excludeId);
+  return db.prepare(`SELECT b.code
+         FROM bookings b
+         LEFT JOIN booking_devices bd ON bd.booking_id = b.id
+        WHERE b.status IN ('pending','confirmed','seated')
+          AND b.starts_at < ? AND b.ends_at > ?
+          AND (b.table_id = ? ${deviceClause})
+          ${excludeId ? "AND b.id <> ?" : ""}
+        LIMIT 1`).bind(...binds).first();
+}
+async function liveBookingsByTable(db, fromIso, limitPerTable = 3) {
+  const rows = await db.prepare(`${baseSelect}
+        WHERE b.status IN ('pending','confirmed','seated') AND b.ends_at >= ?
+        ORDER BY b.starts_at`).bind(fromIso).all();
+  const now = Date.now();
+  const grouped = new Map;
+  for (const row of rows.results ?? []) {
+    if (!row.table_id)
+      continue;
+    const list = grouped.get(row.table_id) ?? [];
+    if (list.length < limitPerTable)
+      list.push(bookingView(row, now));
+    grouped.set(row.table_id, list);
+  }
+  return grouped;
+}
+function registerStage4(app) {
+  app.get("/api/bookings", async (c) => {
+    const settings = await getSettings(c.env.DB);
+    if (!settings)
+      return fail(c, 503, "settings", "Settings are missing.");
+    const dateParam = c.req.query("date");
+    const status = c.req.query("status");
+    const now = nowIso();
+    let where = "";
+    const binds = [];
+    if (dateParam) {
+      if (!isDate(dateParam))
+        return fail(c, 400, "date", "Use a YYYY-MM-DD date.");
+      const start = dayStart(settings, dateParam);
+      const end = new Date(start.getTime() + 86400000);
+      where = "WHERE b.starts_at >= ? AND b.starts_at < ?";
+      binds.push(start.toISOString(), end.toISOString());
+    } else {
+      where = `WHERE b.status IN ('pending','confirmed','seated') AND b.ends_at >= ?`;
+      binds.push(new Date(Date.now() - 2 * 3600000).toISOString());
+    }
+    if (status && status !== "all") {
+      if (!["pending", "confirmed", "seated", "completed", "cancelled", "no_show"].includes(status))
+        return fail(c, 400, "status", "Unknown booking status.");
+      where += " AND b.status = ?";
+      binds.push(status);
+    }
+    const rows = await c.env.DB.prepare(`${baseSelect} ${where} ORDER BY b.starts_at LIMIT 300`).bind(...binds).all();
+    const nowMs = Date.parse(now);
+    const bookings = (rows.results ?? []).map((row) => bookingView(row, nowMs));
+    const today = localDate(settings);
+    const todayStart = dayStart(settings, today);
+    const todayEnd = new Date(todayStart.getTime() + 86400000);
+    const counts = await c.env.DB.prepare(`SELECT
+         SUM(CASE WHEN status IN ('pending','confirmed','seated') THEN 1 ELSE 0 END) AS live,
+         SUM(CASE WHEN status = 'cancelled' THEN 1 ELSE 0 END) AS cancelled,
+         SUM(CASE WHEN status = 'no_show' THEN 1 ELSE 0 END) AS no_show,
+         SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS completed
+       FROM bookings WHERE starts_at >= ? AND starts_at < ?`).bind(todayStart.toISOString(), todayEnd.toISOString()).first();
+    return c.json({
+      bookings,
+      date: dateParam && isDate(dateParam) ? dateParam : today,
+      today,
+      counts: {
+        live: Number(counts?.live ?? 0),
+        cancelled: Number(counts?.cancelled ?? 0),
+        no_show: Number(counts?.no_show ?? 0),
+        completed: Number(counts?.completed ?? 0)
+      },
+      timezone: settings.timezone
+    });
+  });
+  app.post("/api/bookings", async (c) => {
+    const staff = c.get("staff");
+    const settings = await getSettings(c.env.DB);
+    if (!settings)
+      return fail(c, 503, "settings", "Settings are missing.");
+    const body = await c.req.json().catch(() => null);
+    if (!body)
+      return fail(c, 400, "body", "Send the booking details.");
+    const customerName = typeof body.customerName === "string" ? body.customerName.trim() : "";
+    const customerPhone = typeof body.customerPhone === "string" ? body.customerPhone.trim() : "";
+    const tableId = typeof body.tableId === "string" ? body.tableId : "";
+    const notes = typeof body.notes === "string" ? body.notes.trim() : "";
+    const source = SOURCES.includes(body.source) ? body.source : "phone";
+    const expectedGuests = Number(body.expectedGuests ?? 1);
+    const durationMinutes = Number(body.durationMinutes);
+    const startsAt = typeof body.startsAt === "string" ? new Date(body.startsAt) : null;
+    const deviceIds = Array.isArray(body.deviceIds) ? [...new Set(body.deviceIds.filter((id) => typeof id === "string"))] : [];
+    if (customerName.length < 2 || customerName.length > 80)
+      return fail(c, 400, "customer", "Enter the customer name.");
+    if (customerPhone.length > 30)
+      return fail(c, 400, "phone", "The phone number is too long.");
+    if (customerPhone && !/^[+\d\s()-]{3,30}$/.test(customerPhone))
+      return fail(c, 400, "phone", "Enter a valid phone number.");
+    if (!startsAt || Number.isNaN(startsAt.getTime()))
+      return fail(c, 400, "starts_at", "Choose the booking date and time.");
+    if (!Number.isInteger(durationMinutes) || durationMinutes < 15 || durationMinutes > 1440)
+      return fail(c, 400, "duration", "Duration must be between 15 and 1440 minutes.");
+    if (!Number.isInteger(expectedGuests) || expectedGuests < 1 || expectedGuests > 30)
+      return fail(c, 400, "guests", "Guests must be between 1 and 30.");
+    if (notes.length > 300)
+      return fail(c, 400, "notes", "Keep the note under 300 characters.");
+    const table = await c.env.DB.prepare("SELECT id, seats FROM cafe_tables WHERE id = ? AND deleted_at IS NULL AND active = 1").bind(tableId).first();
+    if (!table)
+      return fail(c, 404, "table", "Table not found or inactive.");
+    const startIso = startsAt.toISOString();
+    const endIso = new Date(startsAt.getTime() + durationMinutes * 60000).toISOString();
+    if (Date.parse(endIso) <= Date.now())
+      return fail(c, 400, "past", "Choose a slot that ends in the future.");
+    const available = await tableDevices(c.env.DB, tableId);
+    const availableIds = new Set(available.map((device) => device.id));
+    if (deviceIds.some((id) => !availableIds.has(id)))
+      return fail(c, 400, "device", "A chosen device is not on this table.");
+    const broken = outOfService(available, deviceIds);
+    if (broken)
+      return fail(c, 409, "device_unavailable", `${broken} is out of service. Pick another device or return it to service first.`);
+    const clash = await conflict(c.env.DB, tableId, deviceIds, startIso, endIso, null);
+    if (clash)
+      return fail(c, 409, "clash", `That slot overlaps booking ${clash.code}.`);
+    const status = body.status === "pending" ? "pending" : "confirmed";
+    const id = crypto.randomUUID();
+    const now = nowIso();
+    const code = await nextCode(c.env.DB, settings);
+    const program = loyaltyProgram(settings);
+    const loyaltyCode = normalizeCard(body.loyaltyCode);
+    let card = null;
+    let stamped = null;
+    if (loyaltyCode) {
+      if (!program.enabled)
+        return fail(c, 409, "loyalty_disabled", "Enable the loyalty program first.");
+      card = await loadCustomerByCode(c.env.DB, loyaltyCode);
+      if (!card)
+        return fail(c, 404, "loyalty_card", "No loyalty card matches that code.");
+      if (card.status !== "active")
+        return fail(c, 409, "loyalty_blocked", "This loyalty card is blocked.");
+    }
+    const statements = [
+      await legacyInsert(c.env.DB, "bookings", [
+        "id",
+        "code",
+        "customer_name",
+        "customer_phone",
+        "table_id",
+        "starts_at",
+        "ends_at",
+        "status",
+        "source",
+        "expected_guests",
+        "notes",
+        "created_by",
+        "created_at",
+        "updated_at",
+        "loyalty_customer_id"
+      ], [
+        id,
+        code,
+        customerName,
+        customerPhone || null,
+        tableId,
+        startIso,
+        endIso,
+        status,
+        source,
+        expectedGuests,
+        notes || null,
+        staff.id,
+        now,
+        now,
+        card?.id ?? null
+      ], { resource_id: tableId ?? "", staff_id: staff.id, staff_name: staff.full_name })
+    ];
+    const rates = new Map(available.map((device) => [device.id, device.hourly_rate_minor]));
+    for (const deviceId of deviceIds)
+      statements.push(c.env.DB.prepare("INSERT INTO booking_devices (booking_id, device_id, hourly_rate_minor) VALUES (?, ?, ?)").bind(id, deviceId, rates.get(deviceId) ?? 0));
+    if (card && program.enabled && program.stampTrigger === "created") {
+      const plan = planStamp(program, Number(card.stamps ?? 0), Number(card.rewards ?? 0));
+      statements.push(...stampStatements(c.env.DB, {
+        customerId: card.id,
+        plan,
+        bookingId: id,
+        goal: program.stampGoal,
+        at: now,
+        note: `Stamp from booking ${code}`
+      }));
+      stamped = { plan, goal: program.stampGoal };
+    }
+    try {
+      await c.env.DB.batch(statements);
+    } catch {
+      return fail(c, 409, "booking", "Could not save the booking. Check the slot and devices.");
+    }
+    await audit(c, "booking.create", "bookings", id, null, {
+      code,
+      customerName,
+      tableId,
+      startIso,
+      endIso,
+      status,
+      deviceIds,
+      loyalty: card ? { cardCode: card.card_code, stamp: stamped } : null
+    });
+    const row = await c.env.DB.prepare(`${baseSelect} WHERE b.id = ?`).bind(id).first();
+    return c.json({ booking: row ? bookingView(row, Date.now()) : null }, 201);
+  });
+  app.patch("/api/bookings/:id", async (c) => {
+    const id = c.req.param("id");
+    const settings = await getSettings(c.env.DB);
+    if (!settings)
+      return fail(c, 503, "settings", "Settings are missing.");
+    const row = await c.env.DB.prepare(`${baseSelect} WHERE b.id = ?`).bind(id).first();
+    if (!row)
+      return fail(c, 404, "booking", "Booking not found.");
+    if (!["pending", "confirmed"].includes(row.status))
+      return fail(c, 409, "status", "Only pending or confirmed bookings can be edited.");
+    const body = await c.req.json().catch(() => null);
+    if (!body)
+      return fail(c, 400, "body", "Send the booking details.");
+    const customerName = typeof body.customerName === "string" ? body.customerName.trim() : row.customer_name;
+    const customerPhone = typeof body.customerPhone === "string" ? body.customerPhone.trim() : row.customer_phone ?? "";
+    const tableId = typeof body.tableId === "string" ? body.tableId : row.table_id ?? "";
+    const notes = typeof body.notes === "string" ? body.notes.trim() : row.notes ?? "";
+    const source = SOURCES.includes(body.source) ? body.source : row.source;
+    const expectedGuests = Number(body.expectedGuests ?? row.expected_guests);
+    const startDate = typeof body.startsAt === "string" ? new Date(body.startsAt) : new Date(row.starts_at);
+    const currentMinutes = Math.max(15, Math.round((Date.parse(row.ends_at) - Date.parse(row.starts_at)) / 60000));
+    const durationMinutes = Number(body.durationMinutes ?? currentMinutes);
+    const deviceIds = Array.isArray(body.deviceIds) ? [...new Set(body.deviceIds.filter((value) => typeof value === "string"))] : null;
+    if (customerName.length < 2 || customerName.length > 80)
+      return fail(c, 400, "customer", "Enter the customer name.");
+    if (customerPhone.length > 30 || customerPhone && !/^[+\d\s()-]{3,30}$/.test(customerPhone))
+      return fail(c, 400, "phone", "Enter a valid phone number.");
+    if (Number.isNaN(startDate.getTime()))
+      return fail(c, 400, "starts_at", "Choose the booking date and time.");
+    if (!Number.isInteger(durationMinutes) || durationMinutes < 15 || durationMinutes > 1440)
+      return fail(c, 400, "duration", "Duration must be between 15 and 1440 minutes.");
+    if (!Number.isInteger(expectedGuests) || expectedGuests < 1 || expectedGuests > 30)
+      return fail(c, 400, "guests", "Guests must be between 1 and 30.");
+    if (notes.length > 300)
+      return fail(c, 400, "notes", "Keep the note under 300 characters.");
+    const table = await c.env.DB.prepare("SELECT id FROM cafe_tables WHERE id = ? AND deleted_at IS NULL AND active = 1").bind(tableId).first();
+    if (!table)
+      return fail(c, 404, "table", "Table not found or inactive.");
+    const startIso = startDate.toISOString();
+    const endIso = new Date(startDate.getTime() + durationMinutes * 60000).toISOString();
+    if (Date.parse(endIso) <= Date.now())
+      return fail(c, 400, "past", "Choose a slot that ends in the future.");
+    const available = await tableDevices(c.env.DB, tableId);
+    const availableIds = new Set(available.map((device) => device.id));
+    const finalDeviceIds = deviceIds ?? (row.devices_count ? await devicesOf(c.env.DB, id) : []);
+    if (finalDeviceIds.some((deviceId) => !availableIds.has(deviceId)))
+      return fail(c, 400, "device", "A chosen device is not on this table.");
+    const broken = outOfService(available, finalDeviceIds);
+    if (broken)
+      return fail(c, 409, "device_unavailable", `${broken} is out of service. Pick another device or return it to service first.`);
+    const clash = await conflict(c.env.DB, tableId, finalDeviceIds, startIso, endIso, id);
+    if (clash)
+      return fail(c, 409, "clash", `That slot overlaps booking ${clash.code}.`);
+    const program = loyaltyProgram(settings);
+    let loyaltyCustomerId = row.loyalty_customer_id;
+    if (body.loyaltyCode !== undefined) {
+      const loyaltyCode = normalizeCard(body.loyaltyCode);
+      loyaltyCustomerId = null;
+      if (loyaltyCode) {
+        if (!program.enabled)
+          return fail(c, 409, "loyalty_disabled", "Enable the loyalty program first.");
+        const card = await loadCustomerByCode(c.env.DB, loyaltyCode);
+        if (!card)
+          return fail(c, 404, "loyalty_card", "No loyalty card matches that code.");
+        if (card.status !== "active")
+          return fail(c, 409, "loyalty_blocked", "This loyalty card is blocked.");
+        loyaltyCustomerId = card.id;
+      }
+    }
+    const now = nowIso();
+    const statements = [
+      c.env.DB.prepare(`UPDATE bookings SET customer_name = ?, customer_phone = ?, table_id = ?,
+           starts_at = ?, ends_at = ?, source = ?, expected_guests = ?, notes = ?,
+           loyalty_customer_id = ?, updated_at = ?
+         WHERE id = ?`).bind(customerName, customerPhone || null, tableId, startIso, endIso, source, expectedGuests, notes || null, loyaltyCustomerId, now, id)
+    ];
+    if (deviceIds) {
+      statements.push(c.env.DB.prepare("DELETE FROM booking_devices WHERE booking_id = ?").bind(id));
+      const rates = new Map(available.map((device) => [device.id, device.hourly_rate_minor]));
+      for (const deviceId of deviceIds)
+        statements.push(c.env.DB.prepare("INSERT INTO booking_devices (booking_id, device_id, hourly_rate_minor) VALUES (?, ?, ?)").bind(id, deviceId, rates.get(deviceId) ?? 0));
+    }
+    try {
+      await c.env.DB.batch(statements);
+    } catch {
+      return fail(c, 409, "booking", "Could not save the booking. Check the slot and devices.");
+    }
+    await audit(c, "booking.update", "bookings", id, row, {
+      customerName,
+      tableId,
+      startIso,
+      endIso,
+      expectedGuests
+    });
+    const updated = await c.env.DB.prepare(`${baseSelect} WHERE b.id = ?`).bind(id).first();
+    return c.json({ booking: updated ? bookingView(updated, Date.now()) : null });
+  });
+  app.post("/api/bookings/:id/status", async (c) => {
+    const staff = c.get("staff");
+    const id = c.req.param("id");
+    const row = await c.env.DB.prepare(`${baseSelect} WHERE b.id = ?`).bind(id).first();
+    if (!row)
+      return fail(c, 404, "booking", "Booking not found.");
+    const body = await c.req.json().catch(() => null);
+    const action = typeof body?.action === "string" ? body.action : "";
+    if (!FLOW[action])
+      return fail(c, 400, "action", "Unknown booking action.");
+    if (!FLOW[action].includes(row.status))
+      return fail(c, 409, "transition", `Cannot ${action} a ${row.status} booking.`);
+    const target = TARGET[action];
+    if (action === "seat" && row.table_id) {
+      const live = await c.env.DB.prepare(`SELECT id FROM play_sessions WHERE table_id = ? AND status = 'open'`).bind(row.table_id).first();
+      if (live)
+        return fail(c, 409, "table_live", "The table has an open session; close it first.");
+    }
+    const now = nowIso();
+    const settings = await getSettings(c.env.DB);
+    const reason = typeof body?.reason === "string" && body.reason.trim() ? body.reason.trim().slice(0, 200) : null;
+    const statements = [];
+    if (action === "cancel")
+      statements.push(c.env.DB.prepare(`UPDATE bookings SET status = 'cancelled', cancelled_at = ?, cancel_reason = ?,
+             cancelled_by = ?, updated_at = ? WHERE id = ?`).bind(now, reason, staff.id, now, id));
+    else
+      statements.push(c.env.DB.prepare("UPDATE bookings SET status = ?, updated_at = ? WHERE id = ?").bind(target, now, id));
+    let stamped = null;
+    if (settings && row.loyalty_customer_id && (action === "seat" || action === "complete")) {
+      const program = loyaltyProgram(settings);
+      if (program.enabled && program.stampTrigger === "honored") {
+        const card = await c.env.DB.prepare("SELECT * FROM loyalty_customers WHERE id = ?").bind(row.loyalty_customer_id).first();
+        const already = await c.env.DB.prepare(`SELECT 1 AS n FROM loyalty_ledger WHERE booking_id = ? AND kind = 'stamp'`).bind(id).first();
+        if (card && card.status === "active" && !already) {
+          const plan = planStamp(program, Number(card.stamps ?? 0), Number(card.rewards ?? 0));
+          statements.push(...stampStatements(c.env.DB, {
+            customerId: card.id,
+            plan,
+            bookingId: id,
+            goal: program.stampGoal,
+            at: now,
+            note: `Stamp from booking ${row.code}`
+          }));
+          stamped = { plan, goal: program.stampGoal };
+        }
+      }
+    }
+    try {
+      await c.env.DB.batch(statements);
+    } catch (error) {
+      console.error("booking status failed", error);
+      return fail(c, 409, "booking", "Could not update the booking. Please retry.");
+    }
+    await audit(c, `booking.${action}`, "bookings", id, { status: row.status }, {
+      status: target,
+      reason,
+      loyalty: stamped ? { cardCode: row.loyalty_card_code, stamp: stamped } : null
+    });
+    const updated = await c.env.DB.prepare(`${baseSelect} WHERE b.id = ?`).bind(id).first();
+    return c.json({ booking: updated ? bookingView(updated, Date.now()) : null });
+  });
+}
+async function devicesOf(db, bookingId) {
+  const result = await db.prepare("SELECT device_id FROM booking_devices WHERE booking_id = ?").bind(bookingId).all();
+  return (result.results ?? []).map((row) => row.device_id);
+}
+
+// src/worker/sessionAttention.ts
+var DUE_SOON_MS = 15 * 60000;
+function localParts(at, timeZone) {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hourCycle: "h23"
+  }).formatToParts(at);
+  const value = (type) => Number(parts.find((part) => part.type === type)?.value);
+  return {
+    year: value("year"),
+    month: value("month"),
+    day: value("day"),
+    hour: value("hour"),
+    minute: value("minute"),
+    second: value("second")
+  };
+}
+function zoneOffset(at, timeZone) {
+  const parts = localParts(at, timeZone);
+  const asUtc = Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour, parts.minute, parts.second);
+  return asUtc - Math.floor(at.getTime() / 1000) * 1000;
+}
+function wallTimeToUtc(year, month, day, hour, minute, timeZone) {
+  const guess = Date.UTC(year, month - 1, day, hour, minute);
+  let result = new Date(guess - zoneOffset(new Date(guess), timeZone));
+  result = new Date(guess - zoneOffset(result, timeZone));
+  return result;
+}
+function closingOnLocalDay(settings, parts) {
+  const [rawHour, rawMinute] = settings.closing_time.split(":").map(Number);
+  const hour = Number.isInteger(rawHour) && rawHour >= 0 && rawHour <= 23 ? rawHour : 4;
+  const minute = Number.isInteger(rawMinute) && rawMinute >= 0 && rawMinute <= 59 ? rawMinute : 0;
+  return wallTimeToUtc(parts.year, parts.month, parts.day, hour, minute, settings.timezone);
+}
+function previousLocalDay(parts) {
+  const date = new Date(Date.UTC(parts.year, parts.month - 1, parts.day - 1));
+  return {
+    year: date.getUTCFullYear(),
+    month: date.getUTCMonth() + 1,
+    day: date.getUTCDate()
+  };
+}
+function latestClosing(settings, now) {
+  const parts = localParts(now, settings.timezone);
+  const today = closingOnLocalDay(settings, parts);
+  if (today.getTime() <= now.getTime())
+    return today;
+  return closingOnLocalDay(settings, previousLocalDay(parts));
+}
+function sessionAttention(settings, session, now = new Date) {
+  const started = new Date(session.started_at).getTime();
+  if (!Number.isFinite(started))
+    return null;
+  if (started < latestClosing(settings, now).getTime())
+    return "closing";
+  if (session.planned_end_at) {
+    const planned = new Date(session.planned_end_at).getTime();
+    if (Number.isFinite(planned)) {
+      if (now.getTime() >= planned)
+        return "overdue";
+      if (planned - now.getTime() <= DUE_SOON_MS)
+        return "due";
+    }
+  }
+  if ((now.getTime() - started) / 60000 >= settings.max_session_minutes)
+    return "overtime";
+  return null;
+}
+
+// src/worker/stage1.ts
+var QR_KEY = "settings/ewallet-qr";
+var QR_TYPES = new Set(["image/png", "image/jpeg", "image/webp"]);
+var QR_MAX = 300 * 1024;
+var ZONES = ["main", "vip", "outdoor", "counter"];
+var settingsView = (row) => ({
+  cafeName: row.cafe_name,
+  currency: row.currency,
+  currencySymbol: row.currency_symbol,
+  currencyDecimals: row.currency_decimals,
+  timezone: row.timezone,
+  locale: row.default_locale,
+  taxRateBp: row.tax_rate_bp,
+  taxInclusive: row.tax_inclusive,
+  maxSessionMinutes: row.max_session_minutes,
+  roundingMinutes: row.rounding_minutes,
+  minimumChargeMinutes: row.minimum_charge_minutes,
+  closingTime: row.closing_time,
+  approvalThresholdMinor: row.approval_threshold_minor,
+  ewalletName: row.ewallet_name,
+  ewalletAddress: row.ewallet_address,
+  hasQr: Boolean(row.ewallet_qr_r2_key),
+  loyaltyEnabled: Boolean(row.loyalty_enabled),
+  loyaltyStampGoal: Number(row.loyalty_stamp_goal ?? 0),
+  loyaltyStampTrigger: row.loyalty_stamp_trigger === "created" ? "created" : "honored",
+  loyaltyRewardKind: row.loyalty_reward_kind === "fixed" ? "fixed" : "percent",
+  loyaltyRewardBp: Number(row.loyalty_reward_bp ?? 0),
+  loyaltyRewardMinor: Number(row.loyalty_reward_minor ?? 0)
+});
+var deviceView = (row) => ({
+  id: row.id,
+  label: row.label,
+  serial: row.serial,
+  status: row.status,
+  notes: row.notes,
+  typeId: row.type_id,
+  typeCode: row.type_code,
+  typeName: row.type_name,
+  hourlyRateMinor: row.hourly_rate_minor,
+  tableId: row.table_id,
+  tableName: row.table_name
+});
+async function listDevices(db) {
+  const result = await db.prepare(`SELECT d.id, d.label, d.serial, d.status, d.notes,
+              t.id AS type_id, t.code AS type_code, t.name AS type_name,
+              t.hourly_rate_minor,
+              ctd.table_id, ct.name AS table_name
+         FROM devices d
+         JOIN device_types t ON t.id = d.device_type_id
+         LEFT JOIN cafe_table_devices ctd ON ctd.device_id = d.id
+         LEFT JOIN cafe_tables ct ON ct.id = ctd.table_id
+        WHERE d.deleted_at IS NULL
+        ORDER BY t.sort_order, d.label`).all();
+  return result.results ?? [];
+}
+async function listTables(db) {
+  const result = await db.prepare(`SELECT id, name, zone, seats, active, sort_order, hourly_rate_minor
+         FROM cafe_tables WHERE deleted_at IS NULL ORDER BY sort_order, name`).all();
+  return result.results ?? [];
+}
+async function listTypes(db) {
+  const result = await db.prepare("SELECT id, code, name, hourly_rate_minor, min_minutes FROM device_types ORDER BY sort_order").all();
+  return (result.results ?? []).map((row) => ({
+    id: row.id,
+    code: row.code,
+    name: row.name,
+    hourlyRateMinor: row.hourly_rate_minor,
+    minMinutes: row.min_minutes
+  }));
+}
+var openSessionView = (row, settings, now) => ({
+  id: row.id,
+  startedAt: row.started_at,
+  itemsTotalMinor: row.items_amount_minor,
+  devicesCount: Number(row.devices_count),
+  staffName: row.staff_name,
+  plannedEndAt: row.planned_end_at,
+  attention: sessionAttention(settings, { started_at: row.started_at, planned_end_at: row.planned_end_at }, now)
+});
+var tableView = (row, devices, session = null, bookings = []) => ({
+  id: row.id,
+  name: row.name,
+  zone: row.zone,
+  seats: row.seats,
+  active: Boolean(row.active),
+  hourlyRateMinor: row.hourly_rate_minor,
+  devices: devices.filter((device) => device.tableId === row.id),
+  bookings,
+  reservedNow: bookings.some((booking) => booking.isNow),
+  session
+});
+function registerStage1(app) {
+  app.get("/api/floor", async (c) => {
+    const [settings, devices, tables] = await Promise.all([
+      getSettings(c.env.DB),
+      listDevices(c.env.DB),
+      listTables(c.env.DB)
+    ]);
+    if (!settings)
+      return fail(c, 503, "settings", "Settings are missing.");
+    const view = devices.map(deviceView);
+    const now = new Date;
+    const todayStart = dayStart(settings, localDate(settings, now));
+    const todayEnd = new Date(todayStart.getTime() + 86400000);
+    const [liveSessions, deviceSessions, bookingsByTable, bookingSummary] = await Promise.all([
+      c.env.DB.prepare(`SELECT ps.id, ps.table_id, ps.started_at, ps.planned_end_at, ps.items_amount_minor,
+                s.full_name AS staff_name,
+                (SELECT COUNT(*) FROM session_devices sd
+                  WHERE sd.session_id = ps.id AND sd.released_at IS NULL) AS devices_count
+           FROM play_sessions ps
+           JOIN staff s ON s.id = ps.opened_by
+          WHERE ps.status = 'open'`).all(),
+      c.env.DB.prepare(`SELECT sd.device_id, ps.id, ps.table_id, ps.started_at, ps.planned_end_at,
+                ps.items_amount_minor, s.full_name AS staff_name,
+                (SELECT COUNT(*) FROM session_devices sd2
+                  WHERE sd2.session_id = ps.id AND sd2.released_at IS NULL) AS devices_count
+           FROM session_devices sd
+           JOIN play_sessions ps ON ps.id = sd.session_id
+           JOIN staff s ON s.id = ps.opened_by
+          WHERE sd.released_at IS NULL AND ps.status = 'open'`).all(),
+      liveBookingsByTable(c.env.DB, new Date(now.getTime() - 3600000).toISOString()),
+      c.env.DB.prepare(`SELECT COUNT(*) AS n, MIN(starts_at) AS next
+           FROM bookings
+          WHERE status IN ('pending','confirmed','seated')
+            AND starts_at >= ? AND starts_at < ?`).bind(todayStart.toISOString(), todayEnd.toISOString()).first()
+    ]);
+    const byTable = new Map((liveSessions.results ?? []).filter((row) => row.table_id).map((row) => [row.table_id, row]));
+    const byDevice = new Map((deviceSessions.results ?? []).map((row) => [row.device_id, row]));
+    const floorDevices = view.map((device) => {
+      const row = byDevice.get(device.id);
+      return {
+        ...device,
+        session: row ? openSessionView(row, settings, now) : null
+      };
+    });
+    const liveIds = new Set([
+      ...(liveSessions.results ?? []).map((row) => row.id),
+      ...(deviceSessions.results ?? []).map((row) => row.id)
+    ]);
+    const zoneOrder = new Map(ZONES.map((zone, index) => [zone, index]));
+    const zones = [...new Set(tables.map((table) => table.zone))].sort((a, b) => (zoneOrder.get(a) ?? 9) - (zoneOrder.get(b) ?? 9)).map((zone) => ({
+      zone,
+      tables: tables.filter((table) => table.zone === zone).map((table) => {
+        const row = byTable.get(table.id);
+        return tableView(table, view, row ? openSessionView(row, settings, now) : null, bookingsByTable.get(table.id) ?? []);
+      })
+    }));
+    return c.json({
+      currencySymbol: settings.currency_symbol,
+      currencyDecimals: settings.currency_decimals,
+      devices: floorDevices,
+      liveCount: liveIds.size,
+      zones,
+      unassigned: view.filter((device) => !device.tableId && device.status !== "retired"),
+      typeCount: (await listTypes(c.env.DB)).length,
+      bookings: {
+        todayCount: Number(bookingSummary?.n ?? 0),
+        nextStartsAt: bookingSummary?.next ?? null
+      }
+    });
+  });
+  app.get("/api/admin/catalog", async (c) => {
+    if (!canManage(c.get("staff")))
+      return fail(c, 403, "role", "Only an admin can manage the floor.");
+    const [settings, devices, tables, types] = await Promise.all([
+      getSettings(c.env.DB),
+      listDevices(c.env.DB),
+      listTables(c.env.DB),
+      listTypes(c.env.DB)
+    ]);
+    if (!settings)
+      return fail(c, 503, "settings", "Settings are missing.");
+    const view = devices.map(deviceView);
+    return c.json({
+      settings: settingsView(settings),
+      types,
+      devices: view,
+      tables: tables.map((table) => tableView(table, view))
+    });
+  });
+  app.patch("/api/settings", async (c) => {
+    if (!canManage(c.get("staff")))
+      return fail(c, 403, "role", "Only an admin can edit settings.");
+    const current = await getSettings(c.env.DB);
+    if (!current)
+      return fail(c, 503, "settings", "Settings are missing.");
+    const body = await c.req.json().catch(() => null);
+    const cafeName = typeof body?.cafeName === "string" ? body.cafeName.trim() : "";
+    const currency = typeof body?.currency === "string" ? body.currency.trim().toUpperCase() : "";
+    const currencySymbol = typeof body?.currencySymbol === "string" ? body.currencySymbol.trim() : "";
+    const currencyDecimals = Number(body?.currencyDecimals);
+    const timezone = typeof body?.timezone === "string" ? body.timezone.trim() : "";
+    const ewalletName = typeof body?.ewalletName === "string" ? body.ewalletName.trim() : "";
+    const ewalletAddress = typeof body?.ewalletAddress === "string" ? body.ewalletAddress.trim() : "";
+    const approvalGiven = body?.approvalThresholdMinor !== undefined;
+    const approvalThresholdMinor = approvalGiven ? Number(body.approvalThresholdMinor) : current.approval_threshold_minor;
+    if (approvalGiven && c.get("staff").role !== "superadmin")
+      return fail(c, 403, "role", "Only the owner can change the approval threshold.");
+    if (!Number.isInteger(approvalThresholdMinor) || approvalThresholdMinor < 0 || approvalThresholdMinor > 1e8)
+      return fail(c, 400, "approval_threshold", "Enter a valid approval threshold.");
+    if (cafeName.length < 2 || cafeName.length > 80)
+      return fail(c, 400, "cafe_name", "Enter the business name.");
+    if (!/^[A-Z]{3,4}$/.test(currency))
+      return fail(c, 400, "currency", "Use a three-letter currency code, e.g. SYP.");
+    if (!currencySymbol || currencySymbol.length > 6)
+      return fail(c, 400, "currency_symbol", "Enter the currency symbol.");
+    if (!Number.isInteger(currencyDecimals) || currencyDecimals < 0 || currencyDecimals > 2)
+      return fail(c, 400, "currency_decimals", "Decimals must be 0, 1 or 2.");
+    try {
+      new Intl.DateTimeFormat("en", { timeZone: timezone });
+    } catch {
+      return fail(c, 400, "timezone", "Use an IANA time zone, e.g. Asia/Damascus.");
+    }
+    if (ewalletAddress.length > 120)
+      return fail(c, 400, "ewallet_address", "The wallet address is too long.");
+    if (ewalletName.length > 60)
+      return fail(c, 400, "ewallet_name", "The wallet name is too long.");
+    const now = nowIso();
+    await c.env.DB.prepare(`UPDATE settings SET
+         cafe_name = ?, currency = ?, currency_symbol = ?, currency_decimals = ?,
+         approval_threshold_minor = ?, timezone = ?, ewallet_name = ?, ewallet_address = ?,
+         updated_by = ?, updated_at = ?
+       WHERE id = 'default'`).bind(cafeName, currency, currencySymbol, currencyDecimals, approvalThresholdMinor, timezone, ewalletName || null, ewalletAddress || null, c.get("staff").id, now).run();
+    await audit(c, "settings.update", "settings", "default", current, {
+      cafeName,
+      currency,
+      currencySymbol,
+      currencyDecimals,
+      timezone,
+      ewalletName,
+      ewalletAddress,
+      approvalThresholdMinor
+    });
+    const updated = await getSettings(c.env.DB);
+    return c.json({ settings: updated ? settingsView(updated) : null });
+  });
+  app.post("/api/admin/types", async (c) => {
+    if (!canManage(c.get("staff")))
+      return fail(c, 403, "role", "Only an admin can edit rates.");
+    const body = await c.req.json().catch(() => null);
+    if (!Array.isArray(body?.rates))
+      return fail(c, 400, "rates", "Send the rate list.");
+    const types = await listTypes(c.env.DB);
+    const byId = new Map(types.map((type) => [type.id, type]));
+    const parsed = [];
+    for (const entry of body.rates) {
+      const id = typeof entry?.id === "string" ? entry.id : "";
+      const hourlyRateMinor = Number(entry?.hourlyRateMinor);
+      const minMinutes = Number(entry?.minMinutes ?? 0);
+      if (!byId.has(id))
+        return fail(c, 400, "type", "Unknown device type.");
+      if (!Number.isInteger(hourlyRateMinor) || hourlyRateMinor < 0 || hourlyRateMinor > 1e8)
+        return fail(c, 400, "rate", "Enter a valid hourly rate of 0 or more.");
+      if (!Number.isInteger(minMinutes) || minMinutes < 0 || minMinutes > 240)
+        return fail(c, 400, "minutes", "Minimum minutes must be between 0 and 240.");
+      parsed.push({ id, hourlyRateMinor, minMinutes });
+    }
+    const now = nowIso();
+    await c.env.DB.batch(parsed.map((rate) => c.env.DB.prepare("UPDATE device_types SET hourly_rate_minor = ?, min_minutes = ?, updated_at = ? WHERE id = ?").bind(rate.hourlyRateMinor, rate.minMinutes, now, rate.id)));
+    await audit(c, "rates.update", "device_types", "all", types, parsed);
+    return c.json({ types: await listTypes(c.env.DB) });
+  });
+  app.post("/api/admin/devices", async (c) => {
+    if (!canManage(c.get("staff")))
+      return fail(c, 403, "role", "Only an admin can add devices.");
+    const body = await c.req.json().catch(() => null);
+    const typeId = typeof body?.typeId === "string" ? body.typeId : "";
+    const label = typeof body?.label === "string" ? body.label.trim() : "";
+    const serial = typeof body?.serial === "string" ? body.serial.trim() : "";
+    const notes = typeof body?.notes === "string" ? body.notes.trim() : "";
+    if (label.length < 2 || label.length > 60)
+      return fail(c, 400, "label", "Enter a device name.");
+    const type = await c.env.DB.prepare("SELECT id FROM device_types WHERE id = ?").bind(typeId).first();
+    if (!type)
+      return fail(c, 400, "type", "Pick a device type.");
+    const id = crypto.randomUUID();
+    const now = nowIso();
+    try {
+      await c.env.DB.prepare(`INSERT INTO devices (id, device_type_id, label, serial, status, notes, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'available', ?, ?, ?)`).bind(id, typeId, label, serial || null, notes || null, now, now).run();
+    } catch {
+      return fail(c, 409, "label_taken", "That device name is already used.");
+    }
+    await audit(c, "device.create", "devices", id, null, { label, typeId, serial, notes });
+    const devices = await listDevices(c.env.DB);
+    return c.json({ device: devices.map(deviceView).find((device) => device.id === id) }, 201);
+  });
+  app.patch("/api/admin/devices/:id", async (c) => {
+    if (!canManage(c.get("staff")))
+      return fail(c, 403, "role", "Only an admin can edit devices.");
+    const id = c.req.param("id");
+    const before = (await listDevices(c.env.DB)).map(deviceView).find((d) => d.id === id);
+    if (!before)
+      return fail(c, 404, "device", "Device not found.");
+    const body = await c.req.json().catch(() => null);
+    const label = typeof body?.label === "string" ? body.label.trim() : before.label;
+    const serial = typeof body?.serial === "string" ? body.serial.trim() || null : before.serial;
+    const notes = typeof body?.notes === "string" ? body.notes.trim() || null : before.notes;
+    const status = body?.status === "maintenance" || body?.status === "retired" || body?.status === "available" ? body.status : before.status;
+    if (label.length < 2 || label.length > 60)
+      return fail(c, 400, "label", "Enter a device name.");
+    const tableId = body && "tableId" in body ? typeof body.tableId === "string" && body.tableId ? body.tableId : null : before.tableId;
+    if (tableId) {
+      const table = await c.env.DB.prepare("SELECT id FROM cafe_tables WHERE id = ? AND deleted_at IS NULL").bind(tableId).first();
+      if (!table)
+        return fail(c, 400, "table", "That table does not exist.");
+    }
+    const now = nowIso();
+    const statements = [
+      c.env.DB.prepare("UPDATE devices SET label = ?, serial = ?, notes = ?, status = ?, updated_at = ? WHERE id = ?").bind(label, serial, notes, status, now, id),
+      c.env.DB.prepare("DELETE FROM cafe_table_devices WHERE device_id = ?").bind(id)
+    ];
+    if (tableId)
+      statements.push(c.env.DB.prepare("INSERT INTO cafe_table_devices (table_id, device_id) VALUES (?, ?)").bind(tableId, id));
+    try {
+      await c.env.DB.batch(statements);
+    } catch {
+      return fail(c, 409, "device_update", "That device name or table is already in use.");
+    }
+    await audit(c, "device.update", "devices", id, before, {
+      label,
+      serial,
+      notes,
+      status,
+      tableId
+    });
+    const devices = await listDevices(c.env.DB);
+    return c.json({ device: devices.map(deviceView).find((device) => device.id === id) });
+  });
+  app.delete("/api/admin/devices/:id", async (c) => {
+    if (!canManage(c.get("staff")))
+      return fail(c, 403, "role", "Only an admin can remove devices.");
+    const id = c.req.param("id");
+    const before = (await listDevices(c.env.DB)).map(deviceView).find((d) => d.id === id);
+    if (!before)
+      return fail(c, 404, "device", "Device not found.");
+    const used = await c.env.DB.prepare(`SELECT
+         (SELECT COUNT(*) FROM session_devices WHERE device_id = ?) +
+         (SELECT COUNT(*) FROM booking_devices WHERE device_id = ?) AS n`).bind(id, id).first();
+    const now = nowIso();
+    if (Number(used?.n ?? 0) > 0) {
+      await c.env.DB.prepare(`UPDATE devices SET status = 'retired', deleted_at = ?, updated_at = ? WHERE id = ?`).bind(now, now, id).run();
+      await audit(c, "device.retire", "devices", id, before, { status: "retired" });
+      return c.json({ retired: true });
+    }
+    await c.env.DB.batch([
+      c.env.DB.prepare("DELETE FROM cafe_table_devices WHERE device_id = ?").bind(id),
+      c.env.DB.prepare("DELETE FROM devices WHERE id = ?").bind(id)
+    ]);
+    await audit(c, "device.remove", "devices", id, before, null);
+    return c.json({ removed: true });
+  });
+  app.post("/api/admin/tables", async (c) => {
+    if (!canManage(c.get("staff")))
+      return fail(c, 403, "role", "Only an admin can add tables.");
+    const body = await c.req.json().catch(() => null);
+    const name = typeof body?.name === "string" ? body.name.trim() : "";
+    const zone = ZONES.includes(body?.zone) ? body.zone : "main";
+    const seats = Number(body?.seats ?? 2);
+    const hourlyRateMinor = body?.hourlyRateMinor === undefined || body?.hourlyRateMinor === null || body?.hourlyRateMinor === "" ? null : Number(body.hourlyRateMinor);
+    if (name.length < 1 || name.length > 40)
+      return fail(c, 400, "name", "Enter a table name.");
+    if (!Number.isInteger(seats) || seats < 1 || seats > 30)
+      return fail(c, 400, "seats", "Seats must be between 1 and 30.");
+    if (hourlyRateMinor !== null && (!Number.isInteger(hourlyRateMinor) || hourlyRateMinor < 0 || hourlyRateMinor > 1e8))
+      return fail(c, 400, "rate", "Enter a valid table hourly rate, or leave it empty.");
+    const id = crypto.randomUUID();
+    const now = nowIso();
+    try {
+      await c.env.DB.prepare(`INSERT INTO cafe_tables
+           (id, name, zone, seats, hourly_rate_minor, sort_order, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, (SELECT COALESCE(MAX(sort_order), 0) + 1 FROM cafe_tables), ?, ?)`).bind(id, name, zone, seats, hourlyRateMinor, now, now).run();
+    } catch {
+      return fail(c, 409, "name_taken", "That table name is already used.");
+    }
+    await audit(c, "table.create", "cafe_tables", id, null, {
+      name,
+      zone,
+      seats,
+      hourlyRateMinor
+    });
+    return c.json({ id }, 201);
+  });
+  app.patch("/api/admin/tables/:id", async (c) => {
+    if (!canManage(c.get("staff")))
+      return fail(c, 403, "role", "Only an admin can edit tables.");
+    const id = c.req.param("id");
+    const before = (await listTables(c.env.DB)).find((table) => table.id === id);
+    if (!before)
+      return fail(c, 404, "table", "Table not found.");
+    const body = await c.req.json().catch(() => null);
+    const name = typeof body?.name === "string" ? body.name.trim() : before.name;
+    const zone = ZONES.includes(body?.zone) ? body.zone : before.zone;
+    const seats = Number(body?.seats ?? before.seats);
+    const active = typeof body?.active === "boolean" ? body.active ? 1 : 0 : before.active;
+    const hourlyRateMinor = body && "hourlyRateMinor" in body ? body.hourlyRateMinor === null || body.hourlyRateMinor === "" ? null : Number(body.hourlyRateMinor) : before.hourly_rate_minor;
+    if (name.length < 1 || name.length > 40)
+      return fail(c, 400, "name", "Enter a table name.");
+    if (!Number.isInteger(seats) || seats < 1 || seats > 30)
+      return fail(c, 400, "seats", "Seats must be between 1 and 30.");
+    if (hourlyRateMinor !== null && (!Number.isInteger(hourlyRateMinor) || hourlyRateMinor < 0 || hourlyRateMinor > 1e8))
+      return fail(c, 400, "rate", "Enter a valid table hourly rate, or leave it empty.");
+    try {
+      await c.env.DB.prepare(`UPDATE cafe_tables SET name = ?, zone = ?, seats = ?, hourly_rate_minor = ?,
+           active = ?, updated_at = ? WHERE id = ?`).bind(name, zone, seats, hourlyRateMinor, active, nowIso(), id).run();
+    } catch {
+      return fail(c, 409, "name_taken", "That table name is already used.");
+    }
+    await audit(c, "table.update", "cafe_tables", id, before, {
+      name,
+      zone,
+      seats,
+      active,
+      hourlyRateMinor
+    });
+    return c.json({ ok: true });
+  });
+  app.delete("/api/admin/tables/:id", async (c) => {
+    if (!canManage(c.get("staff")))
+      return fail(c, 403, "role", "Only an admin can remove tables.");
+    const id = c.req.param("id");
+    const before = (await listTables(c.env.DB)).find((table) => table.id === id);
+    if (!before)
+      return fail(c, 404, "table", "Table not found.");
+    const busy = await c.env.DB.prepare(`SELECT
+         (SELECT COUNT(*) FROM play_sessions WHERE table_id = ? AND status = 'open') +
+         (SELECT COUNT(*) FROM bookings WHERE table_id = ? AND status IN ('pending','confirmed','seated')) AS n`).bind(id, id).first();
+    if (Number(busy?.n ?? 0) > 0)
+      return fail(c, 409, "table_busy", "This table has an open session or a live booking.");
+    const now = nowIso();
+    await c.env.DB.batch([
+      c.env.DB.prepare("DELETE FROM cafe_table_devices WHERE table_id = ?").bind(id),
+      c.env.DB.prepare("UPDATE cafe_tables SET deleted_at = ?, updated_at = ? WHERE id = ?").bind(now, now, id)
+    ]);
+    await audit(c, "table.remove", "cafe_tables", id, before, null);
+    return c.json({ removed: true });
+  });
+  app.post("/api/settings/ewallet-qr", async (c) => {
+    if (!canManage(c.get("staff")))
+      return fail(c, 403, "role", "Only an admin can change the payment QR.");
+    if (!c.env.FILES)
+      return fail(c, 503, "files", "File storage is not configured.");
+    let form;
+    try {
+      form = await c.req.formData();
+    } catch {
+      return fail(c, 400, "file", "Send the image as form data.");
+    }
+    const file = form.get("file");
+    if (!(file instanceof File))
+      return fail(c, 400, "file", "Pick an image.");
+    if (!QR_TYPES.has(file.type))
+      return fail(c, 400, "file_type", "Pick a PNG, JPEG or WebP image.");
+    if (file.size > QR_MAX)
+      return fail(c, 413, "file_size", "Keep the image under 300 KB.");
+    const current = await getSettings(c.env.DB);
+    const bytes = await file.arrayBuffer();
+    await c.env.FILES.put(QR_KEY, bytes, {
+      httpMetadata: { contentType: file.type, cacheControl: "private, max-age=300" }
+    });
+    await c.env.DB.prepare(`UPDATE settings SET ewallet_qr_r2_key = ?, updated_by = ?, updated_at = ? WHERE id = 'default'`).bind(QR_KEY, c.get("staff").id, nowIso()).run();
+    await audit(c, "settings.qr", "settings", "default", current, { key: QR_KEY, size: file.size });
+    return c.json({ hasQr: true });
+  });
+  app.get("/api/settings/ewallet-qr", async (c) => {
+    if (!c.env.FILES)
+      return c.json({ error: "No storage." }, 404);
+    const object = await c.env.FILES.get(QR_KEY);
+    if (!object)
+      return c.json({ error: "No QR." }, 404);
+    return new Response(object.body, {
+      headers: {
+        "Content-Type": object.httpMetadata?.contentType || "image/png",
+        "Cache-Control": "private, no-store"
+      }
+    });
+  });
+  app.delete("/api/settings/ewallet-qr", async (c) => {
+    if (!canManage(c.get("staff")))
+      return fail(c, 403, "role", "Only an admin can change the payment QR.");
+    if (c.env.FILES)
+      await c.env.FILES.delete(QR_KEY);
+    const current = await getSettings(c.env.DB);
+    await c.env.DB.prepare(`UPDATE settings SET ewallet_qr_r2_key = NULL, updated_by = ?, updated_at = ? WHERE id = 'default'`).bind(c.get("staff").id, nowIso()).run();
+    await audit(c, "settings.qr_remove", "settings", "default", current, null);
+    return c.json({ hasQr: false });
+  });
+}
+
+// src/worker/approval.ts
+var MAX_APPROVAL_ATTEMPTS = 5;
+var APPROVAL_LOCK_MINUTES = 15;
+async function requireApproval(c, amountMinor, rawSecret) {
+  const staff = c.get("staff");
+  if (staff.role === "superadmin")
+    return { ok: true, approvedBy: staff.id };
+  const settings = await getSettings(c.env.DB);
+  const threshold = Number(settings?.approval_threshold_minor ?? 0);
+  if (threshold <= 0 || amountMinor < threshold)
+    return { ok: true, approvedBy: null };
+  const secret = typeof rawSecret === "string" ? rawSecret : "";
+  if (!secret)
+    return {
+      ok: false,
+      response: fail(c, 403, "approval_required", "This amount needs the owner password to approve it.")
+    };
+  const db = c.env.DB;
+  const state = await db.prepare("SELECT failed_attempts, locked_until FROM approval_attempts WHERE staff_id = ?").bind(staff.id).first();
+  const nowMs = Date.now();
+  if (state?.locked_until && new Date(state.locked_until).getTime() > nowMs)
+    return {
+      ok: false,
+      response: fail(c, 423, "approval_locked", `Too many wrong owner passwords. Try again in ${APPROVAL_LOCK_MINUTES} minutes.`)
+    };
+  let attempts = state?.locked_until ? 0 : Number(state?.failed_attempts ?? 0);
+  const owners = await db.prepare(`SELECT id, password_hash FROM staff
+        WHERE role = 'superadmin' AND status = 'active' AND deleted_at IS NULL`).all();
+  for (const owner of owners.results ?? []) {
+    if (await verifySecret(secret, owner.password_hash)) {
+      if (state)
+        await db.prepare("DELETE FROM approval_attempts WHERE staff_id = ?").bind(staff.id).run();
+      return { ok: true, approvedBy: owner.id };
+    }
+  }
+  attempts += 1;
+  const locked = attempts >= MAX_APPROVAL_ATTEMPTS;
+  const lockedUntil = locked ? new Date(nowMs + APPROVAL_LOCK_MINUTES * 60000).toISOString() : null;
+  await db.prepare(`INSERT INTO approval_attempts (staff_id, failed_attempts, locked_until, updated_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(staff_id) DO UPDATE SET
+         failed_attempts = excluded.failed_attempts,
+         locked_until = excluded.locked_until,
+         updated_at = excluded.updated_at`).bind(staff.id, attempts, lockedUntil, nowIso()).run();
+  if (locked)
+    return {
+      ok: false,
+      response: fail(c, 423, "approval_locked", `Too many wrong owner passwords. Try again in ${APPROVAL_LOCK_MINUTES} minutes.`)
+    };
+  return {
+    ok: false,
+    response: fail(c, 403, "approval_invalid", "The owner password is not correct.")
+  };
+}
+
+// src/worker/sessions.ts
+async function recompute(db, sessionId, orderId) {
+  const totals = await db.prepare(`SELECT COALESCE(SUM(line_total_minor), 0) AS items
+         FROM order_items WHERE order_id = ? AND status = 'active'`).bind(orderId).first();
+  const items = Number(totals?.items ?? 0);
+  await db.batch([
+    db.prepare(`UPDATE orders SET subtotal_minor = ?, item_discount_minor = 0,
+           order_discount_minor = 0, tax_minor = 0,
+           total_minor = ?, updated_at = ?
+         WHERE id = ?`).bind(items, items, nowIso(), orderId),
+    db.prepare(`UPDATE play_sessions SET items_amount_minor = ?,
+           total_minor = time_amount_minor + ? - discount_minor + tax_minor,
+           balance_minor = MAX(0, time_amount_minor + ? - discount_minor + tax_minor - paid_minor),
+           updated_at = ?
+         WHERE id = ?`).bind(items, items, items, nowIso(), sessionId)
+  ]);
+  return items;
+}
+async function openOrder(db, sessionId) {
+  const row = await db.prepare(`SELECT id FROM orders WHERE session_id = ? AND status = 'open' LIMIT 1`).bind(sessionId).first();
+  return row?.id ?? null;
+}
+var itemView = (row) => ({
+  id: row.id,
+  seq: row.seq,
+  name: row.name_snapshot,
+  category: row.category_snapshot,
+  qty: row.qty,
+  unitPriceMinor: row.unit_price_minor,
+  lineTotalMinor: row.line_total_minor,
+  status: row.status,
+  voidReason: row.void_reason,
+  addedAt: row.created_at
+});
+function registerStage2(app) {
+  app.post("/api/sessions", async (c) => {
+    const staff = c.get("staff");
+    const body = await c.req.json().catch(() => null);
+    const tableId = typeof body?.tableId === "string" && body.tableId ? body.tableId : null;
+    const deviceIds = Array.isArray(body?.deviceIds) ? [
+      ...new Set(body.deviceIds.filter((id) => typeof id === "string"))
+    ] : [];
+    let table = null;
+    if (tableId) {
+      table = await c.env.DB.prepare(`SELECT id, name FROM cafe_tables
+          WHERE id = ? AND deleted_at IS NULL AND active = 1`).bind(tableId).first();
+      if (!table)
+        return fail(c, 404, "table", "Table not found or inactive.");
+      const live = await c.env.DB.prepare(`SELECT id FROM play_sessions WHERE table_id = ? AND status = 'open'`).bind(tableId).first();
+      if (live)
+        return fail(c, 409, "session_open", "This table already has a live session.");
+    }
+    if (!tableId && deviceIds.length === 0)
+      return fail(c, 400, "device", "Pick a device or a table to start a session.");
+    if (deviceIds.length) {
+      const marks = deviceIds.map(() => "?").join(",");
+      const available = await c.env.DB.prepare(`SELECT d.id FROM devices d
+          WHERE d.id IN (${marks}) AND d.deleted_at IS NULL AND d.status = 'available'
+            AND NOT EXISTS (
+              SELECT 1 FROM session_devices sd
+               WHERE sd.device_id = d.id AND sd.released_at IS NULL
+            )`).bind(...deviceIds).all();
+      if ((available.results ?? []).length !== deviceIds.length)
+        return fail(c, 400, "device", "A chosen device is not available.");
+    }
+    const settings = await getSettings(c.env.DB);
+    if (!settings)
+      return fail(c, 503, "settings", "Settings are missing.");
+    const rawPlanned = body?.plannedMinutes;
+    let plannedMinutes = null;
+    if (deviceIds.length && rawPlanned !== undefined && rawPlanned !== null && rawPlanned !== "") {
+      const value = Number(rawPlanned);
+      if (!Number.isInteger(value) || value < 15 || value > settings.max_session_minutes)
+        return fail(c, 400, "planned", `Planned time must be between 15 and ${settings.max_session_minutes} minutes.`);
+      plannedMinutes = value;
+    }
+    const sessionId = crypto.randomUUID();
+    const orderId = crypto.randomUUID();
+    const now = nowIso();
+    const program = loyaltyProgram(settings);
+    let bookingId = null;
+    let loyaltyCustomerId = null;
+    if (tableId) {
+      const seated = await c.env.DB.prepare(`SELECT id, loyalty_customer_id FROM bookings
+          WHERE table_id = ? AND status = 'seated'
+          ORDER BY starts_at DESC LIMIT 1`).bind(tableId).first();
+      if (seated) {
+        bookingId = seated.id;
+        loyaltyCustomerId = seated.loyalty_customer_id;
+      }
+    }
+    const loyaltyCode = normalizeCard(body?.loyaltyCode);
+    if (loyaltyCode) {
+      if (!program.enabled)
+        return fail(c, 409, "loyalty_disabled", "Enable the loyalty program first.");
+      const card = await loadCustomerByCode(c.env.DB, loyaltyCode);
+      if (!card)
+        return fail(c, 404, "loyalty_card", "No loyalty card matches that code.");
+      if (card.status !== "active")
+        return fail(c, 409, "loyalty_blocked", "This loyalty card is blocked.");
+      loyaltyCustomerId = card.id;
+    }
+    const plannedEndAt = plannedMinutes ? new Date(new Date(now).getTime() + plannedMinutes * 60000).toISOString() : null;
+    const statements = [
+      c.env.DB.prepare(`INSERT INTO play_sessions
+           (id, booking_id, table_id, status, started_at, planned_end_at,
+            table_rate_minor, loyalty_customer_id, opened_by, created_at, updated_at)
+         VALUES (?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?)`).bind(sessionId, bookingId, tableId, now, plannedEndAt, 0, loyaltyCustomerId, staff.id, now, now),
+      await legacyInsert(c.env.DB, "orders", ["id", "session_id", "table_id", "kind", "status", "created_by", "created_at", "updated_at"], [orderId, sessionId, tableId, "session", "open", staff.id, now, now], {
+        table_label: table?.name ?? "",
+        staff_id: staff.id,
+        staff_name: staff.full_name
+      })
+    ];
+    for (const deviceId of deviceIds)
+      statements.push(c.env.DB.prepare(`INSERT INTO session_devices
+             (id, session_id, device_id, hourly_rate_minor, added_at, added_by)
+           SELECT ?, ?, ?, t.hourly_rate_minor, ?, ?
+             FROM devices d JOIN device_types t ON t.id = d.device_type_id
+            WHERE d.id = ?`).bind(crypto.randomUUID(), sessionId, deviceId, now, staff.id, deviceId));
+    try {
+      await c.env.DB.batch(statements);
+    } catch (error) {
+      if (/UNIQUE constraint/i.test(String(error)))
+        return fail(c, 409, "session_open", "This table or device is already in a live session.");
+      console.error("session start failed", error);
+      return fail(c, 500, "server", "The session could not be started. Please try again.");
+    }
+    await audit(c, "session.start", "play_sessions", sessionId, null, {
+      tableId,
+      bookingId,
+      deviceIds,
+      loyalty: loyaltyCustomerId ? { customerId: loyaltyCustomerId, cardCode: loyaltyCode || null } : null
+    });
+    return c.json({ session: { id: sessionId } }, 201);
+  });
+  app.get("/api/sessions/:id", async (c) => {
+    const id = c.req.param("id");
+    const row = await c.env.DB.prepare(`SELECT ps.*, ct.name AS table_name, s.full_name AS staff_name,
+              lc.card_code AS loyalty_card_code, lc.name AS loyalty_customer_name,
+              (SELECT GROUP_CONCAT(d.label, ' + ')
+                 FROM session_devices sd JOIN devices d ON d.id = sd.device_id
+                WHERE sd.session_id = ps.id) AS device_names
+         FROM play_sessions ps
+         LEFT JOIN cafe_tables ct ON ct.id = ps.table_id
+         LEFT JOIN loyalty_customers lc ON lc.id = ps.loyalty_customer_id
+         JOIN staff s ON s.id = ps.opened_by
+        WHERE ps.id = ?`).bind(id).first();
+    if (!row)
+      return fail(c, 404, "session", "Session not found.");
+    const order = await openOrder(c.env.DB, id);
+    const [devices, menu, settings, availableDevices, moveTables] = await Promise.all([
+      c.env.DB.prepare(`SELECT sd.id, sd.device_id, sd.hourly_rate_minor, sd.added_at,
+                d.label, t.code AS type_code
+           FROM session_devices sd
+           JOIN devices d ON d.id = sd.device_id
+           JOIN device_types t ON t.id = d.device_type_id
+          WHERE sd.session_id = ? AND sd.released_at IS NULL
+          ORDER BY sd.added_at`).bind(id).all(),
+      c.env.DB.prepare(`SELECT p.id, p.name, p.price_minor, c.name AS category
+           FROM products p JOIN product_categories c ON c.id = p.category_id
+          WHERE p.available = 1 AND p.deleted_at IS NULL
+          ORDER BY c.sort_order, p.sort_order, p.name`).all(),
+      getSettings(c.env.DB),
+      c.env.DB.prepare(`SELECT d.id, d.label, t.code AS type_code, t.hourly_rate_minor
+           FROM devices d
+           JOIN device_types t ON t.id = d.device_type_id
+          WHERE d.deleted_at IS NULL AND d.status = 'available'
+            AND d.id NOT IN (SELECT device_id FROM session_devices WHERE released_at IS NULL)
+          ORDER BY t.sort_order, d.label`).all(),
+      c.env.DB.prepare(`SELECT id, name FROM cafe_tables ct
+          WHERE ct.deleted_at IS NULL AND ct.active = 1
+            AND NOT EXISTS (
+              SELECT 1 FROM play_sessions ps
+               WHERE ps.table_id = ct.id AND ps.status = 'open'
+            )
+          ORDER BY ct.sort_order, ct.name`).all()
+    ]);
+    const itemRows = order ? await c.env.DB.prepare(`SELECT id, seq, name_snapshot, category_snapshot, qty, unit_price_minor,
+                  line_total_minor, status, void_reason, created_at
+             FROM order_items WHERE order_id = ? ORDER BY seq`).bind(order).all() : { results: [] };
+    const [paymentsResult, receiptRow] = await Promise.all([
+      c.env.DB.prepare(`SELECT p.id, p.amount_minor, p.direction, p.kind, p.method, p.reference,
+                p.created_at, st.full_name AS taken_by_name
+           FROM payments p JOIN staff st ON st.id = p.taken_by
+          WHERE p.session_id = ? AND p.voided_at IS NULL
+          ORDER BY p.created_at`).bind(id).all(),
+      c.env.DB.prepare(`SELECT id FROM receipts WHERE session_id = ? AND kind = 'session' LIMIT 1`).bind(id).first()
+    ]);
+    return c.json({
+      session: {
+        id: row.id,
+        tableId: row.table_id,
+        tableName: row.table_name ?? row.device_names ?? "جلسة",
+        status: row.status,
+        startedAt: row.started_at,
+        tableRateMinor: Number(row.table_rate_minor ?? 0),
+        plannedEndAt: row.planned_end_at,
+        endedAt: row.ended_at,
+        openedBy: row.staff_name,
+        billedMinutes: row.billed_minutes,
+        attention: row.status === "open" && settings ? sessionAttention(settings, { started_at: row.started_at, planned_end_at: row.planned_end_at }, new Date) : null
+      },
+      devices: (devices.results ?? []).map((device) => ({
+        id: device.id,
+        deviceId: device.device_id,
+        label: device.label,
+        typeCode: device.type_code,
+        hourlyRateMinor: device.hourly_rate_minor,
+        addedAt: device.added_at
+      })),
+      loyaltyCard: row.loyalty_customer_id ? {
+        customerId: row.loyalty_customer_id,
+        cardCode: row.loyalty_card_code ?? "",
+        customerName: row.loyalty_customer_name ?? ""
+      } : null,
+      items: (itemRows.results ?? []).map(itemView),
+      menu: (menu.results ?? []).map((product) => ({
+        id: product.id,
+        name: product.name,
+        priceMinor: product.price_minor,
+        category: product.category
+      })),
+      totals: {
+        itemsMinor: row.items_amount_minor,
+        timeMinor: row.time_amount_minor,
+        discountMinor: row.discount_minor,
+        taxMinor: row.tax_minor,
+        totalMinor: row.total_minor,
+        paidMinor: row.paid_minor,
+        balanceMinor: row.status === "open" ? Math.max(0, row.balance_minor) : row.balance_minor,
+        creditMinor: Math.max(0, row.paid_minor - row.total_minor)
+      },
+      currency: {
+        symbol: settings?.currency_symbol ?? "ل.س",
+        decimals: settings?.currency_decimals ?? 0
+      },
+      payments: (paymentsResult.results ?? []).map((payment) => ({
+        id: payment.id,
+        amountMinor: payment.amount_minor,
+        direction: payment.direction,
+        kind: payment.kind,
+        method: payment.method,
+        reference: payment.reference,
+        createdAt: payment.created_at,
+        takenBy: payment.taken_by_name
+      })),
+      receiptId: receiptRow?.id ?? null,
+      canVoid: canManage(c.get("staff")),
+      canAddCustom: canManage(c.get("staff")),
+      availableDevices: row.status === "open" ? (availableDevices.results ?? []).map((device) => ({
+        id: device.id,
+        label: device.label,
+        typeCode: device.type_code,
+        hourlyRateMinor: device.hourly_rate_minor
+      })) : [],
+      tables: row.status === "open" ? (moveTables.results ?? []).map((table) => ({ id: table.id, name: table.name })) : [],
+      canPay: row.status === "open",
+      billing: {
+        maxMinutes: settings?.max_session_minutes ?? 1440,
+        roundingMinutes: settings?.rounding_minutes ?? 1,
+        minimumChargeMinutes: settings?.minimum_charge_minutes ?? 0
+      },
+      wallet: {
+        name: settings?.ewallet_name ?? null,
+        address: settings?.ewallet_address ?? null,
+        hasQr: Boolean(settings?.ewallet_qr_r2_key)
+      }
+    });
+  });
+  app.post("/api/sessions/:id/items", async (c) => {
+    const staff = c.get("staff");
+    const sessionId = c.req.param("id");
+    const session = await c.env.DB.prepare(`SELECT id, status FROM play_sessions WHERE id = ?`).bind(sessionId).first();
+    if (!session)
+      return fail(c, 404, "session", "Session not found.");
+    if (session.status !== "open")
+      return fail(c, 409, "session_closed", "This session is closed.");
+    const orderId = await openOrder(c.env.DB, sessionId);
+    if (!orderId)
+      return fail(c, 409, "order", "This session has no open order.");
+    const body = await c.req.json().catch(() => null);
+    const qty = Number(body?.qty ?? 1);
+    if (!Number.isInteger(qty) || qty < 1 || qty > 99)
+      return fail(c, 400, "qty", "Quantity must be between 1 and 99.");
+    const note = typeof body?.note === "string" ? body.note.trim().slice(0, 200) : null;
+    let name = "";
+    let price = 0;
+    let category = null;
+    let productId = null;
+    if (typeof body?.productId === "string" && body.productId) {
+      const product = await c.env.DB.prepare(`SELECT p.id, p.name, p.price_minor, c.name AS category
+           FROM products p JOIN product_categories c ON c.id = p.category_id
+          WHERE p.id = ? AND p.available = 1 AND p.deleted_at IS NULL`).bind(body.productId).first();
+      if (!product)
+        return fail(c, 404, "product", "That menu item is not available.");
+      productId = product.id;
+      name = product.name;
+      price = product.price_minor;
+      category = product.category;
+    } else {
+      if (!canManage(staff))
+        return fail(c, 403, "role", "Only an admin can add a custom-priced item.");
+      name = typeof body?.name === "string" ? body.name.trim() : "";
+      price = Number(body?.unitPriceMinor);
+      if (name.length < 1 || name.length > 80)
+        return fail(c, 400, "name", "Enter the item name.");
+      if (!Number.isInteger(price) || price < 0 || price > 1e8)
+        return fail(c, 400, "price", "Enter a valid price.");
+      category = "Custom";
+    }
+    const id = crypto.randomUUID();
+    const now = nowIso();
+    await c.env.DB.prepare(`INSERT INTO order_items
+         (id, order_id, seq, product_id, name_snapshot, category_snapshot, qty,
+          unit_price_minor, line_discount_minor, line_total_minor, note,
+          status, added_by, created_at, updated_at)
+       SELECT ?, ?, COALESCE(MAX(seq), 0) + 1, ?, ?, ?, ?, ?, 0, ?, ?, 'active', ?, ?, ?
+         FROM order_items WHERE order_id = ?`).bind(id, orderId, productId, name, category, qty, price, price * qty, note, staff.id, now, now, orderId).run();
+    const itemsMinor = await recompute(c.env.DB, sessionId, orderId);
+    await audit(c, "item.add", "order_items", id, null, {
+      sessionId,
+      name,
+      qty,
+      unitPriceMinor: price
+    });
+    const row = await c.env.DB.prepare(`SELECT id, seq, name_snapshot, category_snapshot, qty, unit_price_minor,
+              line_total_minor, status, void_reason, created_at
+         FROM order_items WHERE id = ?`).bind(id).first();
+    return c.json({ item: row ? itemView(row) : null, totals: { itemsMinor } }, 201);
+  });
+  app.post("/api/order-items/:id/void", async (c) => {
+    const staff = c.get("staff");
+    if (!canManage(staff))
+      return fail(c, 403, "role", "Only an admin can void an item.");
+    const id = c.req.param("id");
+    const item = await c.env.DB.prepare(`SELECT oi.id, oi.status, oi.name_snapshot, oi.line_total_minor,
+              oi.order_id, o.session_id,
+              o.status AS order_status, ps.status AS session_status
+         FROM order_items oi
+         JOIN orders o ON o.id = oi.order_id
+         JOIN play_sessions ps ON ps.id = o.session_id
+        WHERE oi.id = ?`).bind(id).first();
+    if (!item)
+      return fail(c, 404, "item", "Item not found.");
+    if (item.status === "void")
+      return fail(c, 409, "void", "That item is already voided.");
+    if (item.order_status !== "open" || item.session_status !== "open")
+      return fail(c, 409, "closed", "This session is closed; use a refund instead.");
+    const body = await c.req.json().catch(() => null);
+    const reason = typeof body?.reason === "string" && body.reason.trim() ? body.reason.trim().slice(0, 200) : null;
+    const approval = await requireApproval(c, Number(item.line_total_minor ?? 0), body?.approvalSecret);
+    if (!approval.ok)
+      return approval.response;
+    const now = nowIso();
+    await c.env.DB.prepare(`UPDATE order_items SET status = 'void', voided_by = ?, voided_at = ?,
+         void_reason = ?, approval_by = ?, updated_at = ? WHERE id = ?`).bind(staff.id, now, reason, approval.approvedBy, now, id).run();
+    const itemsMinor = await recompute(c.env.DB, item.session_id, item.order_id);
+    await audit(c, "item.void", "order_items", id, { status: "active" }, {
+      status: "void",
+      reason,
+      name: item.name_snapshot,
+      amountMinor: item.line_total_minor,
+      approvedBy: approval.approvedBy
+    });
+    return c.json({ ok: true, totals: { itemsMinor } });
+  });
+  app.post("/api/sessions/:id/devices", async (c) => {
+    const staff = c.get("staff");
+    const session = await c.env.DB.prepare("SELECT id, status FROM play_sessions WHERE id = ?").bind(c.req.param("id")).first();
+    if (!session)
+      return fail(c, 404, "session", "Session not found.");
+    if (session.status !== "open")
+      return fail(c, 409, "closed", "This session is already closed.");
+    const body = await c.req.json().catch(() => null);
+    const deviceId = typeof body?.deviceId === "string" ? body.deviceId : "";
+    if (!deviceId)
+      return fail(c, 400, "device", "Pick a device.");
+    const device = await c.env.DB.prepare(`SELECT d.id, d.label, t.hourly_rate_minor
+         FROM devices d JOIN device_types t ON t.id = d.device_type_id
+        WHERE d.id = ? AND d.deleted_at IS NULL AND d.status = 'available'`).bind(deviceId).first();
+    if (!device)
+      return fail(c, 400, "device", "This device is not available.");
+    const live = await c.env.DB.prepare("SELECT 1 AS live FROM session_devices WHERE device_id = ? AND released_at IS NULL").bind(deviceId).first();
+    if (live)
+      return fail(c, 409, "device_live", "This device is already in a live session.");
+    const id = crypto.randomUUID();
+    const now = nowIso();
+    try {
+      await c.env.DB.prepare(`INSERT INTO session_devices
+           (id, session_id, device_id, hourly_rate_minor, added_at, added_by)
+         VALUES (?, ?, ?, ?, ?, ?)`).bind(id, session.id, device.id, device.hourly_rate_minor, now, staff.id).run();
+    } catch {
+      return fail(c, 409, "device_live", "This device is already in a live session.");
+    }
+    await audit(c, "session.device_add", "session_devices", id, null, {
+      sessionId: session.id,
+      deviceId: device.id,
+      label: device.label,
+      hourlyRateMinor: device.hourly_rate_minor
+    });
+    return c.json({
+      device: {
+        id,
+        deviceId: device.id,
+        label: device.label,
+        hourlyRateMinor: device.hourly_rate_minor,
+        addedAt: now
+      }
+    }, 201);
+  });
+  app.patch("/api/sessions/:id/table", async (c) => {
+    const session = await c.env.DB.prepare(`SELECT ps.id, ps.table_id, ps.status, ct.name AS table_name
+         FROM play_sessions ps LEFT JOIN cafe_tables ct ON ct.id = ps.table_id
+        WHERE ps.id = ?`).bind(c.req.param("id")).first();
+    if (!session)
+      return fail(c, 404, "session", "Session not found.");
+    if (session.status !== "open")
+      return fail(c, 409, "closed", "This session is already closed.");
+    const body = await c.req.json().catch(() => null);
+    const tableId = typeof body?.tableId === "string" ? body.tableId : "";
+    if (!tableId)
+      return fail(c, 400, "table", "Pick a table.");
+    if (tableId === session.table_id)
+      return fail(c, 400, "same_table", "The session is already on this table.");
+    const table = await c.env.DB.prepare(`SELECT id, name FROM cafe_tables
+        WHERE id = ? AND deleted_at IS NULL AND active = 1`).bind(tableId).first();
+    if (!table)
+      return fail(c, 404, "table", "Table not found or inactive.");
+    const live = await c.env.DB.prepare(`SELECT id FROM play_sessions WHERE table_id = ? AND status = 'open'`).bind(tableId).first();
+    if (live)
+      return fail(c, 409, "table_live", "That table already has a live session.");
+    const now = nowIso();
+    try {
+      await c.env.DB.batch([
+        c.env.DB.prepare("UPDATE play_sessions SET table_id = ?, updated_at = ? WHERE id = ?").bind(tableId, now, session.id),
+        c.env.DB.prepare(`UPDATE orders SET table_id = ?, updated_at = ?
+            WHERE session_id = ? AND status = 'open'`).bind(tableId, now, session.id)
+      ]);
+    } catch {
+      return fail(c, 409, "table_live", "That table already has a live session.");
+    }
+    await audit(c, "session.move", "play_sessions", session.id, { tableId: session.table_id }, {
+      tableId,
+      tableName: table.name
+    });
+    return c.json({ table });
+  });
+}
+
+// src/worker/stage3.ts
+async function loadSession(db, id) {
+  return db.prepare(`SELECT ps.id, ps.booking_id, ps.table_id, ps.loyalty_customer_id, ps.status,
+              ps.started_at, ps.ended_at,
+              ps.items_amount_minor, ps.discount_minor, ps.tax_minor,
+              ps.total_minor, ps.paid_minor, ps.balance_minor,
+              ps.opened_by, ct.name AS table_name, s.full_name AS opened_by_name
+         FROM play_sessions ps
+         LEFT JOIN cafe_tables ct ON ct.id = ps.table_id
+         JOIN staff s ON s.id = ps.opened_by
+        WHERE ps.id = ?`).bind(id).first();
+}
+async function listPayments(db, sessionId) {
+  const result = await db.prepare(`SELECT p.id, p.amount_minor, p.direction, p.kind, p.method, p.reference,
+              p.created_at, s.full_name AS taken_by_name
+         FROM payments p JOIN staff s ON s.id = p.taken_by
+        WHERE p.session_id = ? AND p.voided_at IS NULL
+        ORDER BY p.created_at`).bind(sessionId).all();
+  return (result.results ?? []).map((row) => ({
+    id: row.id,
+    amountMinor: row.amount_minor,
+    direction: row.direction,
+    kind: row.kind,
+    method: row.method,
+    reference: row.reference,
+    createdAt: row.created_at,
+    takenBy: row.taken_by_name
+  }));
+}
+function registerStage3(app) {
+  app.post("/api/sessions/:id/quote", async (c) => {
+    const session = await loadSession(c.env.DB, c.req.param("id"));
+    if (!session)
+      return fail(c, 404, "session", "Session not found.");
+    const settings = await getSettings(c.env.DB);
+    if (!settings)
+      return fail(c, 503, "settings", "Settings are missing.");
+    if (session.status !== "open")
+      return fail(c, 409, "closed", "This session is already closed.");
+    const body = await c.req.json().catch(() => null);
+    const mode = body?.mode === "manual" ? "manual" : "elapsed";
+    const minutes = Number(body?.minutes);
+    if (mode === "manual" && (!Number.isInteger(minutes) || minutes < 1 || minutes > settings.max_session_minutes))
+      return fail(c, 400, "minutes", `Enter between 1 and ${settings.max_session_minutes} minutes.`);
+    const quote = await quoteSession(c.env.DB, session.id, settings, mode, mode === "manual" ? minutes : undefined, nowIso());
+    if (!quote)
+      return fail(c, 404, "session", "Session not found.");
+    return c.json({
+      quote,
+      currency: { symbol: settings.currency_symbol, decimals: settings.currency_decimals },
+      payments: await listPayments(c.env.DB, session.id)
+    });
+  });
+  app.post("/api/sessions/:id/payments", async (c) => {
+    const staff = c.get("staff");
+    const session = await loadSession(c.env.DB, c.req.param("id"));
+    if (!session)
+      return fail(c, 404, "session", "Session not found.");
+    if (session.status !== "open")
+      return fail(c, 409, "session_closed", "The session is closed; settle it at close instead.");
+    const body = await c.req.json().catch(() => null);
+    const amountMinor = Number(body?.amountMinor);
+    const method = body?.method;
+    if (!Number.isInteger(amountMinor) || amountMinor <= 0 || amountMinor > 1e8)
+      return fail(c, 400, "amount", "Enter a valid amount.");
+    if (!isPaymentMethod(method))
+      return fail(c, 400, "method", "Pick a payment method.");
+    const reference = typeof body?.reference === "string" ? body.reference.trim().slice(0, 120) : null;
+    const paid = session.paid_minor + amountMinor;
+    const balance = Math.max(0, session.total_minor - paid);
+    const kind = balance === 0 ? "settle" : "part";
+    const id = crypto.randomUUID();
+    const now = nowIso();
+    await c.env.DB.batch([
+      c.env.DB.prepare(`INSERT INTO payments
+           (id, session_id, amount_minor, direction, kind, method, reference, taken_by, created_at)
+         VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?)`).bind(id, session.id, amountMinor, kind, method, reference, staff.id, now),
+      c.env.DB.prepare("UPDATE play_sessions SET paid_minor = ?, balance_minor = ?, updated_at = ? WHERE id = ?").bind(paid, balance, now, session.id),
+      c.env.DB.prepare(`UPDATE orders SET paid_minor = ?, updated_at = ?
+          WHERE session_id = ? AND status = 'open'`).bind(paid, now, session.id)
+    ]);
+    await audit(c, "payment.take", "payments", id, null, {
+      sessionId: session.id,
+      amountMinor,
+      method,
+      kind
+    });
+    return c.json({
+      payments: await listPayments(c.env.DB, session.id),
+      totals: { paidMinor: paid, balanceMinor: balance, creditMinor: Math.max(0, paid - session.total_minor) }
+    });
+  });
+  app.post("/api/sessions/:id/close", async (c) => {
+    const staff = c.get("staff");
+    const session = await loadSession(c.env.DB, c.req.param("id"));
+    if (!session)
+      return fail(c, 404, "session", "Session not found.");
+    const settings = await getSettings(c.env.DB);
+    if (!settings)
+      return fail(c, 503, "settings", "Settings are missing.");
+    if (session.status !== "open") {
+      const existing = await c.env.DB.prepare(`SELECT id FROM receipts WHERE session_id = ? AND kind = 'session' LIMIT 1`).bind(session.id).first();
+      return fail(c, 409, "closed", existing ? `Session already closed. Receipt ${existing.id}.` : "Session already closed.");
+    }
+    const body = await c.req.json().catch(() => null);
+    const mode = body?.mode === "manual" ? "manual" : "elapsed";
+    const minutes = Number(body?.minutes);
+    if (mode === "manual" && (!Number.isInteger(minutes) || minutes < 1 || minutes > settings.max_session_minutes))
+      return fail(c, 400, "minutes", `Enter between 1 and ${settings.max_session_minutes} minutes.`);
+    const endAt = nowIso();
+    const quote = await quoteSession(c.env.DB, session.id, settings, mode, mode === "manual" ? minutes : undefined, endAt);
+    if (!quote)
+      return fail(c, 404, "session", "Session not found.");
+    const typedCode = normalizeCard(body?.loyaltyCode);
+    const detachCard = !typedCode && body?.loyaltyDetach === true;
+    const usesSessionCard = !typedCode && !detachCard && Boolean(session.loyalty_customer_id);
+    let loyaltyCode = typedCode;
+    if (usesSessionCard) {
+      const carried = await c.env.DB.prepare("SELECT card_code FROM loyalty_customers WHERE id = ?").bind(session.loyalty_customer_id).first();
+      loyaltyCode = carried?.card_code ?? "";
+    }
+    const loyalty = await applyReward(c.env.DB, settings, {
+      code: loyaltyCode,
+      eligibleMinor: quote.totalMinor,
+      useReward: body?.loyaltyReward !== false
+    });
+    if (!loyalty.ok && !usesSessionCard)
+      return fail(c, 400, loyalty.error.code, loyalty.error.message);
+    const ticket = loyalty.ok ? loyalty.ticket : null;
+    const loyaltyDiscount = ticket?.discountMinor ?? 0;
+    const totalMinor = Math.max(0, quote.totalMinor - loyaltyDiscount);
+    const dueMinor = totalMinor - quote.paidMinor;
+    const program = loyaltyProgram(settings);
+    let stamp = null;
+    if (ticket && program.enabled) {
+      const stamped = await c.env.DB.prepare(`SELECT 1 AS n FROM loyalty_ledger
+          WHERE kind = 'stamp' AND (session_id = ? OR booking_id = ?)`).bind(session.id, session.booking_id).first();
+      if (!stamped) {
+        const plan = planStamp(program, ticket.stamps, ticket.rewardsAfter);
+        stamp = { plan, goal: program.stampGoal };
+      }
+    }
+    const finalCardId = detachCard ? null : ticket?.customerId ?? session.loyalty_customer_id;
+    let finalPayment = null;
+    let paid = quote.paidMinor;
+    const refundMinor = dueMinor < 0 ? -dueMinor : 0;
+    const approval = await requireApproval(c, refundMinor, body?.approvalSecret);
+    if (!approval.ok)
+      return approval.response;
+    if (refundMinor > 0) {
+      const previous = await c.env.DB.prepare(`SELECT method FROM payments
+          WHERE session_id = ? AND direction = 1 AND voided_at IS NULL
+          ORDER BY created_at DESC LIMIT 1`).bind(session.id).first();
+      const method = isPaymentMethod(body?.method) ? body.method : isPaymentMethod(previous?.method) ? previous.method : "cash";
+      paid = totalMinor;
+      finalPayment = {
+        id: crypto.randomUUID(),
+        amountMinor: refundMinor,
+        direction: -1,
+        kind: "refund",
+        method,
+        reference: typeof body?.reference === "string" ? body.reference.trim().slice(0, 120) : null,
+        createdAt: endAt,
+        takenBy: staff.full_name
+      };
+    } else if (body && body.amountMinor != null) {
+      const amountMinor = Number(body.amountMinor);
+      if (!Number.isInteger(amountMinor) || amountMinor <= 0 || amountMinor > 1e8)
+        return fail(c, 400, "amount", "Enter a valid amount.");
+      if (!isPaymentMethod(body.method))
+        return fail(c, 400, "method", "Pick a payment method.");
+      if (amountMinor > dueMinor)
+        return fail(c, 400, "amount", "The collected amount is larger than the remaining balance.");
+      paid += amountMinor;
+      finalPayment = {
+        id: crypto.randomUUID(),
+        amountMinor,
+        direction: 1,
+        kind: "settle",
+        method: body.method,
+        reference: typeof body.reference === "string" ? body.reference.trim().slice(0, 120) : null,
+        createdAt: endAt,
+        takenBy: staff.full_name
+      };
+    }
+    const balance = totalMinor - paid;
+    const [itemsResult, existingPayments] = await Promise.all([
+      c.env.DB.prepare(`SELECT oi.seq, oi.name_snapshot, oi.qty, oi.unit_price_minor, oi.line_total_minor
+           FROM order_items oi JOIN orders o ON o.id = oi.order_id
+          WHERE o.session_id = ? AND oi.status = 'active' ORDER BY oi.seq`).bind(session.id).all(),
+      listPayments(c.env.DB, session.id)
+    ]);
+    const items = (itemsResult.results ?? []).map((item) => ({
+      seq: item.seq,
+      name: item.name_snapshot,
+      qty: item.qty,
+      unitPriceMinor: item.unit_price_minor,
+      lineTotalMinor: item.line_total_minor
+    }));
+    const payments = finalPayment ? [...existingPayments, finalPayment] : existingPayments;
+    const seq = await nextReceiptNumber(c.env.DB, settings, new Date(endAt));
+    const receiptId = crypto.randomUUID();
+    const payload = {
+      cafeName: settings.cafe_name,
+      currency: settings.currency,
+      symbol: settings.currency_symbol,
+      decimals: settings.currency_decimals,
+      number: seq.number,
+      issuedAt: endAt,
+      tableName: session.table_name ?? (quote.devices.map((device) => device.label).join(" + ") || "جلسة"),
+      openedAt: session.started_at,
+      closedAt: endAt,
+      openedBy: session.opened_by_name,
+      closedBy: staff.full_name,
+      devices: quote.devices.map((device) => ({
+        label: device.label,
+        typeCode: device.typeCode,
+        minutes: device.minutes,
+        rateMinor: device.rateMinor,
+        amountMinor: device.amountMinor
+      })),
+      tableTime: quote.table ? {
+        label: quote.table.label,
+        minutes: quote.table.minutes,
+        rateMinor: quote.table.rateMinor,
+        amountMinor: quote.table.amountMinor
+      } : null,
+      items,
+      totals: {
+        timeMinor: quote.timeMinor,
+        itemsMinor: quote.itemsMinor,
+        discountMinor: quote.discountMinor,
+        loyaltyDiscountMinor: loyaltyDiscount,
+        taxMinor: quote.taxMinor,
+        totalMinor
+      },
+      loyalty: ticket ? {
+        cardCode: ticket.cardCode,
+        customerName: ticket.customerName,
+        rewardUsed: ticket.rewardUsed,
+        discountMinor: ticket.discountMinor,
+        stamps: stamp?.plan.stampsAfter ?? ticket.stamps,
+        goal: ticket.goal,
+        rewardsAfter: stamp?.plan.rewardsAfter ?? ticket.rewardsAfter,
+        stampAdded: stamp ? 1 : 0
+      } : null,
+      payments,
+      paidMinor: paid,
+      balanceMinor: balance,
+      refundMinor,
+      ewalletAddress: settings.ewallet_address,
+      receiptFooter: settings.receipt_footer
+    };
+    const statements = [
+      c.env.DB.prepare(`UPDATE play_sessions SET status = 'closed', ended_at = ?, billed_minutes = ?,
+           time_amount_minor = ?, total_minor = ?, paid_minor = ?, balance_minor = ?,
+           loyalty_customer_id = ?, closed_by = ?, updated_at = ?
+         WHERE id = ?`).bind(endAt, quote.billedMinutes, quote.timeMinor, totalMinor, paid, balance, finalCardId, staff.id, endAt, session.id),
+      c.env.DB.prepare(`UPDATE orders SET status = 'settled', settled_at = ?, total_minor = ?,
+           paid_minor = ?, updated_at = ?
+         WHERE session_id = ? AND status = 'open'`).bind(endAt, totalMinor, paid, endAt, session.id),
+      c.env.DB.prepare(`INSERT INTO receipts
+           (id, kind, number, seq_date, seq_no, session_id, subtotal_minor,
+            item_discount_minor, order_discount_minor, tax_minor, total_minor,
+            paid_minor, refund_minor, currency, payload_json, issued_by, issued_at,
+            loyalty_customer_id, loyalty_discount_minor, loyalty_reward_used)
+         VALUES (?, 'session', ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).bind(receiptId, seq.number, seq.seqDate, seq.seqNo, session.id, quote.itemsMinor, quote.discountMinor, quote.taxMinor, totalMinor, paid, refundMinor, settings.currency, JSON.stringify(payload), staff.id, endAt, ticket?.customerId ?? null, loyaltyDiscount, ticket?.rewardUsed ?? 0)
+    ];
+    for (const device of quote.devices)
+      statements.push(c.env.DB.prepare(`UPDATE session_devices SET minutes_billed = ?, amount_minor = ?,
+             released_at = ? WHERE id = ?`).bind(device.minutes, device.amountMinor, endAt, device.id));
+    if (ticket)
+      statements.push(...loyaltyStatements(c.env.DB, ticket, receiptId, endAt, { sessionId: session.id }));
+    if (ticket && stamp)
+      statements.push(...stampStatements(c.env.DB, {
+        customerId: ticket.customerId,
+        plan: stamp.plan,
+        sessionId: session.id,
+        goal: stamp.goal,
+        at: endAt,
+        note: `Stamp from session ${session.table_name ?? "walk-in"}`
+      }));
+    if (finalPayment)
+      statements.push(c.env.DB.prepare(`INSERT INTO payments
+             (id, session_id, amount_minor, direction, kind, method, reference, taken_by,
+              approved_by, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).bind(finalPayment.id, session.id, finalPayment.amountMinor, finalPayment.direction, finalPayment.kind, finalPayment.method, finalPayment.reference, staff.id, approval.approvedBy, endAt));
+    try {
+      await c.env.DB.batch(statements);
+    } catch (error) {
+      console.error("close failed", error);
+      return fail(c, 409, "close", "Could not close the session. Please retry.");
+    }
+    await audit(c, "session.close", "play_sessions", session.id, null, {
+      mode,
+      minutes: mode === "manual" ? minutes : quote.billedMinutes,
+      timeMinor: quote.timeMinor,
+      itemsMinor: quote.itemsMinor,
+      totalMinor,
+      paidMinor: paid,
+      balanceMinor: balance,
+      refundMinor,
+      approvedBy: approval.approvedBy,
+      receiptId,
+      loyalty: ticket ? {
+        cardCode: ticket.cardCode,
+        rewardUsed: ticket.rewardUsed,
+        discountMinor: ticket.discountMinor,
+        stamps: ticket.stamps,
+        rewardsAfter: ticket.rewardsAfter,
+        stamp: stamp ? {
+          stamps: stamp.plan.stampsAfter,
+          rewardsAfter: stamp.plan.rewardsAfter,
+          completed: stamp.plan.completed
+        } : null
+      } : null
+    });
+    return c.json({
+      receiptId,
+      receiptNumber: seq.number,
+      totals: { totalMinor, paidMinor: paid, balanceMinor: balance }
+    });
+  });
+  app.get("/api/receipts", async (c) => {
+    const settings = await getSettings(c.env.DB);
+    if (!settings)
+      return fail(c, 503, "settings", "Settings are missing.");
+    const date = c.req.query("date") ?? "";
+    const number = (c.req.query("number") ?? "").trim();
+    const table = (c.req.query("table") ?? "").trim();
+    const amount = c.req.query("amount") ?? "";
+    const where = [];
+    const binds = [];
+    if (date) {
+      if (!isDate(date))
+        return fail(c, 400, "date", "Use a YYYY-MM-DD date.");
+      where.push("r.seq_date = ?");
+      binds.push(date);
+    }
+    if (number) {
+      where.push("UPPER(r.number) LIKE ?");
+      binds.push(`%${number.toUpperCase()}%`);
+    }
+    if (table) {
+      where.push("(ct.name LIKE ? OR ps.table_id = ? OR o.table_id = ?)");
+      binds.push(`%${table}%`, table, table);
+    }
+    if (amount) {
+      const value = Number(amount);
+      if (!Number.isInteger(value) || value < 0)
+        return fail(c, 400, "amount", "Enter the total as an integer minor amount.");
+      where.push("r.total_minor = ?");
+      binds.push(value);
+    }
+    const rows = await c.env.DB.prepare(`SELECT r.id, r.number, r.kind, r.issued_at, r.seq_date, r.total_minor,
+              r.paid_minor, r.refund_minor, r.currency, r.reprint_count,
+              r.last_reprint_at, r.voided_at,
+              ct.name AS table_name, s.full_name AS issued_by_name, o.kind AS order_kind,
+              (SELECT GROUP_CONCAT(d.label, ' + ')
+                 FROM session_devices sd JOIN devices d ON d.id = sd.device_id
+                WHERE sd.session_id = ps.id) AS device_names
+         FROM receipts r
+         LEFT JOIN play_sessions ps ON ps.id = r.session_id
+         LEFT JOIN orders o ON o.id = r.order_id
+         LEFT JOIN cafe_tables ct ON ct.id = COALESCE(ps.table_id, o.table_id)
+         JOIN staff s ON s.id = r.issued_by
+         ${where.length ? `WHERE ${where.join(" AND ")}` : ""}
+        ORDER BY r.issued_at DESC, r.seq_no DESC
+        LIMIT 100`).bind(...binds).all();
+    return c.json({
+      receipts: (rows.results ?? []).map((row) => ({
+        id: row.id,
+        number: row.number,
+        kind: row.kind,
+        issuedAt: row.issued_at,
+        date: row.seq_date,
+        tableName: row.table_name ?? row.device_names,
+        orderKind: row.order_kind,
+        totalMinor: row.total_minor,
+        paidMinor: row.paid_minor,
+        refundMinor: row.refund_minor,
+        currency: row.currency,
+        issuedBy: row.issued_by_name,
+        reprintCount: Number(row.reprint_count ?? 0),
+        lastReprintAt: row.last_reprint_at,
+        voidedAt: row.voided_at
+      })),
+      currency: { symbol: settings.currency_symbol, decimals: settings.currency_decimals },
+      today: localDate(settings)
+    });
+  });
+  app.post("/api/receipts/:id/reprint", async (c) => {
+    const id = c.req.param("id");
+    const row = await c.env.DB.prepare("SELECT id, number, reprint_count, voided_at FROM receipts WHERE id = ?").bind(id).first();
+    if (!row)
+      return fail(c, 404, "receipt", "Receipt not found.");
+    if (row.voided_at)
+      return fail(c, 409, "receipt_void", "This receipt is void; it cannot be reprinted.");
+    const now = nowIso();
+    await c.env.DB.prepare("UPDATE receipts SET reprint_count = reprint_count + 1, last_reprint_at = ? WHERE id = ?").bind(now, id).run();
+    const reprintCount = Number(row.reprint_count ?? 0) + 1;
+    await audit(c, "receipt.reprint", "receipts", id, { reprintCount: row.reprint_count }, {
+      reprintCount
+    });
+    return c.json({ reprintCount, reprintedAt: now });
+  });
+  app.get("/api/receipts/:id", async (c) => {
+    const row = await c.env.DB.prepare(`SELECT id, number, issued_at, payload_json, reprint_count, voided_at
+         FROM receipts WHERE id = ?`).bind(c.req.param("id")).first();
+    if (!row)
+      return fail(c, 404, "receipt", "Receipt not found.");
+    let payload = null;
+    try {
+      payload = JSON.parse(row.payload_json);
+    } catch {
+      payload = null;
+    }
+    return c.json({
+      receipt: {
+        id: row.id,
+        number: row.number,
+        issuedAt: row.issued_at,
+        voidedAt: row.voided_at,
+        reprintCount: row.reprint_count,
+        payload
+      }
+    });
+  });
+}
+
+// src/worker/staffAdmin.ts
+var EMAIL_RE = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
+var USERNAME_RE = /^[a-z0-9][a-z0-9._-]{2,31}$/;
+var PIN_RE = /^\d{4,8}$/;
+var PHONE_RE = /^[+\d\s()-]{3,30}$/;
+var STATUSES = ["active", "suspended", "archived"];
+var isOwner = (staff) => staff.role === "superadmin";
+var staffSelect = `
+  SELECT s.id, s.full_name, s.role, s.login_kind, s.email, s.username,
+         s.password_hash, s.pin_hash, s.phone, s.status, s.failed_attempts,
+         s.locked_until, s.last_login_at, s.created_at,
+         (SELECT COUNT(*) FROM staff_sessions ss
+           WHERE ss.staff_id = s.id AND ss.revoked_at IS NULL AND ss.expires_at > ?) AS live_sessions
+    FROM staff s`;
+var staffView = (row, now) => ({
+  id: row.id,
+  fullName: row.full_name,
+  role: row.role,
+  loginKind: row.login_kind,
+  email: row.email,
+  username: row.username,
+  phone: row.phone,
+  status: row.status,
+  lastLoginAt: row.last_login_at,
+  locked: Boolean(row.locked_until && row.locked_until > now),
+  liveSessions: Number(row.live_sessions ?? 0),
+  createdAt: row.created_at
+});
+var summary = (row) => ({
+  fullName: row.full_name,
+  role: row.role,
+  loginKind: row.login_kind,
+  email: row.email,
+  username: row.username,
+  phone: row.phone,
+  status: row.status
+});
+async function loadStaff(db, id, now) {
+  const row = await db.prepare(`${staffSelect} WHERE s.id = ? AND s.deleted_at IS NULL`).bind(now, id).first();
+  return row ? staffView(row, now) : null;
+}
+async function taken(db, column, value, excludeId) {
+  const row = await db.prepare(`SELECT id FROM staff WHERE ${column} = ? AND deleted_at IS NULL
+        ${excludeId ? "AND id <> ?" : ""}`).bind(...excludeId ? [value, excludeId] : [value]).first();
+  return Boolean(row);
+}
+function registerStaffAdmin(app) {
+  app.get("/api/admin/staff", async (c) => {
+    if (!canManage(c.get("staff")))
+      return fail(c, 403, "role", "Only an admin can see staff.");
+    const now = nowIso();
+    const rows = await c.env.DB.prepare(`${staffSelect}
+        WHERE s.deleted_at IS NULL
+        ORDER BY CASE s.role WHEN 'superadmin' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END,
+                 s.full_name COLLATE NOCASE`).bind(now).all();
+    return c.json({ staff: (rows.results ?? []).map((row) => staffView(row, now)) });
+  });
+  app.post("/api/admin/staff", async (c) => {
+    const actor = c.get("staff");
+    if (!canManage(actor))
+      return fail(c, 403, "role", "Only an admin can add staff.");
+    const body = await c.req.json().catch(() => null);
+    if (!body)
+      return fail(c, 400, "body", "Send the staff details.");
+    const role = body.role === "admin" ? "admin" : body.role === "employee" ? "employee" : null;
+    if (!role)
+      return fail(c, 400, "role", "Choose admin or employee.");
+    if (role === "admin" && !isOwner(actor))
+      return fail(c, 403, "role", "Only the owner can add an admin.");
+    const fullName = typeof body.fullName === "string" ? body.fullName.trim() : "";
+    const phone = typeof body.phone === "string" ? body.phone.trim() : "";
+    if (fullName.length < 2 || fullName.length > 80)
+      return fail(c, 400, "name", "Enter the staff name.");
+    if (phone && (phone.length > 30 || !PHONE_RE.test(phone)))
+      return fail(c, 400, "phone", "Enter a valid phone number.");
+    let loginKind = "email";
+    let email = null;
+    let username = null;
+    let passwordHash = null;
+    let pinHash = null;
+    if (role === "admin") {
+      const candidate = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+      const password = typeof body.password === "string" ? body.password : "";
+      if (!EMAIL_RE.test(candidate) || candidate.length > 160)
+        return fail(c, 400, "email", "Enter a valid e-mail address for the admin.");
+      if (password.length < 8 || password.length > 200)
+        return fail(c, 400, "password", "Use at least 8 characters.");
+      if (await taken(c.env.DB, "email", candidate, null))
+        return fail(c, 409, "email_taken", "That e-mail is already used by another account.");
+      email = candidate;
+      passwordHash = await hashSecret(password);
+    } else {
+      loginKind = "username";
+      const candidate = typeof body.username === "string" ? body.username.trim().toLowerCase() : "";
+      const pin = typeof body.pin === "string" ? body.pin : "";
+      if (!USERNAME_RE.test(candidate))
+        return fail(c, 400, "username", "Use 3 to 32 lowercase letters, digits, dot, dash or underscore.");
+      if (!PIN_RE.test(pin))
+        return fail(c, 400, "pin", "The PIN is 4 to 8 digits.");
+      if (await taken(c.env.DB, "username", candidate, null))
+        return fail(c, 409, "username_taken", "That username is already used by another account.");
+      username = candidate;
+      pinHash = await hashSecret(pin);
+    }
+    const id = crypto.randomUUID();
+    const now = nowIso();
+    try {
+      await c.env.DB.prepare(`INSERT INTO staff
+           (id, full_name, role, login_kind, email, username, password_hash, pin_hash,
+            phone, status, created_by, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)`).bind(id, fullName, role, loginKind, email, username, passwordHash, pinHash, phone || null, actor.id, now, now).run();
+    } catch {
+      return fail(c, 409, "taken", "That e-mail or username is already used.");
+    }
+    await audit(c, "staff.create", "staff", id, null, {
+      fullName,
+      role,
+      loginKind,
+      email,
+      username,
+      phone: phone || null,
+      status: "active"
+    });
+    return c.json({ staff: await loadStaff(c.env.DB, id, now) }, 201);
+  });
+  app.patch("/api/admin/staff/:id", async (c) => {
+    const actor = c.get("staff");
+    if (!canManage(actor))
+      return fail(c, 403, "role", "Only an admin can change staff.");
+    const id = c.req.param("id");
+    const target = await c.env.DB.prepare("SELECT * FROM staff WHERE id = ? AND deleted_at IS NULL").bind(id).first();
+    if (!target)
+      return fail(c, 404, "staff", "Staff member not found.");
+    if (target.role === "superadmin")
+      return fail(c, 409, "owner_locked", "The owner account cannot be changed from here.");
+    if (target.id === actor.id)
+      return fail(c, 409, "self_edit", "Your own account cannot be changed from here.");
+    if (!isOwner(actor) && target.role !== "employee")
+      return fail(c, 403, "role", "An admin cannot change another admin.");
+    const body = await c.req.json().catch(() => null);
+    if (!body)
+      return fail(c, 400, "body", "Send the changes.");
+    const now = nowIso();
+    const fullName = body.fullName === undefined ? target.full_name : String(body.fullName).trim();
+    if (fullName.length < 2 || fullName.length > 80)
+      return fail(c, 400, "name", "Enter the staff name.");
+    const role = body.role === undefined ? target.role : body.role;
+    if (role !== "admin" && role !== "employee")
+      return fail(c, 400, "role", "Choose admin or employee.");
+    if (!isOwner(actor) && role !== "employee")
+      return fail(c, 403, "role", "An admin cannot grant admin access.");
+    const status = body.status === undefined ? target.status : body.status;
+    if (!STATUSES.includes(status))
+      return fail(c, 400, "status", "Choose active, suspended or archived.");
+    const phone = body.phone === undefined ? target.phone ?? "" : String(body.phone).trim();
+    if (phone && (phone.length > 30 || !PHONE_RE.test(phone)))
+      return fail(c, 400, "phone", "Enter a valid phone number.");
+    const kindChanged = target.login_kind !== (role === "admin" ? "email" : "username");
+    const password = typeof body.password === "string" && body.password ? body.password : null;
+    const pin = typeof body.pin === "string" && body.pin ? body.pin : null;
+    const sets = ["full_name = ?", "role = ?", "login_kind = ?", "phone = ?", "status = ?"];
+    const values = [
+      fullName,
+      role,
+      role === "admin" ? "email" : "username",
+      phone || null,
+      status
+    ];
+    let lockCleared = false;
+    let secretReset = false;
+    if (role === "admin") {
+      const email = body.email === undefined ? target.login_kind === "email" ? target.email ?? "" : "" : String(body.email).trim().toLowerCase();
+      if (!EMAIL_RE.test(email) || email.length > 160)
+        return fail(c, 400, "email", "Enter a valid e-mail address for the admin.");
+      if (await taken(c.env.DB, "email", email, id))
+        return fail(c, 409, "email_taken", "That e-mail is already used by another account.");
+      if (!password && (kindChanged || !target.password_hash))
+        return fail(c, 400, "password", "Set a password when moving this account to an admin login.");
+      sets.push("email = ?", "username = NULL", "pin_hash = NULL");
+      values.push(email);
+      if (password) {
+        if (password.length < 8 || password.length > 200)
+          return fail(c, 400, "password", "Use at least 8 characters.");
+        sets.push("password_hash = ?");
+        values.push(await hashSecret(password));
+        secretReset = true;
+      }
+    } else {
+      const username = body.username === undefined ? target.login_kind === "username" ? target.username ?? "" : "" : String(body.username).trim().toLowerCase();
+      if (!USERNAME_RE.test(username))
+        return fail(c, 400, "username", "Use 3 to 32 lowercase letters, digits, dot, dash or underscore.");
+      if (await taken(c.env.DB, "username", username, id))
+        return fail(c, 409, "username_taken", "That username is already used by another account.");
+      if (!pin && (kindChanged || !target.pin_hash))
+        return fail(c, 400, "pin", "Set a PIN when moving this account to an employee login.");
+      sets.push("username = ?", "email = NULL", "password_hash = NULL");
+      values.push(username);
+      if (pin) {
+        if (!PIN_RE.test(pin))
+          return fail(c, 400, "pin", "The PIN is 4 to 8 digits.");
+        sets.push("pin_hash = ?");
+        values.push(await hashSecret(pin));
+        secretReset = true;
+      }
+    }
+    if (secretReset || status === "active") {
+      sets.push("failed_attempts = 0", "locked_until = NULL");
+      lockCleared = true;
+    }
+    sets.push("updated_at = ?");
+    values.push(now, id);
+    const revokeSessions = status !== "active" || kindChanged || secretReset;
+    const statements = [
+      c.env.DB.prepare(`UPDATE staff SET ${sets.join(", ")} WHERE id = ?`).bind(...values)
+    ];
+    if (revokeSessions)
+      statements.push(c.env.DB.prepare("UPDATE staff_sessions SET revoked_at = ? WHERE staff_id = ? AND revoked_at IS NULL").bind(now, id));
+    try {
+      await c.env.DB.batch(statements);
+    } catch {
+      return fail(c, 409, "staff_update", "Could not save the account. Check the login details.");
+    }
+    await audit(c, secretReset ? "staff.reset" : "staff.update", "staff", id, summary(target), {
+      fullName,
+      role,
+      loginKind: role === "admin" ? "email" : "username",
+      email: role === "admin" ? body.email === undefined ? target.email : body.email : null,
+      username: role === "employee" ? body.username === undefined ? target.username : body.username : null,
+      phone: phone || null,
+      status,
+      secretReset,
+      lockCleared,
+      sessionsRevoked: revokeSessions
+    });
+    return c.json({ staff: await loadStaff(c.env.DB, id, now) });
+  });
+}
+
+// src/worker/menu.ts
+var MAX_PRICE_MINOR = 1e8;
+var productView = (row) => ({
+  id: row.id,
+  name: row.name,
+  priceMinor: row.price_minor,
+  available: Boolean(row.available),
+  categoryId: row.category_id
+});
+function registerMenu(app) {
+  app.get("/api/admin/menu", async (c) => {
+    if (!canManage(c.get("staff")))
+      return fail(c, 403, "role", "Only an admin can manage the menu.");
+    const [settings, categories, products] = await Promise.all([
+      getSettings(c.env.DB),
+      c.env.DB.prepare("SELECT id, name, name_en, kind, active, sort_order FROM product_categories ORDER BY sort_order, name").all(),
+      c.env.DB.prepare(`SELECT id, category_id, name, price_minor, available, sort_order
+           FROM products
+          WHERE deleted_at IS NULL
+          ORDER BY sort_order, name COLLATE NOCASE`).all()
+    ]);
+    const byCategory = new Map;
+    for (const product of products.results ?? []) {
+      const list = byCategory.get(product.category_id) ?? [];
+      list.push(productView(product));
+      byCategory.set(product.category_id, list);
+    }
+    return c.json({
+      categories: (categories.results ?? []).map((category) => ({
+        id: category.id,
+        name: category.name,
+        nameEn: category.name_en,
+        kind: category.kind,
+        active: Boolean(category.active),
+        products: byCategory.get(category.id) ?? []
+      })),
+      currency: {
+        symbol: settings?.currency_symbol ?? "ل.س",
+        decimals: settings?.currency_decimals ?? 0
+      }
+    });
+  });
+  app.post("/api/admin/products", async (c) => {
+    if (!canManage(c.get("staff")))
+      return fail(c, 403, "role", "Only an admin can add menu items.");
+    const body = await c.req.json().catch(() => null);
+    if (!body)
+      return fail(c, 400, "body", "Send the product details.");
+    const name = typeof body.name === "string" ? body.name.trim() : "";
+    const categoryId = typeof body.categoryId === "string" ? body.categoryId : "";
+    const priceMinor = Number(body.priceMinor);
+    const available = body.available === undefined ? 1 : body.available ? 1 : 0;
+    if (name.length < 1 || name.length > 80)
+      return fail(c, 400, "name", "Enter the item name.");
+    if (!Number.isInteger(priceMinor) || priceMinor < 0 || priceMinor > MAX_PRICE_MINOR)
+      return fail(c, 400, "price", "Enter a valid price.");
+    const category = await c.env.DB.prepare("SELECT id FROM product_categories WHERE id = ?").bind(categoryId).first();
+    if (!category)
+      return fail(c, 404, "category", "Category not found.");
+    const id = crypto.randomUUID();
+    const now = nowIso();
+    await c.env.DB.prepare(`INSERT INTO products
+         (id, category_id, name, price_minor, available, taxable, sort_order, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, 1,
+         (SELECT COALESCE(MAX(sort_order), 0) + 1 FROM products WHERE category_id = ?), ?, ?)`).bind(id, categoryId, name, priceMinor, available, categoryId, now, now).run();
+    await audit(c, "product.create", "products", id, null, {
+      name,
+      categoryId,
+      priceMinor,
+      available: Boolean(available)
+    });
+    const row = await c.env.DB.prepare("SELECT id, category_id, name, price_minor, available, sort_order FROM products WHERE id = ?").bind(id).first();
+    return c.json({ product: row ? productView(row) : null }, 201);
+  });
+  app.patch("/api/admin/products/:id", async (c) => {
+    if (!canManage(c.get("staff")))
+      return fail(c, 403, "role", "Only an admin can edit menu items.");
+    const id = c.req.param("id");
+    const before = await c.env.DB.prepare("SELECT id, category_id, name, price_minor, available, sort_order FROM products WHERE id = ? AND deleted_at IS NULL").bind(id).first();
+    if (!before)
+      return fail(c, 404, "product", "Menu item not found.");
+    const body = await c.req.json().catch(() => null);
+    if (!body)
+      return fail(c, 400, "body", "Send the changes.");
+    const name = body.name === undefined ? before.name : String(body.name).trim();
+    const categoryId = body.categoryId === undefined ? before.category_id : String(body.categoryId);
+    const priceMinor = body.priceMinor === undefined ? before.price_minor : Number(body.priceMinor);
+    const available = body.available === undefined ? before.available : body.available ? 1 : 0;
+    if (name.length < 1 || name.length > 80)
+      return fail(c, 400, "name", "Enter the item name.");
+    if (!Number.isInteger(priceMinor) || priceMinor < 0 || priceMinor > MAX_PRICE_MINOR)
+      return fail(c, 400, "price", "Enter a valid price.");
+    if (categoryId !== before.category_id) {
+      const category = await c.env.DB.prepare("SELECT id FROM product_categories WHERE id = ?").bind(categoryId).first();
+      if (!category)
+        return fail(c, 404, "category", "Category not found.");
+    }
+    await c.env.DB.prepare(`UPDATE products
+          SET name = ?, category_id = ?, price_minor = ?, available = ?, updated_at = ?
+        WHERE id = ?`).bind(name, categoryId, priceMinor, available, nowIso(), id).run();
+    await audit(c, "product.update", "products", id, productView(before), {
+      name,
+      categoryId,
+      priceMinor,
+      available: Boolean(available)
+    });
+    const row = await c.env.DB.prepare("SELECT id, category_id, name, price_minor, available, sort_order FROM products WHERE id = ?").bind(id).first();
+    return c.json({ product: row ? productView(row) : null });
+  });
+  app.delete("/api/admin/products/:id", async (c) => {
+    if (!canManage(c.get("staff")))
+      return fail(c, 403, "role", "Only an admin can remove menu items.");
+    const id = c.req.param("id");
+    const before = await c.env.DB.prepare("SELECT id, category_id, name, price_minor, available, sort_order FROM products WHERE id = ? AND deleted_at IS NULL").bind(id).first();
+    if (!before)
+      return fail(c, 404, "product", "Menu item not found.");
+    const now = nowIso();
+    await c.env.DB.prepare("UPDATE products SET deleted_at = ?, available = 0, updated_at = ? WHERE id = ?").bind(now, now, id).run();
+    await audit(c, "product.delete", "products", id, productView(before), null);
+    return c.json({ removed: true });
+  });
+}
+
+// src/worker/coupons.ts
+var SCOPES = ["order", "items", "all"];
+var TARGET_TYPES = ["product", "category"];
+var CODE_RE = /^[A-Z0-9_-]{3,24}$/;
+var MAX_MINOR2 = 1e8;
+var isDate2 = (value) => /^\d{4}-\d{2}-\d{2}$/.test(value) && !Number.isNaN(Date.parse(`${value}T00:00:00Z`));
+var trunc = (value, max) => {
+  if (typeof value !== "string")
+    return "";
+  return value.trim().slice(0, max);
+};
+var loadCouponByCode = (db, code) => db.prepare("SELECT * FROM coupons WHERE code = ? AND deleted_at IS NULL").bind(code.trim().toUpperCase()).first();
+async function evaluateOrderCoupon(db, coupon, orderId, today, options = {}) {
+  if (!coupon.active)
+    return { ok: false, error: { code: "coupon_inactive", message: "This coupon is not active." } };
+  if (coupon.valid_from && coupon.valid_from > today)
+    return {
+      ok: false,
+      error: { code: "coupon_scheduled", message: "This coupon is not valid yet." }
+    };
+  if (coupon.valid_to && coupon.valid_to < today)
+    return { ok: false, error: { code: "coupon_expired", message: "This coupon has expired." } };
+  if (!options.alreadyApplied && coupon.max_uses !== null && coupon.used_count >= coupon.max_uses)
+    return {
+      ok: false,
+      error: { code: "coupon_used_up", message: "This coupon has reached its usage limit." }
+    };
+  if (coupon.scope === "devices")
+    return {
+      ok: false,
+      error: {
+        code: "coupon_scope",
+        message: "This coupon discounts device time, not café items."
+      }
+    };
+  const [linesResult, targetsResult] = await Promise.all([
+    db.prepare(`SELECT oi.id, oi.product_id, oi.name_snapshot, oi.qty, oi.line_total_minor,
+                p.category_id
+           FROM order_items oi
+           LEFT JOIN products p ON p.id = oi.product_id
+          WHERE oi.order_id = ? AND oi.status = 'active'
+          ORDER BY oi.seq`).bind(orderId).all(),
+    db.prepare("SELECT target_type, target_id FROM coupon_targets WHERE coupon_id = ?").bind(coupon.id).all()
+  ]);
+  const lines = linesResult.results ?? [];
+  if (!lines.length)
+    return { ok: false, error: { code: "order_empty", message: "Add an item before using a coupon." } };
+  const targets = targetsResult.results ?? [];
+  const productTargets = new Set(targets.filter((target) => target.target_type === "product").map((target) => target.target_id));
+  const categoryTargets = new Set(targets.filter((target) => target.target_type === "category").map((target) => target.target_id));
+  const hasItemTargets = productTargets.size + categoryTargets.size > 0;
+  const deviceTargets = targets.some((target) => target.target_type === "device" || target.target_type === "device_type");
+  const matching = hasItemTargets ? lines.filter((line) => line.product_id !== null && productTargets.has(line.product_id) || line.category_id !== null && categoryTargets.has(line.category_id)) : lines;
+  if (!matching.length)
+    return {
+      ok: false,
+      error: {
+        code: "coupon_target",
+        message: deviceTargets ? "This coupon discounts device time, not café items." : "This coupon does not match any item in the order."
+      }
+    };
+  const subtotal = lines.reduce((sum, line) => sum + line.line_total_minor, 0);
+  const base = hasItemTargets ? matching.reduce((sum, line) => sum + line.line_total_minor, 0) : subtotal;
+  const qty = matching.reduce((sum, line) => sum + line.qty, 0);
+  if (coupon.min_qty > 0 && qty < coupon.min_qty)
+    return {
+      ok: false,
+      error: {
+        code: "coupon_minimum",
+        message: `This coupon needs at least ${coupon.min_qty} items.`
+      }
+    };
+  if (coupon.min_subtotal_minor > 0 && base < coupon.min_subtotal_minor)
+    return {
+      ok: false,
+      error: {
+        code: "coupon_minimum",
+        message: "The order is below this coupon’s minimum subtotal."
+      }
+    };
+  const raw = coupon.discount_type === "percent" ? Math.round(base * Number(coupon.percent_bp ?? 0) / 1e4) : Number(coupon.fixed_minor ?? 0);
+  const amountMinor = Math.min(base, Math.max(0, raw));
+  if (amountMinor <= 0)
+    return {
+      ok: false,
+      error: { code: "coupon_zero", message: "This coupon gives no discount for this order." }
+    };
+  return {
+    ok: true,
+    amountMinor,
+    lines: matching.map((line) => ({
+      id: line.id,
+      name: line.name_snapshot,
+      qty: line.qty,
+      lineTotalMinor: line.line_total_minor
+    }))
+  };
+}
+function couponStatus(coupon, today) {
+  if (!coupon.active)
+    return "inactive";
+  if (coupon.valid_from && coupon.valid_from > today)
+    return "scheduled";
+  if (coupon.valid_to && coupon.valid_to < today)
+    return "expired";
+  if (coupon.max_uses !== null && coupon.used_count >= coupon.max_uses)
+    return "used_up";
+  return "active";
+}
+var couponView = (coupon, today, targets) => ({
+  id: coupon.id,
+  code: coupon.code,
+  description: coupon.description,
+  scope: coupon.scope,
+  discountType: coupon.discount_type,
+  percent: coupon.percent_bp === null ? null : coupon.percent_bp / 100,
+  fixedMinor: coupon.fixed_minor,
+  maxUses: coupon.max_uses,
+  usedCount: Number(coupon.used_count ?? 0),
+  minSubtotalMinor: coupon.min_subtotal_minor,
+  minQty: coupon.min_qty,
+  minDevices: coupon.min_devices,
+  stackable: Boolean(coupon.stackable),
+  validFrom: coupon.valid_from,
+  validTo: coupon.valid_to,
+  active: Boolean(coupon.active),
+  status: couponStatus(coupon, today),
+  targets,
+  createdAt: coupon.created_at
+});
+function parseCoupon(body) {
+  const input = body ?? {};
+  const code = trunc(input.code, 24).toUpperCase();
+  if (!CODE_RE.test(code))
+    return {
+      ok: false,
+      code: "code",
+      message: "Use 3–24 letters, digits, dashes or underscores."
+    };
+  const scope = SCOPES.includes(input.scope) ? input.scope : null;
+  if (!scope)
+    return {
+      ok: false,
+      code: "scope",
+      message: input.scope === "devices" ? "Device-time coupons are not available yet." : "Pick what the coupon discounts."
+    };
+  const discountType = input.discountType === "fixed" ? "fixed" : "percent";
+  let percentBp = null;
+  let fixedMinor = null;
+  if (discountType === "percent") {
+    const percent = Number(input.percent);
+    if (!Number.isInteger(percent) || percent < 1 || percent > 100)
+      return { ok: false, code: "percent", message: "Percent must be between 1 and 100." };
+    percentBp = percent * 100;
+  } else {
+    const value = Number(input.fixedMinor);
+    if (!Number.isInteger(value) || value <= 0 || value > MAX_MINOR2)
+      return { ok: false, code: "fixed", message: "Enter a discount amount above zero." };
+    fixedMinor = value;
+  }
+  const maxUses = input.maxUses === null || input.maxUses === undefined || input.maxUses === "" ? null : Number(input.maxUses);
+  if (maxUses !== null && (!Number.isInteger(maxUses) || maxUses < 1 || maxUses > 1e6))
+    return { ok: false, code: "max_uses", message: "Total uses must be a whole number above zero." };
+  const minSubtotalMinor = Number(input.minSubtotalMinor ?? 0);
+  if (!Number.isInteger(minSubtotalMinor) || minSubtotalMinor < 0 || minSubtotalMinor > MAX_MINOR2)
+    return { ok: false, code: "min_subtotal", message: "Enter a valid minimum subtotal." };
+  const minQty = Number(input.minQty ?? 0);
+  if (!Number.isInteger(minQty) || minQty < 0 || minQty > 999)
+    return { ok: false, code: "min_qty", message: "Minimum items must be 0 to 999." };
+  const minDevices = Number(input.minDevices ?? 0);
+  if (!Number.isInteger(minDevices) || minDevices < 0 || minDevices > 20)
+    return { ok: false, code: "min_devices", message: "Minimum devices must be 0 to 20." };
+  const validFrom = trunc(input.validFrom, 10) || null;
+  const validTo = trunc(input.validTo, 10) || null;
+  if (validFrom && !isDate2(validFrom))
+    return { ok: false, code: "valid_from", message: "Use a valid start date." };
+  if (validTo && !isDate2(validTo))
+    return { ok: false, code: "valid_to", message: "Use a valid end date." };
+  if (validFrom && validTo && validTo < validFrom)
+    return { ok: false, code: "valid_to", message: "The end date must be after the start date." };
+  const rawTargets = Array.isArray(input.targets) ? input.targets : [];
+  const seen = new Set;
+  const targets = [];
+  for (const entry of rawTargets) {
+    const type = entry?.type;
+    const id = entry?.id;
+    if (type === "device" || type === "device_type")
+      return {
+        ok: false,
+        code: "target",
+        message: "Device-time targets are not available yet."
+      };
+    if (typeof type !== "string" || !TARGET_TYPES.includes(type))
+      continue;
+    if (typeof id !== "string" || !id || id.length > 80)
+      continue;
+    const key = `${type}:${id}`;
+    if (seen.has(key))
+      continue;
+    seen.add(key);
+    targets.push({ type, id });
+  }
+  return {
+    ok: true,
+    values: {
+      code,
+      description: trunc(input.description, 120) || null,
+      scope,
+      discountType,
+      percentBp,
+      fixedMinor,
+      maxUses,
+      minSubtotalMinor,
+      minQty,
+      minDevices,
+      stackable: input.stackable ? 1 : 0,
+      validFrom,
+      validTo,
+      active: input.active === false ? 0 : 1,
+      targets
+    }
+  };
+}
+async function knownTargets(db, targets) {
+  if (!targets.length)
+    return true;
+  const ids = (table) => db.prepare(`SELECT id FROM ${table}`).all();
+  const [products, categories] = await Promise.all([
+    ids("products"),
+    ids("product_categories")
+  ]);
+  const sets = {
+    product: new Set((products.results ?? []).map((row) => row.id)),
+    category: new Set((categories.results ?? []).map((row) => row.id))
+  };
+  return targets.every((target) => sets[target.type]?.has(target.id) ?? false);
+}
+async function targetRows(db, couponIds) {
+  if (!couponIds.length)
+    return [];
+  const rows = await db.prepare(`SELECT ct.coupon_id, ct.target_type, ct.target_id,
+              COALESCE(p.name, c.name, t.name, d.label) AS name
+         FROM coupon_targets ct
+         LEFT JOIN products p           ON ct.target_type = 'product'     AND p.id = ct.target_id
+         LEFT JOIN product_categories c ON ct.target_type = 'category'    AND c.id = ct.target_id
+         LEFT JOIN device_types t       ON ct.target_type = 'device_type' AND t.id = ct.target_id
+         LEFT JOIN devices d            ON ct.target_type = 'device'      AND d.id = ct.target_id`).all();
+  return (rows.results ?? []).filter((row) => couponIds.includes(row.coupon_id));
+}
+function registerCoupons(app) {
+  app.get("/api/coupons", async (c) => {
+    if (!canManage(c.get("staff")))
+      return fail(c, 403, "role", "Only an admin can manage coupons.");
+    const settings = await getSettings(c.env.DB);
+    if (!settings)
+      return fail(c, 503, "settings", "Settings are missing.");
+    const today = localDate(settings);
+    const [coupons, categories, products] = await Promise.all([
+      c.env.DB.prepare("SELECT * FROM coupons WHERE deleted_at IS NULL ORDER BY created_at DESC").all(),
+      c.env.DB.prepare("SELECT id, name FROM product_categories WHERE active = 1 ORDER BY sort_order, name").all(),
+      c.env.DB.prepare(`SELECT id, name, category_id, price_minor FROM products
+          WHERE deleted_at IS NULL ORDER BY sort_order, name COLLATE NOCASE`).all()
+    ]);
+    const couponRows = coupons.results ?? [];
+    const targets = await targetRows(c.env.DB, couponRows.map((coupon) => coupon.id));
+    const byCoupon = new Map;
+    for (const target of targets) {
+      const list = byCoupon.get(target.coupon_id) ?? [];
+      list.push({
+        type: target.target_type,
+        id: target.target_id,
+        name: target.name ?? "—"
+      });
+      byCoupon.set(target.coupon_id, list);
+    }
+    return c.json({
+      coupons: couponRows.map((coupon) => couponView(coupon, today, byCoupon.get(coupon.id) ?? [])),
+      categories: categories.results ?? [],
+      products: (products.results ?? []).map((product) => ({
+        id: product.id,
+        name: product.name,
+        categoryId: product.category_id,
+        priceMinor: product.price_minor
+      })),
+      currency: {
+        symbol: settings.currency_symbol,
+        decimals: settings.currency_decimals
+      },
+      today
+    });
+  });
+  app.post("/api/coupons", async (c) => {
+    if (!canManage(c.get("staff")))
+      return fail(c, 403, "role", "Only an admin can add coupons.");
+    const parsed = parseCoupon(await c.req.json().catch(() => null));
+    if (!parsed.ok)
+      return fail(c, 400, parsed.code, parsed.message);
+    const { values } = parsed;
+    const settings = await getSettings(c.env.DB);
+    if (!settings)
+      return fail(c, 503, "settings", "Settings are missing.");
+    if (!await knownTargets(c.env.DB, values.targets))
+      return fail(c, 400, "target", "A chosen coupon target no longer exists.");
+    const id = crypto.randomUUID();
+    const now = nowIso();
+    const statements = [
+      c.env.DB.prepare(`INSERT INTO coupons
+           (id, code, description, scope, discount_type, percent_bp, fixed_minor,
+            max_uses, used_count, min_subtotal_minor, min_qty,
+            min_devices, stackable, valid_from, valid_to, active, created_by,
+            created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).bind(id, values.code, values.description, values.scope, values.discountType, values.percentBp, values.fixedMinor, values.maxUses, values.minSubtotalMinor, values.minQty, values.minDevices, values.stackable, values.validFrom, values.validTo, values.active, c.get("staff").id, now, now)
+    ];
+    for (const target of values.targets)
+      statements.push(c.env.DB.prepare("INSERT INTO coupon_targets (coupon_id, target_type, target_id) VALUES (?, ?, ?)").bind(id, target.type, target.id));
+    try {
+      await c.env.DB.batch(statements);
+    } catch {
+      return fail(c, 409, "code_taken", "That coupon code is already used.");
+    }
+    await audit(c, "coupon.create", "coupons", id, null, {
+      code: values.code,
+      scope: values.scope,
+      discountType: values.discountType,
+      percentBp: values.percentBp,
+      fixedMinor: values.fixedMinor,
+      maxUses: values.maxUses
+    });
+    const row = await c.env.DB.prepare("SELECT * FROM coupons WHERE id = ?").bind(id).first();
+    return c.json({
+      coupon: row ? couponView(row, localDate(settings), values.targets.map((target) => ({ type: target.type, id: target.id, name: "—" }))) : null
+    }, 201);
+  });
+  app.patch("/api/coupons/:id", async (c) => {
+    if (!canManage(c.get("staff")))
+      return fail(c, 403, "role", "Only an admin can edit coupons.");
+    const id = c.req.param("id");
+    const before = await c.env.DB.prepare("SELECT * FROM coupons WHERE id = ? AND deleted_at IS NULL").bind(id).first();
+    if (!before)
+      return fail(c, 404, "coupon", "Coupon not found.");
+    const parsed = parseCoupon(await c.req.json().catch(() => null));
+    if (!parsed.ok)
+      return fail(c, 400, parsed.code, parsed.message);
+    const { values } = parsed;
+    if (!await knownTargets(c.env.DB, values.targets))
+      return fail(c, 400, "target", "A chosen coupon target no longer exists.");
+    const statements = [
+      c.env.DB.prepare(`UPDATE coupons SET code = ?, description = ?, scope = ?, discount_type = ?,
+           percent_bp = ?, fixed_minor = ?, max_uses = ?,
+           min_subtotal_minor = ?, min_qty = ?, min_devices = ?, stackable = ?,
+           valid_from = ?, valid_to = ?, active = ?, updated_at = ?
+         WHERE id = ?`).bind(values.code, values.description, values.scope, values.discountType, values.percentBp, values.fixedMinor, values.maxUses, values.minSubtotalMinor, values.minQty, values.minDevices, values.stackable, values.validFrom, values.validTo, values.active, nowIso(), id),
+      c.env.DB.prepare("DELETE FROM coupon_targets WHERE coupon_id = ?").bind(id)
+    ];
+    for (const target of values.targets)
+      statements.push(c.env.DB.prepare("INSERT INTO coupon_targets (coupon_id, target_type, target_id) VALUES (?, ?, ?)").bind(id, target.type, target.id));
+    try {
+      await c.env.DB.batch(statements);
+    } catch {
+      return fail(c, 409, "code_taken", "That coupon code is already used.");
+    }
+    await audit(c, "coupon.update", "coupons", id, couponView(before, "1970-01-01", []), {
+      code: values.code,
+      scope: values.scope,
+      discountType: values.discountType,
+      percentBp: values.percentBp,
+      fixedMinor: values.fixedMinor,
+      maxUses: values.maxUses,
+      active: Boolean(values.active)
+    });
+    return c.json({ ok: true });
+  });
+  app.delete("/api/coupons/:id", async (c) => {
+    if (!canManage(c.get("staff")))
+      return fail(c, 403, "role", "Only an admin can remove coupons.");
+    const id = c.req.param("id");
+    const before = await c.env.DB.prepare("SELECT * FROM coupons WHERE id = ? AND deleted_at IS NULL").bind(id).first();
+    if (!before)
+      return fail(c, 404, "coupon", "Coupon not found.");
+    const now = nowIso();
+    await c.env.DB.prepare("UPDATE coupons SET deleted_at = ?, active = 0, updated_at = ? WHERE id = ?").bind(now, now, id).run();
+    await audit(c, "coupon.delete", "coupons", id, couponView(before, "1970-01-01", []), null);
+    return c.json({ removed: true });
+  });
+}
+
+// src/worker/orders.ts
+var KINDS = ["counter", "takeaway"];
+var MAX_PRICE_MINOR2 = 1e8;
+async function loadOrder(db, id) {
+  return db.prepare(`SELECT o.id, o.kind, o.status, o.table_id,
+              ${isoStampSql("o.created_at")} AS created_at, o.settled_at,
+              o.subtotal_minor, o.order_discount_minor, o.tax_minor, o.total_minor,
+              o.paid_minor, ct.name AS table_name, s.full_name AS created_by_name
+         FROM orders o
+         LEFT JOIN cafe_tables ct ON ct.id = o.table_id
+         JOIN staff s ON s.id = o.created_by
+        WHERE o.id = ?`).bind(id).first();
+}
+async function recomputeOrder(db, orderId) {
+  const sums = await db.prepare(`SELECT COALESCE(SUM(line_total_minor), 0) AS subtotal
+         FROM order_items WHERE order_id = ? AND status = 'active'`).bind(orderId).first();
+  const head = await db.prepare("SELECT order_discount_minor, tax_minor FROM orders WHERE id = ?").bind(orderId).first();
+  const subtotal = Number(sums?.subtotal ?? 0);
+  const discount = Math.min(Number(head?.order_discount_minor ?? 0), subtotal);
+  const tax = Number(head?.tax_minor ?? 0);
+  const total = Math.max(0, subtotal - discount + tax);
+  await db.prepare(`UPDATE orders SET subtotal_minor = ?, order_discount_minor = ?, total_minor = ?,
+         updated_at = ? WHERE id = ?`).bind(subtotal, discount, total, nowIso(), orderId).run();
+  return { subtotal, discount, tax, total };
+}
+async function activeCoupon(db, orderId) {
+  return db.prepare(`SELECT cr.id AS redemption_id, c.*
+         FROM coupon_redemptions cr
+         JOIN coupons c ON c.id = cr.coupon_id
+        WHERE cr.order_id = ? AND cr.voided_at IS NULL
+        LIMIT 1`).bind(orderId).first();
+}
+async function releaseRedemption(db, redemptionId, couponId) {
+  const now = nowIso();
+  await db.batch([
+    db.prepare("UPDATE coupon_redemptions SET voided_at = ? WHERE id = ?").bind(now, redemptionId),
+    db.prepare("UPDATE coupons SET used_count = MAX(0, used_count - 1) WHERE id = ?").bind(couponId)
+  ]);
+}
+async function refreshOrderCoupon(db, orderId, today) {
+  const applied = await activeCoupon(db, orderId);
+  if (!applied) {
+    await recomputeOrder(db, orderId);
+    return;
+  }
+  const evaluation = await evaluateOrderCoupon(db, applied, orderId, today, {
+    alreadyApplied: true
+  });
+  if (!evaluation.ok) {
+    await releaseRedemption(db, applied.redemption_id, applied.id);
+    await db.prepare("UPDATE orders SET order_discount_minor = 0 WHERE id = ?").bind(orderId).run();
+    await recomputeOrder(db, orderId);
+    return;
+  }
+  await db.prepare(`UPDATE coupon_redemptions SET amount_minor = ?, lines_json = ? WHERE id = ?`).bind(evaluation.amountMinor, JSON.stringify(evaluation.lines), applied.redemption_id).run();
+  await db.prepare("UPDATE orders SET order_discount_minor = ? WHERE id = ?").bind(evaluation.amountMinor, orderId).run();
+  await recomputeOrder(db, orderId);
+}
+var itemView2 = (row) => ({
+  id: row.id,
+  seq: row.seq,
+  name: row.name_snapshot,
+  category: row.category_snapshot,
+  qty: row.qty,
+  unitPriceMinor: row.unit_price_minor,
+  lineTotalMinor: row.line_total_minor,
+  status: row.status,
+  voidReason: row.void_reason
+});
+async function board(db, staff, settings) {
+  const today = localDate(settings);
+  const [openOrders, items, recent, menu, tables, settledCount] = await Promise.all([
+    db.prepare(`SELECT o.id, o.kind, o.status, o.table_id,
+                ${isoStampSql("o.created_at")} AS created_at, o.settled_at,
+                o.subtotal_minor, o.order_discount_minor, o.tax_minor, o.total_minor,
+                o.paid_minor, ct.name AS table_name, s.full_name AS created_by_name
+           FROM orders o
+           LEFT JOIN cafe_tables ct ON ct.id = o.table_id
+           JOIN staff s ON s.id = o.created_by
+          WHERE o.kind IN ('counter','takeaway') AND o.status = 'open'
+          ORDER BY created_at`).all(),
+    db.prepare(`SELECT oi.id, oi.order_id, oi.seq, oi.name_snapshot, oi.category_snapshot,
+                oi.qty, oi.unit_price_minor, oi.line_total_minor, oi.status, oi.void_reason
+           FROM order_items oi
+           JOIN orders o ON o.id = oi.order_id
+          WHERE o.kind IN ('counter','takeaway') AND o.status = 'open'
+          ORDER BY oi.order_id, oi.seq`).all(),
+    db.prepare(`SELECT r.id AS receipt_id, r.number, r.total_minor, r.issued_at, r.voided_at,
+                o.id AS order_id, o.kind, ct.name AS table_name, s.full_name AS issued_by
+           FROM receipts r
+           LEFT JOIN orders o ON o.id = r.order_id
+           LEFT JOIN cafe_tables ct ON ct.id = o.table_id
+           JOIN staff s ON s.id = r.issued_by
+          WHERE r.kind = 'order' AND r.seq_date = ?
+          ORDER BY r.issued_at DESC
+          LIMIT 30`).bind(today).all(),
+    db.prepare(`SELECT p.id, p.name, p.price_minor, p.category_id, c.name AS category
+           FROM products p
+           JOIN product_categories c ON c.id = p.category_id
+          WHERE p.available = 1 AND p.deleted_at IS NULL AND c.active = 1
+          ORDER BY c.sort_order, p.sort_order, p.name COLLATE NOCASE`).all(),
+    db.prepare(`SELECT id, name, zone FROM cafe_tables
+          WHERE deleted_at IS NULL AND active = 1 ORDER BY sort_order, name`).all(),
+    db.prepare(`SELECT COUNT(*) AS n FROM receipts WHERE kind = 'order' AND seq_date = ?`).bind(today).first()
+  ]);
+  const byOrder = new Map;
+  for (const item of items.results ?? []) {
+    const list = byOrder.get(item.order_id) ?? [];
+    list.push(item);
+    byOrder.set(item.order_id, list);
+  }
+  const coupons = await Promise.all((openOrders.results ?? []).map((order) => activeCoupon(db, order.id)));
+  return {
+    orders: (openOrders.results ?? []).map((order, index) => ({
+      id: order.id,
+      kind: order.kind,
+      status: order.status,
+      tableId: order.table_id,
+      tableName: order.table_name,
+      createdAt: order.created_at,
+      settledAt: order.settled_at,
+      createdBy: order.created_by_name,
+      itemsCount: (byOrder.get(order.id) ?? []).filter((item) => item.status === "active").length,
+      subtotalMinor: order.subtotal_minor,
+      discountMinor: order.order_discount_minor,
+      taxMinor: order.tax_minor,
+      totalMinor: order.total_minor,
+      paidMinor: order.paid_minor,
+      coupon: coupons[index] ? { code: coupons[index].code, amountMinor: order.order_discount_minor } : null,
+      items: (byOrder.get(order.id) ?? []).map(itemView2)
+    })),
+    recent: (recent.results ?? []).map((row) => ({
+      receiptId: row.receipt_id,
+      number: row.number,
+      orderId: row.order_id,
+      kind: row.kind ?? "counter",
+      tableName: row.table_name,
+      totalMinor: row.total_minor,
+      issuedAt: row.issued_at,
+      issuedBy: row.issued_by,
+      voidedAt: row.voided_at
+    })),
+    menu: (menu.results ?? []).map((product) => ({
+      id: product.id,
+      name: product.name,
+      priceMinor: product.price_minor,
+      categoryId: product.category_id,
+      category: product.category
+    })),
+    tables: tables.results ?? [],
+    currency: { symbol: settings.currency_symbol, decimals: settings.currency_decimals },
+    counts: {
+      open: (openOrders.results ?? []).length,
+      settledToday: Number(settledCount?.n ?? 0)
+    },
+    canManage: canManage(staff)
+  };
+}
+function registerOrders(app) {
+  app.get("/api/orders", async (c) => {
+    const settings = await getSettings(c.env.DB);
+    if (!settings)
+      return fail(c, 503, "settings", "Settings are missing.");
+    return c.json(await board(c.env.DB, c.get("staff"), settings));
+  });
+  app.post("/api/orders", async (c) => {
+    const staff = c.get("staff");
+    const settings = await getSettings(c.env.DB);
+    if (!settings)
+      return fail(c, 503, "settings", "Settings are missing.");
+    const body = await c.req.json().catch(() => null);
+    const kind = KINDS.includes(body?.kind) ? body.kind : "counter";
+    const tableId = typeof body?.tableId === "string" && body.tableId ? body.tableId : null;
+    let tableLabel = "";
+    if (kind === "counter" && tableId) {
+      const table = await c.env.DB.prepare("SELECT id, name FROM cafe_tables WHERE id = ? AND deleted_at IS NULL AND active = 1").bind(tableId).first();
+      if (!table)
+        return fail(c, 404, "table", "Table not found or inactive.");
+      tableLabel = table.name;
+      const live = await c.env.DB.prepare(`SELECT id FROM play_sessions WHERE table_id = ? AND status = 'open'`).bind(tableId).first();
+      if (live)
+        return fail(c, 409, "table_live", "That table has an open play session; add the items to the session instead.");
+    }
+    const id = crypto.randomUUID();
+    const now = nowIso();
+    const statement = await legacyInsert(c.env.DB, "orders", ["id", "table_id", "kind", "status", "created_by", "created_at", "updated_at"], [id, kind === "counter" ? tableId : null, kind, "open", staff.id, now, now], { table_label: tableLabel, staff_id: staff.id, staff_name: staff.full_name });
+    await statement.run();
+    await audit(c, "order.create", "orders", id, null, { kind, tableId });
+    return c.json({ id, board: await board(c.env.DB, staff, settings) }, 201);
+  });
+  app.post("/api/orders/:id/items", async (c) => {
+    const staff = c.get("staff");
+    const settings = await getSettings(c.env.DB);
+    if (!settings)
+      return fail(c, 503, "settings", "Settings are missing.");
+    const order = await loadOrder(c.env.DB, c.req.param("id"));
+    if (!order)
+      return fail(c, 404, "order", "Order not found.");
+    if (order.status !== "open")
+      return fail(c, 409, "order_closed", "This order is closed.");
+    const body = await c.req.json().catch(() => null);
+    const qty = Number(body?.qty ?? 1);
+    if (!Number.isInteger(qty) || qty < 1 || qty > 99)
+      return fail(c, 400, "qty", "Quantity must be between 1 and 99.");
+    const note = typeof body?.note === "string" ? body.note.trim().slice(0, 200) : null;
+    let name = "";
+    let price = 0;
+    let category = null;
+    let productId = null;
+    if (typeof body?.productId === "string" && body.productId) {
+      const product = await c.env.DB.prepare(`SELECT p.id, p.name, p.price_minor, c.name AS category
+           FROM products p JOIN product_categories c ON c.id = p.category_id
+          WHERE p.id = ? AND p.available = 1 AND p.deleted_at IS NULL`).bind(body.productId).first();
+      if (!product)
+        return fail(c, 404, "product", "That menu item is not available.");
+      productId = product.id;
+      name = product.name;
+      price = product.price_minor;
+      category = product.category;
+    } else {
+      if (!canManage(staff))
+        return fail(c, 403, "role", "Only an admin can add a custom-priced item.");
+      name = typeof body?.name === "string" ? body.name.trim() : "";
+      price = Number(body?.unitPriceMinor);
+      if (name.length < 1 || name.length > 80)
+        return fail(c, 400, "name", "Enter the item name.");
+      if (!Number.isInteger(price) || price < 0 || price > MAX_PRICE_MINOR2)
+        return fail(c, 400, "price", "Enter a valid price.");
+      category = "Custom";
+    }
+    const id = crypto.randomUUID();
+    const now = nowIso();
+    await c.env.DB.prepare(`INSERT INTO order_items
+         (id, order_id, seq, product_id, name_snapshot, category_snapshot, qty,
+          unit_price_minor, line_discount_minor, line_total_minor, note,
+          status, added_by, created_at, updated_at)
+       SELECT ?, ?, COALESCE(MAX(seq), 0) + 1, ?, ?, ?, ?, ?, 0, ?, ?, 'active', ?, ?, ?
+         FROM order_items WHERE order_id = ?`).bind(id, order.id, productId, name, category, qty, price, price * qty, note, staff.id, now, now, order.id).run();
+    await refreshOrderCoupon(c.env.DB, order.id, localDate(settings));
+    await audit(c, "order.item_add", "order_items", id, null, {
+      orderId: order.id,
+      name,
+      qty,
+      unitPriceMinor: price
+    });
+    return c.json({ board: await board(c.env.DB, staff, settings) }, 201);
+  });
+  app.post("/api/orders/:id/items/:itemId/void", async (c) => {
+    if (!canManage(c.get("staff")))
+      return fail(c, 403, "role", "Only an admin can void an item.");
+    const settings = await getSettings(c.env.DB);
+    if (!settings)
+      return fail(c, 503, "settings", "Settings are missing.");
+    const order = await loadOrder(c.env.DB, c.req.param("id"));
+    if (!order)
+      return fail(c, 404, "order", "Order not found.");
+    if (order.status !== "open")
+      return fail(c, 409, "order_closed", "This order is closed.");
+    const itemId = c.req.param("itemId");
+    const item = await c.env.DB.prepare(`SELECT id, status, name_snapshot, line_total_minor
+         FROM order_items WHERE id = ? AND order_id = ?`).bind(itemId, order.id).first();
+    if (!item)
+      return fail(c, 404, "item", "Item not found.");
+    if (item.status === "void")
+      return fail(c, 409, "void", "That item is already voided.");
+    const body = await c.req.json().catch(() => null);
+    const reason = typeof body?.reason === "string" && body.reason.trim() ? body.reason.trim().slice(0, 200) : null;
+    const approval = await requireApproval(c, Number(item.line_total_minor ?? 0), body?.approvalSecret);
+    if (!approval.ok)
+      return approval.response;
+    const now = nowIso();
+    await c.env.DB.prepare(`UPDATE order_items SET status = 'void', voided_by = ?, voided_at = ?, void_reason = ?,
+         approval_by = ?, updated_at = ? WHERE id = ?`).bind(c.get("staff").id, now, reason, approval.approvedBy, now, itemId).run();
+    await refreshOrderCoupon(c.env.DB, order.id, localDate(settings));
+    await audit(c, "order.item_void", "order_items", itemId, { status: "active" }, {
+      status: "void",
+      reason,
+      name: item.name_snapshot,
+      amountMinor: item.line_total_minor,
+      approvedBy: approval.approvedBy
+    });
+    return c.json({ board: await board(c.env.DB, c.get("staff"), settings) });
+  });
+  app.post("/api/orders/:id/coupon", async (c) => {
+    const settings = await getSettings(c.env.DB);
+    if (!settings)
+      return fail(c, 503, "settings", "Settings are missing.");
+    const order = await loadOrder(c.env.DB, c.req.param("id"));
+    if (!order)
+      return fail(c, 404, "order", "Order not found.");
+    if (order.status !== "open")
+      return fail(c, 409, "order_closed", "This order is closed.");
+    const body = await c.req.json().catch(() => null);
+    const code = typeof body?.code === "string" ? body.code.trim() : "";
+    if (!code)
+      return fail(c, 400, "coupon_code", "Enter the coupon code.");
+    const existing = await activeCoupon(c.env.DB, order.id);
+    if (existing)
+      return fail(c, 409, "coupon_applied", "This order already has a coupon; remove it first.");
+    const coupon = await loadCouponByCode(c.env.DB, code);
+    if (!coupon)
+      return fail(c, 404, "coupon_invalid", "No coupon matches that code.");
+    const evaluation = await evaluateOrderCoupon(c.env.DB, coupon, order.id, localDate(settings));
+    if (!evaluation.ok)
+      return fail(c, 409, evaluation.error.code, evaluation.error.message);
+    const redemptionId = crypto.randomUUID();
+    const now = nowIso();
+    await c.env.DB.batch([
+      c.env.DB.prepare(`INSERT INTO coupon_redemptions
+           (id, coupon_id, order_id, amount_minor, lines_json, redeemed_by, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`).bind(redemptionId, coupon.id, order.id, evaluation.amountMinor, JSON.stringify(evaluation.lines), c.get("staff").id, now),
+      c.env.DB.prepare("UPDATE coupons SET used_count = used_count + 1 WHERE id = ?").bind(coupon.id),
+      c.env.DB.prepare("UPDATE orders SET order_discount_minor = ?, updated_at = ? WHERE id = ?").bind(evaluation.amountMinor, now, order.id)
+    ]);
+    await recomputeOrder(c.env.DB, order.id);
+    await audit(c, "coupon.redeem", "orders", order.id, null, {
+      couponId: coupon.id,
+      code: coupon.code,
+      amountMinor: evaluation.amountMinor
+    });
+    return c.json({ board: await board(c.env.DB, c.get("staff"), settings) });
+  });
+  app.post("/api/orders/:id/coupon/remove", async (c) => {
+    const settings = await getSettings(c.env.DB);
+    if (!settings)
+      return fail(c, 503, "settings", "Settings are missing.");
+    const order = await loadOrder(c.env.DB, c.req.param("id"));
+    if (!order)
+      return fail(c, 404, "order", "Order not found.");
+    if (order.status !== "open")
+      return fail(c, 409, "order_closed", "This order is closed.");
+    const applied = await activeCoupon(c.env.DB, order.id);
+    if (!applied)
+      return fail(c, 404, "coupon", "This order has no coupon.");
+    await releaseRedemption(c.env.DB, applied.redemption_id, applied.id);
+    await c.env.DB.prepare("UPDATE orders SET order_discount_minor = 0, updated_at = ? WHERE id = ?").bind(nowIso(), order.id).run();
+    await recomputeOrder(c.env.DB, order.id);
+    await audit(c, "coupon.remove", "orders", order.id, { code: applied.code }, null);
+    return c.json({ board: await board(c.env.DB, c.get("staff"), settings) });
+  });
+  app.post("/api/orders/:id/settle", async (c) => {
+    const staff = c.get("staff");
+    const settings = await getSettings(c.env.DB);
+    if (!settings)
+      return fail(c, 503, "settings", "Settings are missing.");
+    const order = await loadOrder(c.env.DB, c.req.param("id"));
+    if (!order)
+      return fail(c, 404, "order", "Order not found.");
+    if (order.status !== "open")
+      return fail(c, 409, "order_closed", "This order is already closed.");
+    await refreshOrderCoupon(c.env.DB, order.id, localDate(settings));
+    const fresh = await loadOrder(c.env.DB, order.id);
+    if (!fresh)
+      return fail(c, 404, "order", "Order not found.");
+    const body = await c.req.json().catch(() => null);
+    const rawTenders = Array.isArray(body?.payments) ? body.payments : null;
+    const itemsResult = await c.env.DB.prepare(`SELECT seq, name_snapshot, qty, unit_price_minor, line_total_minor
+         FROM order_items WHERE order_id = ? AND status = 'active' ORDER BY seq`).bind(order.id).all();
+    const items = (itemsResult.results ?? []).map((item) => ({
+      seq: item.seq,
+      name: item.name_snapshot,
+      qty: item.qty,
+      unitPriceMinor: item.unit_price_minor,
+      lineTotalMinor: item.line_total_minor
+    }));
+    if (!items.length)
+      return fail(c, 409, "order_empty", "Add at least one item before settling.");
+    const loyalty = await applyReward(c.env.DB, settings, {
+      code: body?.loyaltyCode,
+      eligibleMinor: fresh.total_minor,
+      useReward: body?.loyaltyReward !== false
+    });
+    if (!loyalty.ok)
+      return fail(c, 400, loyalty.error.code, loyalty.error.message);
+    const ticket = loyalty.ticket;
+    const loyaltyDiscount = ticket?.discountMinor ?? 0;
+    const totalMinor = Math.max(0, fresh.total_minor - loyaltyDiscount);
+    const now = nowIso();
+    let tenders = [];
+    if (rawTenders) {
+      if (rawTenders.length < 1 || rawTenders.length > 4)
+        return fail(c, 400, "payments", "Use one to four payment rows.");
+      for (const entry of rawTenders) {
+        const amountMinor = Number(entry?.amountMinor);
+        const method = entry?.method;
+        if (!isPaymentMethod(method))
+          return fail(c, 400, "method", "Pick a payment method.");
+        if (!Number.isInteger(amountMinor) || amountMinor <= 0 || amountMinor > 1e8)
+          return fail(c, 400, "amount", "Enter a valid amount for each payment row.");
+        tenders.push({
+          id: crypto.randomUUID(),
+          amountMinor,
+          method,
+          reference: typeof entry?.reference === "string" ? entry.reference.trim().slice(0, 120) : null
+        });
+      }
+      const sum = tenders.reduce((total, tender) => total + tender.amountMinor, 0);
+      if (sum !== totalMinor)
+        return fail(c, 400, "payments", "The payment rows must add up to the order total.");
+    } else if (totalMinor > 0) {
+      if (!isPaymentMethod(body?.method))
+        return fail(c, 400, "method", "Pick a payment method.");
+      tenders = [
+        {
+          id: crypto.randomUUID(),
+          amountMinor: totalMinor,
+          method: body.method,
+          reference: typeof body?.reference === "string" ? body.reference.trim().slice(0, 120) : null
+        }
+      ];
+    }
+    const payments = tenders.map((tender) => ({
+      id: tender.id,
+      amountMinor: tender.amountMinor,
+      direction: 1,
+      kind: "settle",
+      method: tender.method,
+      reference: tender.reference,
+      createdAt: now,
+      takenBy: staff.full_name
+    }));
+    const seq = await nextReceiptNumber(c.env.DB, settings, new Date(now));
+    const receiptId = crypto.randomUUID();
+    const label = fresh.kind === "takeaway" ? "سفري" : fresh.table_name ? fresh.table_name : "كاشير";
+    const payload = {
+      title: fresh.kind === "takeaway" ? "فاتورة طلب سفري" : "فاتورة طلب كاشير",
+      cafeName: settings.cafe_name,
+      currency: settings.currency,
+      symbol: settings.currency_symbol,
+      decimals: settings.currency_decimals,
+      number: seq.number,
+      issuedAt: now,
+      tableName: label,
+      openedAt: fresh.created_at,
+      closedAt: now,
+      openedBy: fresh.created_by_name,
+      closedBy: staff.full_name,
+      devices: [],
+      items,
+      totals: {
+        timeMinor: 0,
+        itemsMinor: fresh.subtotal_minor,
+        discountMinor: fresh.order_discount_minor,
+        loyaltyDiscountMinor: loyaltyDiscount,
+        taxMinor: fresh.tax_minor,
+        totalMinor
+      },
+      loyalty: ticket ? {
+        cardCode: ticket.cardCode,
+        customerName: ticket.customerName,
+        rewardUsed: ticket.rewardUsed,
+        discountMinor: ticket.discountMinor,
+        stamps: ticket.stamps,
+        goal: ticket.goal,
+        rewardsAfter: ticket.rewardsAfter
+      } : null,
+      payments,
+      paidMinor: totalMinor,
+      balanceMinor: 0,
+      ewalletAddress: settings.ewallet_address,
+      receiptFooter: settings.receipt_footer
+    };
+    const statements = [
+      c.env.DB.prepare(`UPDATE orders SET status = 'settled', settled_at = ?, paid_minor = ?,
+           total_minor = ?, updated_at = ? WHERE id = ?`).bind(now, totalMinor, totalMinor, now, order.id),
+      c.env.DB.prepare(`INSERT INTO receipts
+           (id, kind, number, seq_date, seq_no, order_id, subtotal_minor,
+            item_discount_minor, order_discount_minor, tax_minor, total_minor,
+            paid_minor, refund_minor, currency, payload_json, issued_by, issued_at,
+            loyalty_customer_id, loyalty_discount_minor, loyalty_reward_used)
+         VALUES (?, 'order', ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)`).bind(receiptId, seq.number, seq.seqDate, seq.seqNo, order.id, fresh.subtotal_minor, fresh.order_discount_minor, fresh.tax_minor, totalMinor, totalMinor, settings.currency, JSON.stringify(payload), staff.id, now, ticket?.customerId ?? null, loyaltyDiscount, ticket?.rewardUsed ?? 0)
+    ];
+    if (ticket)
+      statements.push(...loyaltyStatements(c.env.DB, ticket, receiptId, now, { orderId: order.id }));
+    for (const tender of tenders)
+      statements.push(c.env.DB.prepare(`INSERT INTO payments
+             (id, order_id, amount_minor, direction, kind, method, reference, taken_by, created_at)
+           VALUES (?, ?, ?, 1, 'settle', ?, ?, ?, ?)`).bind(tender.id, order.id, tender.amountMinor, tender.method, tender.reference, staff.id, now));
+    try {
+      await c.env.DB.batch(statements);
+    } catch (error) {
+      console.error("order settle failed", error);
+      return fail(c, 409, "settle", "Could not settle the order. Please retry.");
+    }
+    await audit(c, "order.settle", "orders", order.id, null, {
+      totalMinor,
+      payments: tenders.map((tender) => ({
+        method: tender.method,
+        amountMinor: tender.amountMinor
+      })),
+      receiptId,
+      receiptNumber: seq.number,
+      loyalty: ticket ? {
+        cardCode: ticket.cardCode,
+        rewardUsed: ticket.rewardUsed,
+        discountMinor: ticket.discountMinor,
+        stamps: ticket.stamps,
+        rewardsAfter: ticket.rewardsAfter
+      } : null
+    });
+    return c.json({
+      receiptId,
+      receiptNumber: seq.number,
+      board: await board(c.env.DB, staff, settings)
+    });
+  });
+  app.post("/api/orders/:id/void", async (c) => {
+    if (!canManage(c.get("staff")))
+      return fail(c, 403, "role", "Only an admin can void an order.");
+    const settings = await getSettings(c.env.DB);
+    if (!settings)
+      return fail(c, 503, "settings", "Settings are missing.");
+    const order = await loadOrder(c.env.DB, c.req.param("id"));
+    if (!order)
+      return fail(c, 404, "order", "Order not found.");
+    if (order.status !== "open")
+      return fail(c, 409, "order_closed", "This order is already closed.");
+    const body = await c.req.json().catch(() => null);
+    const reason = typeof body?.reason === "string" && body.reason.trim() ? body.reason.trim().slice(0, 200) : null;
+    const approval = await requireApproval(c, Number(order.total_minor ?? 0), body?.approvalSecret);
+    if (!approval.ok)
+      return approval.response;
+    const applied = await activeCoupon(c.env.DB, order.id);
+    if (applied)
+      await releaseRedemption(c.env.DB, applied.redemption_id, applied.id);
+    const now = nowIso();
+    await c.env.DB.batch([
+      c.env.DB.prepare(`UPDATE orders SET status = 'void', voided_at = ?, void_reason = ?,
+           order_discount_minor = 0, updated_at = ? WHERE id = ?`).bind(now, reason, now, order.id),
+      c.env.DB.prepare(`UPDATE order_items SET status = 'void', voided_at = ?, voided_by = ?,
+           void_reason = COALESCE(void_reason, ?), approval_by = ?, updated_at = ?
+         WHERE order_id = ? AND status = 'active'`).bind(now, c.get("staff").id, reason ?? "order void", approval.approvedBy, now, order.id)
+    ]);
+    await audit(c, "order.void", "orders", order.id, { status: "open" }, {
+      status: "void",
+      reason,
+      totalMinor: order.total_minor,
+      approvedBy: approval.approvedBy
+    });
+    return c.json({ board: await board(c.env.DB, c.get("staff"), settings) });
+  });
+}
+
+// src/worker/reports.ts
+var DAY_MS = 86400000;
+var num = (value) => Number(value ?? 0);
+function shiftDate(date, days) {
+  const at = new Date(`${date}T12:00:00Z`);
+  at.setUTCDate(at.getUTCDate() + days);
+  return at.toISOString().slice(0, 10);
+}
+function resolveRange(settings, preset, from, to) {
+  const today = localDate(settings);
+  if (preset === "today")
+    return { from: today, to: today };
+  if (preset === "week")
+    return { from: shiftDate(today, -6), to: today };
+  if (preset === "month")
+    return { from: `${today.slice(0, 7)}-01`, to: today };
+  return { from, to };
+}
+function registerReports(app) {
+  app.get("/api/reports/sales", async (c) => {
+    if (!canManage(c.get("staff")))
+      return fail(c, 403, "role", "Only an admin can read reports.");
+    const settings = await getSettings(c.env.DB);
+    if (!settings)
+      return fail(c, 503, "settings", "Settings are missing.");
+    const preset = c.req.query("preset") ?? "week";
+    const today = localDate(settings);
+    const rawFrom = (c.req.query("from") ?? "").trim();
+    const rawTo = (c.req.query("to") ?? "").trim() || today;
+    if (preset === "custom") {
+      if (!isDate(rawFrom) || !isDate(rawTo))
+        return fail(c, 400, "range", "Use YYYY-MM-DD dates for a custom range.");
+    }
+    const { from, to } = resolveRange(settings, preset, rawFrom, rawTo);
+    if (!isDate(from) || !isDate(to))
+      return fail(c, 400, "range", "Use YYYY-MM-DD dates.");
+    if (to < from)
+      return fail(c, 400, "range", "The end date must be on or after the start date.");
+    const days = Math.round((dayStart(settings, to).getTime() - dayStart(settings, from).getTime()) / DAY_MS) + 1;
+    if (days > 366)
+      return fail(c, 400, "range", "Choose a range of a year or less.");
+    const startIso = dayStart(settings, from).toISOString();
+    const endIso = new Date(dayStart(settings, to).getTime() + DAY_MS).toISOString();
+    const generatedAt = new Date().toISOString();
+    const [
+      sessions,
+      orders,
+      receipts,
+      tenders,
+      refunds,
+      items,
+      categories,
+      daily,
+      bookings,
+      staff,
+      coupons,
+      loyalty,
+      topCards,
+      deviceUsage,
+      tableUsage
+    ] = await Promise.all([
+      c.env.DB.prepare(`SELECT COUNT(*) AS count,
+                COALESCE(SUM(billed_minutes), 0) AS minutes,
+                COALESCE(SUM(time_amount_minor), 0) AS play,
+                COALESCE(SUM(items_amount_minor), 0) AS items,
+                COALESCE(SUM(discount_minor), 0) AS discounts
+           FROM play_sessions
+          WHERE status = 'closed' AND ended_at >= ? AND ended_at < ?`).bind(startIso, endIso).first(),
+      c.env.DB.prepare(`SELECT COUNT(*) AS count,
+                COALESCE(SUM(subtotal_minor), 0) AS items,
+                COALESCE(SUM(order_discount_minor), 0) AS discounts
+           FROM orders
+          WHERE kind IN ('counter','takeaway') AND status = 'settled'
+            AND settled_at >= ? AND settled_at < ?`).bind(startIso, endIso).first(),
+      c.env.DB.prepare(`SELECT kind, COUNT(*) AS count, COALESCE(SUM(total_minor), 0) AS total
+           FROM receipts
+          WHERE voided_at IS NULL AND kind IN ('session','order')
+            AND seq_date >= ? AND seq_date <= ?
+          GROUP BY kind`).bind(from, to).all(),
+      c.env.DB.prepare(`SELECT method, COUNT(*) AS count,
+                COALESCE(SUM(CASE WHEN direction = 1 THEN amount_minor
+                                  ELSE -amount_minor END), 0) AS net
+           FROM payments
+          WHERE voided_at IS NULL AND created_at >= ? AND created_at < ?
+          GROUP BY method
+          ORDER BY net DESC`).bind(startIso, endIso).all(),
+      c.env.DB.prepare(`SELECT COALESCE(SUM(amount_minor), 0) AS total
+           FROM payments
+          WHERE kind = 'refund' AND voided_at IS NULL
+            AND created_at >= ? AND created_at < ?`).bind(startIso, endIso).first(),
+      c.env.DB.prepare(`SELECT oi.name_snapshot AS name, oi.category_snapshot AS category,
+                SUM(oi.qty) AS qty, SUM(oi.line_total_minor) AS amount
+           FROM order_items oi
+           JOIN orders o ON o.id = oi.order_id
+          WHERE oi.status = 'active' AND o.status = 'settled'
+            AND o.settled_at >= ? AND o.settled_at < ?
+          GROUP BY oi.name_snapshot, oi.category_snapshot
+          ORDER BY amount DESC, qty DESC
+          LIMIT 12`).bind(startIso, endIso).all(),
+      c.env.DB.prepare(`SELECT COALESCE(NULLIF(oi.category_snapshot, ''), 'أخرى') AS name,
+                SUM(oi.qty) AS qty, SUM(oi.line_total_minor) AS amount
+           FROM order_items oi
+           JOIN orders o ON o.id = oi.order_id
+          WHERE oi.status = 'active' AND o.status = 'settled'
+            AND o.settled_at >= ? AND o.settled_at < ?
+          GROUP BY COALESCE(NULLIF(oi.category_snapshot, ''), 'أخرى')
+          ORDER BY amount DESC`).bind(startIso, endIso).all(),
+      c.env.DB.prepare(`SELECT seq_date AS date, COUNT(*) AS receipts, COALESCE(SUM(total_minor), 0) AS total
+           FROM receipts
+          WHERE voided_at IS NULL AND kind IN ('session','order')
+            AND seq_date >= ? AND seq_date <= ?
+          GROUP BY seq_date
+          ORDER BY seq_date`).bind(from, to).all(),
+      c.env.DB.prepare(`SELECT status, COUNT(*) AS count FROM bookings
+          WHERE starts_at >= ? AND starts_at < ?
+          GROUP BY status`).bind(startIso, endIso).all(),
+      c.env.DB.prepare(`SELECT s.full_name AS name, COUNT(*) AS receipts,
+                COALESCE(SUM(r.total_minor), 0) AS amount
+           FROM receipts r
+           JOIN staff s ON s.id = r.issued_by
+          WHERE r.voided_at IS NULL AND r.kind IN ('session','order')
+            AND r.seq_date >= ? AND r.seq_date <= ?
+          GROUP BY r.issued_by, s.full_name
+          ORDER BY amount DESC`).bind(from, to).all(),
+      c.env.DB.prepare(`SELECT COUNT(*) AS count, COALESCE(SUM(amount_minor), 0) AS amount
+           FROM coupon_redemptions
+          WHERE voided_at IS NULL AND created_at >= ? AND created_at < ?`).bind(startIso, endIso).first(),
+      c.env.DB.prepare(`SELECT
+           (SELECT COUNT(*) FROM loyalty_customers) AS cards,
+           (SELECT COUNT(*) FROM loyalty_customers
+             WHERE created_at >= ? AND created_at < ?) AS new_cards,
+           (SELECT COALESCE(SUM(stamps), 0) FROM loyalty_customers) AS stamps_current,
+           (SELECT COALESCE(SUM(rewards), 0) FROM loyalty_customers) AS rewards_outstanding,
+           (SELECT COUNT(*) FROM loyalty_ledger
+             WHERE kind = 'stamp' AND created_at >= ? AND created_at < ?) AS stamps_issued,
+           (SELECT COUNT(*) FROM loyalty_ledger
+             WHERE kind = 'reward' AND created_at >= ? AND created_at < ?) AS rewards_earned,
+           (SELECT COUNT(*) FROM loyalty_ledger
+             WHERE kind = 'redeem' AND created_at >= ? AND created_at < ?) AS rewards_redeemed,
+           (SELECT COALESCE(SUM(loyalty_discount_minor), 0) FROM receipts
+             WHERE voided_at IS NULL AND seq_date >= ? AND seq_date <= ?) AS discount`).bind(startIso, endIso, startIso, endIso, startIso, endIso, startIso, endIso, from, to).first(),
+      c.env.DB.prepare(`SELECT name, card_code, stamps, rewards, lifetime_stamps
+           FROM loyalty_customers
+          ORDER BY lifetime_stamps DESC, created_at
+          LIMIT 5`).all(),
+      c.env.DB.prepare(`SELECT d.label, dt.code AS type_code,
+                COUNT(DISTINCT sd.session_id) AS sessions,
+                COALESCE(SUM(sd.minutes_billed), 0) AS minutes,
+                COALESCE(SUM(sd.amount_minor), 0) AS amount
+           FROM session_devices sd
+           JOIN play_sessions ps ON ps.id = sd.session_id
+           JOIN devices d ON d.id = sd.device_id
+           JOIN device_types dt ON dt.id = d.device_type_id
+          WHERE ps.status = 'closed' AND ps.ended_at >= ? AND ps.ended_at < ?
+          GROUP BY sd.device_id, d.label, dt.code
+          ORDER BY minutes DESC, amount DESC`).bind(startIso, endIso).all(),
+      c.env.DB.prepare(`SELECT COALESCE(ct.name, 'بدون طاولة') AS name, COUNT(*) AS sessions,
+                COALESCE(SUM(ps.billed_minutes), 0) AS minutes,
+                COALESCE(SUM(ps.time_amount_minor), 0) AS amount
+           FROM play_sessions ps
+           LEFT JOIN cafe_tables ct ON ct.id = ps.table_id
+          WHERE ps.status = 'closed' AND ps.ended_at >= ? AND ps.ended_at < ?
+          GROUP BY ps.table_id, ct.name
+          ORDER BY minutes DESC, amount DESC`).bind(startIso, endIso).all()
+    ]);
+    const receiptsByKind = new Map((receipts.results ?? []).map((row) => [row.kind, { count: num(row.count), total: num(row.total) }]));
+    const sessionRevenueMinor = receiptsByKind.get("session")?.total ?? 0;
+    const orderRevenueMinor = receiptsByKind.get("order")?.total ?? 0;
+    const sessionsCount = num(sessions?.count);
+    const ordersCount = num(orders?.count);
+    const byDate = new Map((daily.results ?? []).map((row) => [row.date, { total: num(row.total), count: num(row.receipts) }]));
+    const series = [];
+    for (let index = 0;index < days; index += 1) {
+      const date = shiftDate(from, index);
+      const row = byDate.get(date);
+      series.push({ date, revenueMinor: row?.total ?? 0, receipts: row?.count ?? 0 });
+    }
+    const bookingCounts = new Map((bookings.results ?? []).map((row) => [row.status, num(row.count)]));
+    return c.json({
+      cafeName: settings.cafe_name,
+      range: { from, to, days, preset },
+      today,
+      timezone: settings.timezone,
+      generatedAt,
+      currency: {
+        symbol: settings.currency_symbol,
+        decimals: settings.currency_decimals
+      },
+      totals: {
+        revenueMinor: sessionRevenueMinor + orderRevenueMinor,
+        sessionRevenueMinor,
+        orderRevenueMinor,
+        playMinor: num(sessions?.play),
+        itemsMinor: num(sessions?.items) + num(orders?.items),
+        discountsMinor: num(sessions?.discounts) + num(orders?.discounts),
+        refundsMinor: num(refunds?.total),
+        sessionsCount,
+        ordersCount,
+        receiptsCount: (receiptsByKind.get("session")?.count ?? 0) + (receiptsByKind.get("order")?.count ?? 0),
+        billedMinutes: num(sessions?.minutes),
+        avgSessionMinor: sessionsCount > 0 ? Math.round(sessionRevenueMinor / sessionsCount) : 0
+      },
+      tenders: (tenders.results ?? []).map((row) => ({
+        method: row.method,
+        amountMinor: num(row.net),
+        count: num(row.count)
+      })),
+      categories: (categories.results ?? []).map((row) => ({
+        name: row.name,
+        qty: num(row.qty),
+        amountMinor: num(row.amount)
+      })),
+      items: (items.results ?? []).map((row) => ({
+        name: row.name,
+        category: row.category,
+        qty: num(row.qty),
+        amountMinor: num(row.amount)
+      })),
+      daily: series,
+      staff: (staff.results ?? []).map((row) => ({
+        name: row.name,
+        receipts: num(row.receipts),
+        amountMinor: num(row.amount)
+      })),
+      bookings: {
+        total: [...bookingCounts.values()].reduce((sum, value) => sum + value, 0),
+        completed: bookingCounts.get("completed") ?? 0,
+        cancelled: bookingCounts.get("cancelled") ?? 0,
+        noShow: bookingCounts.get("no_show") ?? 0,
+        live: (bookingCounts.get("pending") ?? 0) + (bookingCounts.get("confirmed") ?? 0) + (bookingCounts.get("seated") ?? 0)
+      },
+      coupons: { count: num(coupons?.count), amountMinor: num(coupons?.amount) },
+      loyalty: {
+        cards: num(loyalty?.cards),
+        newCards: num(loyalty?.new_cards),
+        stampsCurrent: num(loyalty?.stamps_current),
+        rewardsOutstanding: num(loyalty?.rewards_outstanding),
+        stampsIssued: num(loyalty?.stamps_issued),
+        rewardsEarned: num(loyalty?.rewards_earned),
+        rewardsRedeemed: num(loyalty?.rewards_redeemed),
+        discountMinor: num(loyalty?.discount),
+        topCards: (topCards.results ?? []).map((row) => ({
+          name: row.name,
+          cardCode: row.card_code,
+          stamps: num(row.stamps),
+          rewards: num(row.rewards),
+          lifetimeStamps: num(row.lifetime_stamps)
+        }))
+      },
+      usage: {
+        devices: (deviceUsage.results ?? []).map((row) => ({
+          label: row.label,
+          typeCode: row.type_code,
+          sessions: num(row.sessions),
+          minutes: num(row.minutes),
+          amountMinor: num(row.amount)
+        })),
+        tables: (tableUsage.results ?? []).map((row) => ({
+          name: row.name,
+          sessions: num(row.sessions),
+          minutes: num(row.minutes),
+          amountMinor: num(row.amount)
+        }))
+      }
+    });
+  });
+}
+
+// src/worker/deviceLog.ts
+function registerDeviceLog(app) {
+  app.get("/api/admin/login-log", async (c) => {
+    if (c.get("staff").role !== "superadmin")
+      return fail(c, 403, "role", "Only the owner can read the sign-in log.");
+    const now = nowIso();
+    const rows = await c.env.DB.prepare(`SELECT ss.id, ss.staff_id, ss.device_id, ss.ip, ss.user_agent, ss.created_at,
+              ss.last_seen_at, ss.expires_at, ss.revoked_at,
+              s.full_name, s.role,
+              (SELECT COUNT(*) FROM staff_sessions prev
+                WHERE prev.staff_id = ss.staff_id AND prev.device_id IS NOT NULL
+                  AND prev.device_id = ss.device_id AND prev.created_at < ss.created_at)
+                AS seen_before
+         FROM staff_sessions ss
+         JOIN staff s ON s.id = ss.staff_id
+        ORDER BY ss.created_at DESC
+        LIMIT 200`).all();
+    return c.json({
+      entries: (rows.results ?? []).map((row) => ({
+        id: row.id,
+        staffName: row.full_name,
+        role: row.role,
+        deviceId: row.device_id,
+        newDevice: Boolean(row.device_id) && Number(row.seen_before ?? 0) === 0,
+        ip: row.ip,
+        userAgent: row.user_agent,
+        createdAt: row.created_at,
+        lastSeenAt: row.last_seen_at,
+        active: !row.revoked_at && row.expires_at > now
+      }))
+    });
+  });
+  app.post("/api/admin/login-log/:id/revoke", async (c) => {
+    if (c.get("staff").role !== "superadmin")
+      return fail(c, 403, "role", "Only the owner can end a sign-in.");
+    const id = c.req.param("id");
+    const row = await c.env.DB.prepare("SELECT id, staff_id, device_id, revoked_at FROM staff_sessions WHERE id = ?").bind(id).first();
+    if (!row)
+      return fail(c, 404, "session", "That sign-in was not found.");
+    if (row.revoked_at)
+      return c.json({ ok: true });
+    const now = nowIso();
+    await c.env.DB.prepare("UPDATE staff_sessions SET revoked_at = ? WHERE id = ?").bind(now, id).run();
+    await audit(c, "session.revoke", "staff_sessions", id, null, {
+      staffId: row.staff_id,
+      deviceId: row.device_id
+    });
+    return c.json({ ok: true });
+  });
+}
+
+// src/worker/auditLog.ts
+var DAY_MS2 = 86400000;
+function shiftDate2(date, days) {
+  const at = new Date(`${date}T12:00:00Z`);
+  at.setUTCDate(at.getUTCDate() + days);
+  return at.toISOString().slice(0, 10);
+}
+function parsed(raw) {
+  if (!raw)
+    return null;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+function registerAuditLog(app) {
+  app.get("/api/admin/audit", async (c) => {
+    if (c.get("staff").role !== "superadmin")
+      return fail(c, 403, "role", "Only the owner can read the audit trail.");
+    const settings = await getSettings(c.env.DB);
+    if (!settings)
+      return fail(c, 503, "settings", "Settings are missing.");
+    const rawDays = Number(c.req.query("days") ?? 1);
+    const days = Number.isInteger(rawDays) ? Math.min(90, Math.max(1, rawDays)) : 1;
+    const action = (c.req.query("action") ?? "").trim().slice(0, 80);
+    const q = (c.req.query("q") ?? "").trim().slice(0, 80);
+    const today = localDate(settings);
+    const from = shiftDate2(today, -(days - 1));
+    const startIso = dayStart(settings, from).toISOString();
+    const endIso = new Date(dayStart(settings, today).getTime() + DAY_MS2).toISOString();
+    const where = ["a.created_at >= ?", "a.created_at < ?"];
+    const binds = [startIso, endIso];
+    if (action) {
+      where.push("a.action LIKE ?");
+      binds.push(`%${action}%`);
+    }
+    if (q) {
+      where.push("(a.entity_id LIKE ? OR a.action LIKE ?)");
+      binds.push(`%${q}%`, `%${q}%`);
+    }
+    const rows = await c.env.DB.prepare(`SELECT a.id, a.action, a.entity_type, a.entity_id, a.before_json,
+              a.after_json, a.actor_role, a.created_at, s.full_name AS actor_name
+         FROM audit_log a
+         LEFT JOIN staff s ON s.id = a.actor_id
+        WHERE ${where.join(" AND ")}
+        ORDER BY a.created_at DESC
+        LIMIT 300`).bind(...binds).all();
+    return c.json({
+      days,
+      from,
+      to: today,
+      timezone: settings.timezone,
+      entries: (rows.results ?? []).map((row) => ({
+        id: row.id,
+        actorName: row.actor_name,
+        actorRole: row.actor_role,
+        action: row.action,
+        entityType: row.entity_type,
+        entityId: row.entity_id,
+        before: parsed(row.before_json),
+        after: parsed(row.after_json),
+        createdAt: row.created_at
+      }))
+    });
+  });
+}
+
+// src/worker/backup.ts
+var BACKUP_TABLES = [
+  "staff",
+  "settings",
+  "device_types",
+  "cafe_tables",
+  "product_categories",
+  "products",
+  "devices",
+  "cafe_table_devices",
+  "shifts",
+  "shift_tenders",
+  "loyalty_customers",
+  "bookings",
+  "booking_devices",
+  "play_sessions",
+  "session_devices",
+  "orders",
+  "order_items",
+  "events",
+  "event_tickets",
+  "payments",
+  "coupons",
+  "coupon_targets",
+  "coupon_redemptions",
+  "receipts",
+  "loyalty_ledger",
+  "audit_log",
+  "report_runs",
+  "backups"
+];
+var MAX_RESTORE_ROWS = 4000;
+var MAX_RESTORE_BYTES = 8 * 1024 * 1024;
+var quote = (name) => `"${name.replace(/"/g, '""')}"`;
+var STAFF_REFS = {
+  staff: ["created_by"],
+  settings: ["updated_by"],
+  shifts: ["staff_id", "closed_by"],
+  bookings: ["created_by", "cancelled_by"],
+  play_sessions: ["opened_by", "closed_by"],
+  session_devices: ["added_by"],
+  orders: ["created_by"],
+  order_items: ["voided_by", "approval_by", "added_by"],
+  events: ["created_by"],
+  event_tickets: ["created_by"],
+  payments: ["taken_by", "approved_by"],
+  coupons: ["created_by"],
+  coupon_redemptions: ["redeemed_by"],
+  loyalty_customers: ["created_by"],
+  loyalty_ledger: ["actor_id"],
+  receipts: ["issued_by"],
+  report_runs: ["generated_by"],
+  backups: ["created_by"],
+  audit_log: ["actor_id"]
+};
+async function columnsOf(db, table) {
+  const info = await db.prepare(`SELECT name, "notnull" FROM pragma_table_info('${table.replace(/'/g, "''")}')`).all();
+  return info.results ?? [];
+}
+function registerBackup(app) {
+  app.get("/api/admin/backup", async (c) => {
+    if (c.get("staff").role !== "superadmin")
+      return fail(c, 403, "role", "Only the owner can download a backup.");
+    const tables = {};
+    const counts = {};
+    for (const table of BACKUP_TABLES) {
+      const rows = await c.env.DB.prepare(`SELECT * FROM ${quote(table)}`).all();
+      tables[table] = rows.results ?? [];
+      counts[table] = tables[table].length;
+    }
+    return c.json({
+      app: "respawn-portal",
+      version: 1,
+      exportedAt: nowIso(),
+      tables,
+      counts
+    });
+  });
+  app.post("/api/admin/restore", async (c) => {
+    if (c.get("staff").role !== "superadmin")
+      return fail(c, 403, "role", "Only the owner can restore a backup.");
+    const contentLength = Number(c.req.header("Content-Length") ?? 0);
+    if (contentLength > MAX_RESTORE_BYTES)
+      return fail(c, 413, "too_large", "The backup file is larger than 8 MB.");
+    const body = await c.req.json().catch(() => null);
+    const data = body?.data;
+    const confirm = body?.confirm;
+    if (confirm !== "RESTORE")
+      return fail(c, 400, "confirm", "Type RESTORE to confirm replacing the data.");
+    if (!data || data.app !== "respawn-portal" || !data.tables)
+      return fail(c, 400, "backup", "This is not a RESPAWN portal backup file.");
+    const restoredSettings = Array.isArray(data.tables.settings) ? data.tables.settings : [];
+    if (!restoredSettings.some((row) => row?.id === "default"))
+      return fail(c, 400, "backup", "The backup has no settings row; restore refused.");
+    const staff = c.get("staff");
+    const restoredStaff = Array.isArray(data.tables.staff) ? data.tables.staff : [];
+    const owner = restoredStaff.find((row) => row?.id === staff.id && row?.role === "superadmin");
+    if (!owner)
+      return fail(c, 400, "backup_owner", "The backup does not contain your owner account; restore refused.");
+    let totalRows = 0;
+    for (const table of BACKUP_TABLES) {
+      const rows = data.tables[table];
+      if (rows == null)
+        continue;
+      if (!Array.isArray(rows))
+        return fail(c, 400, "backup", `Table ${table} is not a list.`);
+      totalRows += rows.length;
+    }
+    if (totalRows > MAX_RESTORE_ROWS)
+      return fail(c, 413, "too_large", "This backup is too large for the in-portal restore; use the command-line restore.");
+    const staffIds = new Set(restoredStaff.map((row) => String(row?.id ?? "")));
+    const currentToken = readCookie(c.req.raw, sessionCookieName) || c.req.header(sessionTokenHeader) || null;
+    const now = nowIso();
+    const statements = [];
+    for (const table of [...BACKUP_TABLES].reverse())
+      statements.push(c.env.DB.prepare(`DELETE FROM ${quote(table)}`));
+    for (const table of BACKUP_TABLES) {
+      const rows = data.tables[table];
+      if (!Array.isArray(rows) || rows.length === 0)
+        continue;
+      const columns = await columnsOf(c.env.DB, table);
+      if (!columns.length)
+        return fail(c, 400, "backup", `Unknown table ${table}.`);
+      for (const raw of rows) {
+        if (!raw || typeof raw !== "object")
+          return fail(c, 400, "backup", `A row in ${table} is not an object.`);
+        const row = raw;
+        for (const column of STAFF_REFS[table] ?? []) {
+          const value = row[column];
+          if (value == null || staffIds.has(String(value)))
+            continue;
+          const meta = columns.find((entry) => entry.name === column);
+          if (!meta)
+            continue;
+          if (meta.notnull)
+            return fail(c, 409, "backup_fk", `The backup's ${table}.${column} points at a missing staff account.`);
+          row[column] = null;
+        }
+        const keys = columns.map((column) => column.name).filter((column) => (column in row));
+        if (!keys.length)
+          return fail(c, 400, "backup", `A row in ${table} has no known columns.`);
+        statements.push(c.env.DB.prepare(`INSERT INTO ${quote(table)} (${keys.map(quote).join(", ")})
+             VALUES (${keys.map(() => "?").join(", ")})`).bind(...keys.map((key) => row[key] ?? null)));
+      }
+    }
+    if (currentToken) {
+      const expires = new Date(Date.now() + sessionHours * 3600000).toISOString();
+      statements.push(c.env.DB.prepare(`INSERT INTO staff_sessions
+             (id, staff_id, token_hash, created_at, last_seen_at, expires_at)
+           VALUES (?, ?, ?, ?, ?, ?)`).bind(crypto.randomUUID(), staff.id, await sha2562(currentToken), now, now, expires));
+    }
+    statements.push((await auditStatement(c.env.DB, {
+      actorId: staff.id,
+      actorRole: "superadmin",
+      actorName: staff.full_name,
+      action: "backup.restore",
+      entityType: "settings",
+      entityId: "default",
+      after: { rows: totalRows, exportedAt: data.exportedAt ?? null }
+    })).statement);
+    try {
+      await c.env.DB.batch(statements);
+    } catch (error) {
+      console.error("restore failed", error);
+      return fail(c, 409, "restore", "The restore failed and nothing was changed.");
+    }
+    return c.json({ ok: true, rows: totalRows });
+  });
+}
+
+// src/worker/device.ts
+var COOKIE2 = "respawn_device";
+var SECRET_NAME = "device_cookie";
+var MAX_AGE = 2 * 365 * 24 * 60 * 60;
+var encoder = new TextEncoder;
+var keyCache = new WeakMap;
+function base64url(bytes) {
+  let binary = "";
+  for (const byte of bytes)
+    binary += String.fromCharCode(byte);
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+async function hmacKey(db) {
+  const cached = keyCache.get(db);
+  if (cached)
+    return cached;
+  const pending = (async () => {
+    const read = () => db.prepare("SELECT value FROM app_secrets WHERE name = ?").bind(SECRET_NAME).first();
+    let value = (await read())?.value;
+    if (!value) {
+      value = base64url(crypto.getRandomValues(new Uint8Array(32)));
+      await db.prepare("INSERT OR IGNORE INTO app_secrets (name, value, created_at) VALUES (?, ?, ?)").bind(SECRET_NAME, value, new Date().toISOString()).run();
+      value = (await read())?.value ?? value;
+    }
+    return crypto.subtle.importKey("raw", encoder.encode(value), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  })();
+  keyCache.set(db, pending);
+  return pending;
+}
+async function sign(db, id) {
+  const key = await hmacKey(db);
+  const signature = await crypto.subtle.sign("HMAC", key, encoder.encode(`device:${id}`));
+  return base64url(new Uint8Array(signature));
+}
+function sameText(a, b) {
+  if (a.length !== b.length)
+    return false;
+  let diff = 0;
+  for (let i = 0;i < a.length; i += 1)
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+function isSecure(request) {
+  if (new URL(request.url).protocol === "https:")
+    return true;
+  const forwarded = request.headers.get("X-Forwarded-Proto")?.split(",")[0]?.trim().toLowerCase();
+  if (forwarded === "https")
+    return true;
+  return /"scheme"\s*:\s*"https"/.test(request.headers.get("CF-Visitor") || "");
+}
+function deviceCookie(id, signature, request) {
+  const secure = isSecure(request);
+  return [
+    `${COOKIE2}=${id}.${signature}`,
+    "Path=/",
+    "HttpOnly",
+    secure ? "SameSite=None; Secure" : "SameSite=Lax",
+    `Max-Age=${MAX_AGE}`
+  ].join("; ");
+}
+async function deviceIdFrom(c) {
+  const raw = readCookie(c.req.raw, COOKIE2);
+  if (!raw)
+    return null;
+  const [id, signature] = raw.split(".");
+  if (!id || !signature)
+    return null;
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id))
+    return null;
+  return sameText(signature, await sign(c.env.DB, id)) ? id : null;
+}
+async function ensureDeviceId(c) {
+  const existing = await deviceIdFrom(c);
+  if (existing)
+    return existing;
+  const id = crypto.randomUUID();
+  c.header("Set-Cookie", deviceCookie(id, await sign(c.env.DB, id), c.req.raw), { append: true });
+  return id;
+}
+
+// src/worker/app.ts
+function cookieFor(c, token) {
+  c.header("Set-Cookie", sessionCookie(token, c.req.raw), { append: true });
+}
+async function startSession(c, staffId, deviceId) {
+  const token = newToken();
+  const tokenHash = await sha2562(token);
+  const now = new Date;
+  const expires = new Date(now.getTime() + sessionHours * 3600000);
+  const ip = c.req.header("CF-Connecting-IP") || c.req.header("X-Forwarded-For") || undefined;
+  await c.env.DB.prepare(`INSERT INTO staff_sessions
+       (id, staff_id, token_hash, created_at, last_seen_at, expires_at, ip, user_agent, device_id)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).bind(crypto.randomUUID(), staffId, tokenHash, now.toISOString(), now.toISOString(), expires.toISOString(), ip ?? null, (c.req.header("User-Agent") || "").slice(0, 300), deviceId).run();
+  return token;
+}
+function sessionToken(c) {
+  return readCookie(c.req.raw, sessionCookieName) || c.req.header(sessionTokenHeader) || null;
+}
+async function currentStaff(c) {
+  const token = sessionToken(c);
+  if (!token)
+    return null;
+  const tokenHash = await sha2562(token);
+  const row = await c.env.DB.prepare(`SELECT s.* FROM staff_sessions ss
+       JOIN staff s ON s.id = ss.staff_id
+     WHERE ss.token_hash = ? AND ss.revoked_at IS NULL AND ss.expires_at > ?
+       AND s.status = 'active' AND s.deleted_at IS NULL
+       AND (s.password_hash IS NOT NULL OR s.pin_hash IS NOT NULL)`).bind(tokenHash, nowIso()).first();
+  if (!row)
+    return null;
+  await c.env.DB.prepare("UPDATE staff_sessions SET last_seen_at = ? WHERE token_hash = ?").bind(nowIso(), tokenHash).run();
+  return row;
+}
+var hasCredential = `(password_hash IS NOT NULL OR pin_hash IS NOT NULL)`;
+async function staffCount(c) {
+  const row = await c.env.DB.prepare(`SELECT COUNT(*) AS n FROM staff WHERE ${hasCredential}`).first();
+  return Number(row?.n ?? 0);
+}
+function createApp() {
+  const app = new Hono2;
+  app.get("/api/health", async (c) => {
+    try {
+      await ensureSchema(c.env.DB);
+      return c.json({ ok: true, db: "ready" });
+    } catch (error) {
+      console.error("health schema check failed", error);
+      return c.json({ ok: true, db: "error" });
+    }
+  });
+  app.use("/api/*", async (c, next) => {
+    c.header("Cache-Control", "private, no-store");
+    if (!["GET", "HEAD"].includes(c.req.method) && !sameOrigin(c.req.raw, c.env))
+      return fail(c, 403, "cross_origin", "Cross-origin request refused.");
+    await next();
+  });
+  const smallBody = bodyLimit({
+    maxSize: 32 * 1024,
+    onError: (c) => fail(c, 413, "too_large", "Request is too large.")
+  });
+  app.use("/api/*", async (c, next) => {
+    if (c.req.path === "/api/admin/restore")
+      return next();
+    return smallBody(c, next);
+  });
+  app.use("/api/*", async (c, next) => {
+    try {
+      await ensureSchema(c.env.DB);
+    } catch (error) {
+      console.error("schema check failed", c.req.path, error);
+      return fail(c, 503, "database", "The database is not ready. Please try again.");
+    }
+    await next();
+  });
+  app.get("/api/session", async (c) => {
+    const [count, settings, staff] = await Promise.all([
+      staffCount(c),
+      getSettings(c.env.DB),
+      currentStaff(c)
+    ]);
+    return c.json({
+      setupRequired: count === 0,
+      staff: staff ? publicStaff(staff) : null,
+      settings: settings ? {
+        cafeName: settings.cafe_name,
+        currency: settings.currency,
+        currencySymbol: settings.currency_symbol,
+        currencyDecimals: settings.currency_decimals,
+        timezone: settings.timezone,
+        locale: settings.default_locale,
+        taxRateBp: settings.tax_rate_bp,
+        taxInclusive: settings.tax_inclusive,
+        maxSessionMinutes: settings.max_session_minutes,
+        closingTime: settings.closing_time,
+        approvalThresholdMinor: settings.approval_threshold_minor
+      } : null
+    });
+  });
+  app.post("/api/setup", async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const fullName = typeof body?.fullName === "string" ? body.fullName.trim() : "";
+    const email = typeof body?.email === "string" ? body.email.trim().toLowerCase() : "";
+    const password = typeof body?.password === "string" ? body.password : "";
+    if (fullName.length < 2 || fullName.length > 80)
+      return fail(c, 400, "name", "Enter the owner name.");
+    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email) || email.length > 160)
+      return fail(c, 400, "email", "Enter a valid e-mail address.");
+    if (password.length < 8 || password.length > 200)
+      return fail(c, 400, "password", "Use at least 8 characters.");
+    if (await staffCount(c) > 0)
+      return fail(c, 409, "setup_done", "This portal already has an owner.");
+    const id = crypto.randomUUID();
+    const now = nowIso();
+    const passwordHash = await hashSecret(password);
+    const legacy = await c.env.DB.prepare(`SELECT id FROM staff
+        WHERE password_hash IS NULL AND pin_hash IS NULL
+          AND role IN ('owner', 'superadmin')
+        ORDER BY created_at LIMIT 1`).first();
+    let ownerId = null;
+    if (legacy) {
+      try {
+        await c.env.DB.prepare(`UPDATE staff
+              SET full_name = ?, email = ?, role = 'superadmin', login_kind = 'email',
+                  status = 'active', password_hash = ?, updated_at = ?
+            WHERE id = ?`).bind(fullName, email, passwordHash, now, legacy.id).run();
+        ownerId = legacy.id;
+      } catch (error) {
+        console.error("setup could not adopt the older owner row", error);
+      }
+    }
+    if (!ownerId) {
+      const inserted = await c.env.DB.prepare(`INSERT INTO staff
+           (id, full_name, role, login_kind, email, password_hash, created_at, updated_at)
+         SELECT ?, ?, 'superadmin', 'email', ?, ?, ?, ?
+         WHERE NOT EXISTS (SELECT 1 FROM staff WHERE ${hasCredential})`).bind(id, fullName, email, passwordHash, now, now).run();
+      if (!inserted.meta.changes)
+        return fail(c, 409, "setup_done", "This portal already has an owner.");
+      ownerId = id;
+    }
+    await writeAudit(c.env.DB, {
+      actorId: ownerId,
+      actorRole: "superadmin",
+      actorName: fullName,
+      action: "staff.setup",
+      entityType: "staff",
+      entityId: ownerId,
+      after: { fullName, email, role: "superadmin" }
+    });
+    const token = await startSession(c, ownerId, await ensureDeviceId(c));
+    cookieFor(c, token);
+    return c.json({
+      staff: publicStaff({
+        id: ownerId,
+        full_name: fullName,
+        role: "superadmin",
+        login_kind: "email",
+        email,
+        username: null
+      }),
+      sessionToken: token
+    }, 201);
+  });
+  app.post("/api/auth/login", async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const provider = body?.provider === "employee" ? "employee" : "admin";
+    const identifier = typeof body?.identifier === "string" ? body.identifier.trim().toLowerCase() : "";
+    const secret = typeof body?.secret === "string" ? body.secret : "";
+    if (!identifier || !secret)
+      return fail(c, 400, "credentials", "Enter your sign-in details.");
+    const row = provider === "employee" ? await c.env.DB.prepare(`SELECT * FROM staff WHERE username = ? AND login_kind = 'username'
+               AND deleted_at IS NULL`).bind(identifier).first() : await c.env.DB.prepare(`SELECT * FROM staff WHERE email = ? AND login_kind = 'email'
+               AND deleted_at IS NULL`).bind(identifier).first();
+    const generic = () => fail(c, 401, "invalid_credentials", "Those sign-in details do not match.");
+    if (!row || row.status !== "active") {
+      await verifySecret(secret, await hashSecret("not-a-real-account"));
+      return generic();
+    }
+    if (row.locked_until && row.locked_until > nowIso())
+      return fail(c, 423, "locked", `Too many attempts. Try again in ${lockMinutes} minutes.`);
+    if (provider === "employee" && !/^\d{4,8}$/.test(secret))
+      return fail(c, 400, "pin", "The PIN is 4 to 8 digits.");
+    const ok = await verifySecret(secret, provider === "employee" ? row.pin_hash : row.password_hash);
+    if (!ok) {
+      const attempts = row.failed_attempts + 1;
+      const lockUntil = attempts >= maxFailedAttempts ? new Date(Date.now() + lockMinutes * 60000).toISOString() : null;
+      await c.env.DB.prepare("UPDATE staff SET failed_attempts = ?, locked_until = ?, updated_at = ? WHERE id = ?").bind(attempts, lockUntil, nowIso(), row.id).run();
+      if (lockUntil)
+        return fail(c, 423, "locked", `Too many attempts. Try again in ${lockMinutes} minutes.`);
+      return generic();
+    }
+    await c.env.DB.prepare("UPDATE staff SET failed_attempts = 0, locked_until = NULL, last_login_at = ?, updated_at = ? WHERE id = ?").bind(nowIso(), nowIso(), row.id).run();
+    await writeAudit(c.env.DB, {
+      actorId: row.id,
+      actorRole: row.role,
+      actorName: row.full_name,
+      action: "auth.login",
+      entityType: "staff",
+      entityId: row.id
+    });
+    const token = await startSession(c, row.id, await ensureDeviceId(c));
+    cookieFor(c, token);
+    return c.json({ staff: publicStaff(row), sessionToken: token });
+  });
+  app.use("/api/*", async (c, next) => {
+    if (["/api/session", "/api/setup", "/api/auth/login", "/api/health"].includes(c.req.path))
+      return next();
+    const staff = await currentStaff(c);
+    if (!staff)
+      return fail(c, 401, "auth", "Sign in to continue.");
+    c.set("staff", staff);
+    await next();
+  });
+  app.post("/api/auth/logout", async (c) => {
+    const token = sessionToken(c);
+    if (token)
+      await c.env.DB.prepare("UPDATE staff_sessions SET revoked_at = ? WHERE token_hash = ?").bind(nowIso(), await sha2562(token)).run();
+    c.header("Set-Cookie", clearedCookie());
+    return c.json({ ok: true });
+  });
+  app.get("/api/foundation", async (c) => {
+    const staff = c.get("staff");
+    const [settings, counts, types, tables] = await Promise.all([
+      getSettings(c.env.DB),
+      countRows(c.env.DB),
+      c.env.DB.prepare("SELECT id, code, name, hourly_rate_minor, min_minutes FROM device_types ORDER BY sort_order").all(),
+      c.env.DB.prepare("SELECT id, name, zone, seats FROM cafe_tables WHERE deleted_at IS NULL ORDER BY sort_order").all()
+    ]);
+    const staffList = staff.role === "employee" ? null : await c.env.DB.prepare(`SELECT id, full_name, role, login_kind, email, username
+               FROM staff WHERE deleted_at IS NULL ORDER BY created_at`).all();
+    return c.json({
+      settings: settings && {
+        cafeName: settings.cafe_name,
+        currency: settings.currency,
+        currencySymbol: settings.currency_symbol,
+        currencyDecimals: settings.currency_decimals,
+        timezone: settings.timezone,
+        taxRateBp: settings.tax_rate_bp,
+        maxSessionMinutes: settings.max_session_minutes,
+        roundingMinutes: settings.rounding_minutes,
+        minimumChargeMinutes: settings.minimum_charge_minutes,
+        approvalThresholdMinor: settings.approval_threshold_minor,
+        ewalletName: settings.ewallet_name,
+        ewalletAddress: settings.ewallet_address,
+        hasQr: Boolean(settings.ewallet_qr_r2_key),
+        loyaltyEnabled: Boolean(settings.loyalty_enabled),
+        loyaltyStampGoal: Number(settings.loyalty_stamp_goal ?? 0),
+        loyaltyStampTrigger: settings.loyalty_stamp_trigger === "created" ? "created" : "honored",
+        loyaltyRewardKind: settings.loyalty_reward_kind === "fixed" ? "fixed" : "percent",
+        loyaltyRewardBp: Number(settings.loyalty_reward_bp ?? 0),
+        loyaltyRewardMinor: Number(settings.loyalty_reward_minor ?? 0)
+      },
+      counts,
+      deviceTypes: types.results ?? [],
+      tables: tables.results ?? [],
+      staff: staffList?.results?.map(publicStaff) ?? null
+    });
+  });
+  registerStage1(app);
+  registerStage2(app);
+  registerStage3(app);
+  registerStage4(app);
+  registerStaffAdmin(app);
+  registerMenu(app);
+  registerOrders(app);
+  registerCoupons(app);
+  registerLoyalty(app);
+  registerReports(app);
+  registerDeviceLog(app);
+  registerAuditLog(app);
+  registerBackup(app);
+  app.notFound((c) => c.req.path.startsWith("/api/") ? fail(c, 404, "not_found", "Endpoint not found.") : c.env.ASSETS.fetch(c.req.raw));
+  app.onError((error, c) => {
+    console.error("request failed", c.req.method, c.req.path, error);
+    return c.json({ error: { code: "server", message: "Something went wrong. Please try again." } }, 500);
+  });
+  return app;
+}
+
+// src/worker/pg/sql.ts
+var CHART = {
+  Y: "YYYY",
+  m: "MM",
+  d: "DD",
+  H: "HH24",
+  M: "MI",
+  S: "SS",
+  f: "SS.MS",
+  j: "DDD",
+  W: "WW"
+};
+function pgFormat(format) {
+  let out = "";
+  for (let index = 0;index < format.length; index += 1) {
+    const char = format[index];
+    if (char === "%" && index + 1 < format.length) {
+      index += 1;
+      const mapped = CHART[format[index]];
+      if (!mapped)
+        throw new Error(`strftime code %${format[index]} has no Postgres mapping`);
+      out += mapped;
+      continue;
+    }
+    out += char === '"' ? "\\\"" : `"${char}"`;
+  }
+  return out;
+}
+function rewritePragma(sql) {
+  return sql.replace(/pragma_table_info\s*\(\s*'((?:[^']|'')*)'\s*\)/gi, (_match, raw) => {
+    const table = raw.replace(/''/g, "'").replace(/'/g, "''");
+    return `(SELECT column_name AS name,
+       CASE data_type
+         WHEN 'bigint' THEN 'INTEGER'
+         WHEN 'integer' THEN 'INTEGER'
+         WHEN 'smallint' THEN 'INTEGER'
+         WHEN 'double precision' THEN 'REAL'
+         WHEN 'real' THEN 'REAL'
+         ELSE 'TEXT' END AS type,
+       CASE WHEN is_nullable = 'NO' THEN 1 ELSE 0 END AS "notnull",
+       CASE WHEN is_nullable = 'NO' THEN 1 ELSE 0 END AS required,
+       column_default AS dflt_value,
+       column_default AS fallback
+     FROM information_schema.columns
+    WHERE table_schema = current_schema() AND table_name = '${table}'
+    ORDER BY ordinal_position)`;
+  });
+}
+function tableListSql() {
+  return `SELECT tablename AS name FROM pg_tables
+     WHERE schemaname = current_schema()
+       AND tablename NOT LIKE 'sqlite\\_%'
+       AND tablename NOT LIKE '\\_cf%'`;
+}
+function rewriteStrftime(sql) {
+  return sql.replace(/strftime\s*\(\s*'((?:[^']|'')*)'\s*,\s*([\s\S]+?)\s*,\s*'unixepoch'\s*\)/gi, (_match, format, value) => `to_char(to_timestamp(${value}) AT TIME ZONE 'UTC', '${pgFormat(format.replace(/''/g, "'"))}')`);
+}
+function rewriteGlob(sql) {
+  return sql.replace(/\bNOT\s+GLOB\s+'\*\[\^0-9\]\*'/gi, "!~ '[^0-9]'");
+}
+function rewriteScalarMaxMin(sql) {
+  let out = "";
+  let index = 0;
+  while (index < sql.length) {
+    const match = /^(MAX|MIN)\s*\(/i.exec(sql.slice(index));
+    if (!match) {
+      out += sql[index];
+      index += 1;
+      continue;
+    }
+    const open = index + match[0].length - 1;
+    let depth = 0;
+    let close = open;
+    let scalar = false;
+    for (;close < sql.length; close += 1) {
+      const char = sql[close];
+      if (char === "(")
+        depth += 1;
+      else if (char === ")") {
+        depth -= 1;
+        if (depth === 0)
+          break;
+      } else if (char === "," && depth === 1)
+        scalar = true;
+    }
+    if (scalar)
+      out += `${match[1].toUpperCase() === "MAX" ? "GREATEST" : "LEAST"}${sql.slice(open, close + 1)}`;
+    else
+      out += sql.slice(index, close + 1);
+    index = close + 1;
+  }
+  return out;
+}
+function rewriteGroupConcat(sql) {
+  let out = "";
+  let index = 0;
+  while (index < sql.length) {
+    const match = /^GROUP_CONCAT\s*\(/i.exec(sql.slice(index));
+    if (!match) {
+      out += sql[index];
+      index += 1;
+      continue;
+    }
+    const open = index + match[0].length - 1;
+    let depth = 0;
+    let close = open;
+    let separator = -1;
+    let single = false;
+    let double = false;
+    for (;close < sql.length; close += 1) {
+      const char = sql[close];
+      if (single) {
+        if (char === "'")
+          single = false;
+        continue;
+      }
+      if (double) {
+        if (char === '"')
+          double = false;
+        continue;
+      }
+      if (char === "'") {
+        single = true;
+        continue;
+      }
+      if (char === '"') {
+        double = true;
+        continue;
+      }
+      if (char === "(")
+        depth += 1;
+      else if (char === ")") {
+        depth -= 1;
+        if (depth === 0)
+          break;
+      } else if (char === "," && depth === 1 && separator < 0)
+        separator = close;
+    }
+    const inner = sql.slice(open + 1, close);
+    const split = separator < 0 ? -1 : separator - open - 1;
+    const value = (split < 0 ? inner : inner.slice(0, split)).trim();
+    const glue = split < 0 ? "','" : inner.slice(split + 1).trim();
+    out += `string_agg((${value})::text, ${glue})`;
+    index = close + 1;
+  }
+  return out;
+}
+function replacePlaceholders(sql) {
+  let out = "";
+  let position = 0;
+  let state = "plain";
+  for (let index = 0;index < sql.length; index += 1) {
+    const char = sql[index];
+    const next = sql[index + 1];
+    if (state === "plain") {
+      if (char === "'") {
+        state = "single";
+      } else if (char === '"') {
+        state = "double";
+      } else if (char === "-" && next === "-") {
+        state = "line";
+      } else if (char === "/" && next === "*") {
+        state = "block";
+      } else if (char === "?") {
+        position += 1;
+        out += `$${position}`;
+        continue;
+      }
+      out += char;
+      continue;
+    }
+    out += char;
+    if (state === "single" && char === "'") {
+      if (next === "'") {
+        out += next;
+        index += 1;
+      } else
+        state = "plain";
+    } else if (state === "double" && char === '"') {
+      if (next === '"') {
+        out += next;
+        index += 1;
+      } else
+        state = "plain";
+    } else if (state === "line" && char === `
+`) {
+      state = "plain";
+    } else if (state === "block" && char === "*" && next === "/") {
+      out += next;
+      index += 1;
+      state = "plain";
+    }
+  }
+  return out;
+}
+function withConflictClause(sql) {
+  return `${sql.replace(/[\s;]+$/, "")} ON CONFLICT DO NOTHING`;
+}
+function refuse(sql, translated) {
+  const leftovers = [
+    [/\bstrftime\s*\(/i, "strftime()"],
+    [/\bGLOB\b/i, "GLOB"],
+    [/pragma_\w+/i, "pragma_*"],
+    [/\bsqlite_\w+/i, "sqlite_*"],
+    [/\bINSERT\s+OR\b/i, "INSERT OR"],
+    [/\bAUTOINCREMENT\b/i, "AUTOINCREMENT"],
+    [/\bCOLLATE\s+NOCASE\b/i, "COLLATE NOCASE"]
+  ];
+  for (const [pattern, label] of leftovers) {
+    if (pattern.test(translated))
+      throw new Error(`Postgres translation left ${label} in: ${sql.replace(/\s+/g, " ").slice(0, 200)}`);
+  }
+}
+function toPostgres(sql) {
+  let out = sql;
+  const isCreateTable = /^\s*CREATE\s+TABLE/i.test(out);
+  if (isCreateTable) {
+    out = out.replace(/\s+STRICT\s*$/i, "").replace(/\bREAL\b/gi, "double precision");
+  }
+  out = out.replace(/\s+COLLATE\s+NOCASE\b/gi, "");
+  out = out.replace(/\bDROP\s+TABLE\s+(IF\s+EXISTS\s+)?("[^"]+"|\w+)(?!\s+CASCADE)/gi, (match) => `${match} CASCADE`);
+  out = out.replace(/SELECT\s+name\s+FROM\s+sqlite_master[\s\S]*$/i, () => tableListSql());
+  out = rewritePragma(out);
+  out = rewriteStrftime(out);
+  out = rewriteGlob(out);
+  out = rewriteScalarMaxMin(out);
+  out = rewriteGroupConcat(out);
+  out = out.replace(/\bsubstr\s*\(/gi, "substring(");
+  out = out.replace(/\bAS\s+REAL\b/gi, "AS double precision");
+  if (/\bINSERT\s+OR\s+IGNORE\s+INTO\b/i.test(out)) {
+    out = withConflictClause(out.replace(/\bINSERT\s+OR\s+IGNORE\s+INTO\b/gi, "INSERT INTO"));
+  }
+  out = replacePlaceholders(out);
+  refuse(sql, out);
+  return out;
+}
+
+// src/worker/pg/database.ts
+function normalizeParam(value) {
+  if (value === undefined)
+    return null;
+  if (typeof value === "boolean")
+    return value ? 1 : 0;
+  if (value instanceof Date)
+    return value.toISOString();
+  if (value instanceof ArrayBuffer)
+    return new Uint8Array(value);
+  return value;
+}
+
+class PgStatement {
+  db;
+  sql;
+  params;
+  constructor(db, sql, params) {
+    this.db = db;
+    this.sql = sql;
+    this.params = params;
+  }
+  bind(...values) {
+    return new PgStatement(this.db, this.sql, values.map(normalizeParam));
+  }
+  async all() {
+    const result = await this.db.execute(this.sql, this.params);
+    return {
+      results: result.rows,
+      success: true,
+      meta: { changes: 0, last_row_id: 0, duration: 0 }
+    };
+  }
+  async first(column) {
+    const result = await this.db.execute(this.sql, this.params);
+    const row = result.rows[0];
+    if (!row)
+      return null;
+    return column ? row[column] : row;
+  }
+  async run() {
+    const result = await this.db.execute(this.sql, this.params);
+    return {
+      results: [],
+      success: true,
+      meta: { changes: result.rowCount, last_row_id: 0, duration: 0 }
+    };
+  }
+}
+
+class PgDatabase {
+  runner;
+  translated = new Map;
+  constructor(runner) {
+    this.runner = runner;
+  }
+  prepare(sql) {
+    return new PgStatement(this, sql, []);
+  }
+  sql(sql) {
+    let value = this.translated.get(sql);
+    if (value === undefined) {
+      value = toPostgres(sql);
+      this.translated.set(sql, value);
+    }
+    return value;
+  }
+  async execute(sql, params) {
+    const lease = await this.runner.acquire();
+    try {
+      return await lease.client.query(this.sql(sql), params);
+    } finally {
+      lease.release();
+    }
+  }
+  async batch(statements) {
+    if (statements.length === 0)
+      return [];
+    const lease = await this.runner.acquire();
+    const results = [];
+    try {
+      await lease.client.query("BEGIN");
+      for (const statement of statements) {
+        const result = await lease.client.query(this.sql(statement.sql), statement.params);
+        results.push({
+          results: result.rows,
+          success: true,
+          meta: { changes: result.rowCount, last_row_id: 0, duration: 0 }
+        });
+      }
+      await lease.client.query("COMMIT");
+      return results;
+    } catch (error) {
+      await lease.client.query("ROLLBACK").catch(() => {
+        return;
+      });
+      throw error;
+    } finally {
+      lease.release();
+    }
+  }
+}
+
+// src/worker/pg/driver.ts
+var modulePromise = null;
+function loadPg() {
+  modulePromise ??= import("pg").then((loaded) => {
+    const pg = loaded.default ?? loaded;
+    pg.types.setTypeParser(20, (value) => Number(value));
+    pg.types.setTypeParser(1700, (value) => Number(value));
+    return pg;
+  }).catch((error) => {
+    modulePromise = null;
+    throw error;
+  });
+  return modulePromise;
+}
+function sslFor(connectionString) {
+  let url;
+  try {
+    url = new URL(connectionString);
+  } catch {
+    return { rejectUnauthorized: false };
+  }
+  const mode = (url.searchParams.get("sslmode") ?? url.searchParams.get("ssl") ?? "").toLowerCase();
+  if (mode === "disable" || mode === "false")
+    return false;
+  if (["localhost", "127.0.0.1", "[::1]", "::1"].includes(url.hostname))
+    return false;
+  return { rejectUnauthorized: false };
+}
+function createPoolRunner(connectionString) {
+  let poolPromise = null;
+  const pool = () => {
+    poolPromise ??= loadPg().then((pg) => new pg.Pool({
+      connectionString,
+      ssl: sslFor(connectionString),
+      max: Number(process.env.PG_POOL_MAX ?? 4),
+      idleTimeoutMillis: 1e4,
+      connectionTimeoutMillis: 1e4
+    }));
+    return poolPromise;
+  };
+  return {
+    async acquire() {
+      const client = await (await pool()).connect();
+      return {
+        client: {
+          async query(sql, params = []) {
+            const result = await client.query(sql, params);
+            return { rows: result.rows, rowCount: result.rowCount ?? 0 };
+          }
+        },
+        release: () => client.release()
+      };
+    }
+  };
+}
+
+// src/worker/pg/files.ts
+var MAX_CHUNK = 32768;
+function toBase642(bytes) {
+  let binary = "";
+  for (let index = 0;index < bytes.length; index += MAX_CHUNK)
+    binary += String.fromCharCode(...bytes.subarray(index, index + MAX_CHUNK));
+  return btoa(binary);
+}
+function fromBase642(value) {
+  const binary = atob(value);
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0;index < binary.length; index += 1)
+    bytes[index] = binary.charCodeAt(index);
+  return bytes;
+}
+
+class PgFiles {
+  db;
+  ensured = null;
+  constructor(db) {
+    this.db = db;
+  }
+  ensure() {
+    if (!this.ensured) {
+      this.ensured = this.db.prepare(`CREATE TABLE IF NOT EXISTS app_files (
+             key          TEXT PRIMARY KEY,
+             content_type TEXT,
+             bytes_base64 TEXT NOT NULL,
+             updated_at   TEXT NOT NULL
+           )`).run().then(() => {
+        return;
+      }).catch((error) => {
+        this.ensured = null;
+        throw error;
+      });
+    }
+    return this.ensured;
+  }
+  async put(key, value, options) {
+    await this.ensure();
+    const bytes = value instanceof Uint8Array ? value : new Uint8Array(value);
+    await this.db.prepare(`INSERT INTO app_files (key, content_type, bytes_base64, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT (key) DO UPDATE SET
+           content_type = excluded.content_type,
+           bytes_base64 = excluded.bytes_base64,
+           updated_at = excluded.updated_at`).bind(key, options?.httpMetadata?.contentType ?? null, toBase642(bytes), new Date().toISOString()).run();
+  }
+  async get(key) {
+    await this.ensure();
+    const row = await this.db.prepare("SELECT content_type, bytes_base64 FROM app_files WHERE key = ?").bind(key).first();
+    if (!row)
+      return null;
+    return {
+      body: fromBase642(row.bytes_base64),
+      httpMetadata: { contentType: row.content_type ?? undefined }
+    };
+  }
+  async delete(key) {
+    await this.ensure();
+    await this.db.prepare("DELETE FROM app_files WHERE key = ?").bind(key).run();
+  }
+}
+
+// src/vercel/entry.ts
+var app = createApp();
+var CONNECTION_VARS = [
+  "DATABASE_URL",
+  "POSTGRES_URL",
+  "DATABASE_URL_UNPOOLED",
+  "POSTGRES_URL_NON_POOLING",
+  "PG_CONNECTION_STRING"
+];
+function connectionStringFrom(env) {
+  for (const name of CONNECTION_VARS) {
+    const value = env[name]?.trim();
+    if (value)
+      return value;
+  }
+  return null;
+}
+var cached = null;
+function runtimeEnv() {
+  if (cached)
+    return cached;
+  const connectionString = connectionStringFrom(process.env);
+  if (!connectionString)
+    throw new Error(`No Postgres connection string is set. Add one of ${CONNECTION_VARS.join(", ")} to this project.`);
+  const db = new PgDatabase(createPoolRunner(connectionString));
+  cached = {
+    DB: db,
+    FILES: new PgFiles(db),
+    ASSETS: {
+      fetch: async () => new Response("Not found", { status: 404 })
+    },
+    APP_ORIGIN: process.env.APP_ORIGIN
+  };
+  return cached;
+}
+function restorePath(request) {
+  const url = new URL(request.url);
+  if (url.pathname !== "/api" && url.pathname !== "/api/index")
+    return request;
+  const original = request.headers.get("x-vercel-original-path") ?? request.headers.get("x-forwarded-uri");
+  if (!original)
+    return request;
+  const [path, query] = original.split("?");
+  if (!path.startsWith("/api/"))
+    return request;
+  const restored = new URL(url);
+  restored.pathname = path;
+  restored.search = query ? `?${query}` : "";
+  const body = request.method === "GET" || request.method === "HEAD" ? undefined : request.body;
+  return new Request(restored, {
+    method: request.method,
+    headers: request.headers,
+    body,
+    duplex: "half"
+  });
+}
+function json(body, status) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "private, no-store"
+    }
+  });
+}
+var entry_default = {
+  async fetch(request) {
+    let env;
+    try {
+      env = runtimeEnv();
+    } catch (error) {
+      console.error("portal runtime unavailable", error);
+      const reason = error instanceof Error ? error.message : "unknown error";
+      if (new URL(request.url).pathname === "/api/health")
+        return json({ ok: true, db: "unconfigured", reason }, 200);
+      return json({ error: "server_unconfigured", message: reason }, 503);
+    }
+    try {
+      return await app.fetch(restorePath(request), env);
+    } catch (error) {
+      console.error("portal request failed", error);
+      return json({ error: "server_error", message: "The server could not complete this request." }, 500);
+    }
+  }
+};
+export {
+  connectionStringFrom,
+  entry_default as default
+};
