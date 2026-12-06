@@ -1,22 +1,19 @@
 import { useEffect, useState } from 'react'
-import type { Catalog, DeviceTypeView } from '../shared/types'
+import type { Catalog } from '../shared/types'
 import {
   api,
   errorText,
   loyaltyTriggerHelp,
   loyaltyTriggerTitle,
-  money,
   toMajor,
   toMinor,
 } from './lib'
 
 export function SettingsView({
   onSessionChanged,
-  onManageDevices,
   isOwner,
 }: {
   onSessionChanged: () => Promise<void>
-  onManageDevices: () => void
   isOwner: boolean
 }) {
   const [catalog, setCatalog] = useState<Catalog | null>(null)
@@ -32,7 +29,6 @@ export function SettingsView({
   const [approval, setApproval] = useState('')
   const [walletName, setWalletName] = useState('')
   const [walletAddress, setWalletAddress] = useState('')
-  const [rates, setRates] = useState<Record<string, { rate: string; minutes: string }>>({})
   const [hasQr, setHasQr] = useState(false)
   const [qrVersion, setQrVersion] = useState(0)
   const [loyalty, setLoyalty] = useState({
@@ -68,13 +64,6 @@ export function SettingsView({
           percent: String(s.loyaltyRewardBp / 100),
           amount: toMajor(s.loyaltyRewardMinor, s.currencyDecimals),
         })
-        const next: Record<string, { rate: string; minutes: string }> = {}
-        for (const type of result.types)
-          next[type.id] = {
-            rate: toMajor(type.hourlyRateMinor, s.currencyDecimals),
-            minutes: String(type.minMinutes),
-          }
-        setRates(next)
       })
       .catch((e) => live && setError(errorText(e)))
     return () => {
@@ -111,37 +100,6 @@ export function SettingsView({
       })
       await onSessionChanged()
       setSaved('تم حفظ الإعدادات.')
-    } catch (e) {
-      setError(errorText(e))
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  async function saveRates() {
-    setBusy(true)
-    setError('')
-    setSaved('')
-    try {
-      const payload = catalog!.types.map((type: DeviceTypeView) => {
-        const entry = rates[type.id] ?? { rate: '0', minutes: '0' }
-        return {
-          id: type.id,
-          hourlyRateMinor: toMinor(entry.rate, Number(decimals)),
-          minMinutes: Number(entry.minutes || 0),
-        }
-      })
-      const invalid = payload.find(
-        (rate) => rate.hourlyRateMinor < 0 || !Number.isFinite(rate.minMinutes),
-      )
-      if (invalid) throw new Error('أدخل سعرًا صالحًا من ٠ أو أكثر.')
-      await api('/api/admin/types', {
-        method: 'POST',
-        body: JSON.stringify({ rates: payload }),
-      })
-      const refreshed = await api<Catalog>('/api/admin/catalog')
-      setCatalog(refreshed)
-      setSaved('تم حفظ الأسعار.')
     } catch (e) {
       setError(errorText(e))
     } finally {
@@ -287,83 +245,6 @@ export function SettingsView({
           <button className="primary" disabled={busy}>حفظ الإعدادات</button>
         </div>
       </form>
-
-      <section className="card">
-        <div className="section-head">
-          <div>
-            <h3>أسعار الساعة الافتراضية</h3>
-            <p className="muted tiny">
-              سعر الساعة والأدنى مدة لكل نوع جهاز، ويُطبَّق على كل أجهزة هذا النوع. أما
-              إضافة جهاز أو تعديل اسمه أو حالته أو حذفه فمن قسم «الأجهزة».
-            </p>
-          </div>
-          <div className="head-tools">
-            <span className="pill" dir="ltr">{prefix}</span>
-            <button className="quiet tiny-btn" type="button" onClick={onManageDevices}>
-              إدارة الأجهزة
-            </button>
-          </div>
-        </div>
-        <div className="rate-grid">
-          {catalog.types.map((type) => (
-            <div className="rate-row" key={type.id}>
-              <div className="rate-name">
-                <strong dir="ltr">{type.code}</strong>
-                <small>{type.name}</small>
-              </div>
-              <label>
-                سعر الساعة
-                <input
-                  className="input"
-                  type="number"
-                  min="0"
-                  step={Number(decimals) === 0 ? '1' : '0.01'}
-                  dir="ltr"
-                  value={rates[type.id]?.rate ?? '0'}
-                  onChange={(e) =>
-                    setRates((previous) => ({
-                      ...previous,
-                      [type.id]: {
-                        rate: e.target.value,
-                        minutes: previous[type.id]?.minutes ?? '0',
-                      },
-                    }))
-                  }
-                />
-                <small dir="ltr">
-                  {money(toMinor(rates[type.id]?.rate ?? '0', Number(decimals)), symbol || 'ل.س', Number(decimals))}
-                </small>
-              </label>
-              <label>
-                أدنى مدة (دقيقة)
-                <input
-                  className="input"
-                  type="number"
-                  min="0"
-                  max="240"
-                  step="5"
-                  dir="ltr"
-                  value={rates[type.id]?.minutes ?? '0'}
-                  onChange={(e) =>
-                    setRates((previous) => ({
-                      ...previous,
-                      [type.id]: {
-                        rate: previous[type.id]?.rate ?? '0',
-                        minutes: e.target.value,
-                      },
-                    }))
-                  }
-                />
-              </label>
-            </div>
-          ))}
-        </div>
-        <div className="form-actions">
-          <button className="primary" type="button" onClick={() => void saveRates()} disabled={busy}>
-            حفظ الأسعار
-          </button>
-        </div>
-      </section>
 
       <section className="card">
         <div className="section-head">

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import type { Catalog, DeviceView, TableView } from '../shared/types'
-import { api, errorText, money, STATUS_AR, ZONE_AR } from './lib'
+import { api, errorText, money, STATUS_AR, toMajor, toMinor, ZONE_AR } from './lib'
 
 const ZONES = ['main', 'vip', 'outdoor', 'counter']
 
@@ -178,11 +178,25 @@ export function AdminView() {
   const [newType, setNewType] = useState('')
   const [newLabel, setNewLabel] = useState('')
   const [newTable, setNewTable] = useState({ name: '', zone: 'main', seats: '2' })
+  const [saved, setSaved] = useState('')
+  const [rates, setRates] = useState<Record<string, { rate: string; minutes: string }>>({})
 
   const load = useCallback(async () => {
     const result = await api<Catalog>('/api/admin/catalog')
     setCatalog(result)
     if (!newType) setNewType(result.types[0]?.id ?? '')
+    // Seed each type's price once, so refreshing after a device save cannot wipe
+    // a rate the manager is in the middle of typing.
+    setRates((previous) => {
+      const next = { ...previous }
+      for (const type of result.types)
+        if (!next[type.id])
+          next[type.id] = {
+            rate: toMajor(type.hourlyRateMinor, result.settings.currencyDecimals),
+            minutes: String(type.minMinutes),
+          }
+      return next
+    })
   }, [newType])
 
   useEffect(() => {
@@ -204,6 +218,39 @@ export function AdminView() {
       })
       setNewLabel('')
       await load()
+    } catch (e) {
+      setError(errorText(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function saveRates() {
+    setBusy(true)
+    setError('')
+    setSaved('')
+    try {
+      const payload = types.map((type) => {
+        const entry = rates[type.id] ?? { rate: '0', minutes: '0' }
+        return {
+          id: type.id,
+          hourlyRateMinor: toMinor(entry.rate, settings.currencyDecimals),
+          minMinutes: Number(entry.minutes || 0),
+        }
+      })
+      const invalid = payload.find(
+        (rate) =>
+          !Number.isInteger(rate.hourlyRateMinor) ||
+          rate.hourlyRateMinor < 0 ||
+          !Number.isFinite(rate.minMinutes),
+      )
+      if (invalid) throw new Error('أدخل سعرًا صالحًا من ٠ أو أكثر.')
+      await api('/api/admin/types', {
+        method: 'POST',
+        body: JSON.stringify({ rates: payload }),
+      })
+      await load()
+      setSaved('تم حفظ أسعار الساعة.')
     } catch (e) {
       setError(errorText(e))
     } finally {
@@ -236,6 +283,84 @@ export function AdminView() {
 
   return (
     <div className="stack-lg">
+      {saved && <p className="notice">{saved}</p>}
+
+      <section className="card">
+        <div className="section-head">
+          <div>
+            <h3>أنواع الأجهزة وأسعار الساعة</h3>
+            <p className="muted tiny">
+              سعر الساعة والأدنى مدة لكل نوع جهاز، ويُطبَّق على كل أجهزة هذا النوع في الجلسات
+              والحجوزات. الأسعار وإضافة الأجهزة وتعديلها كلها من هنا.
+            </p>
+          </div>
+          <span className="pill" dir="ltr">{settings.currencySymbol}</span>
+        </div>
+        <div className="rate-grid">
+          {types.map((type) => (
+            <div className="rate-row" key={type.id}>
+              <div className="rate-name">
+                <strong dir="ltr">{type.code}</strong>
+                <small>{type.name}</small>
+              </div>
+              <label>
+                سعر الساعة
+                <input
+                  className="input"
+                  type="number"
+                  min="0"
+                  step={settings.currencyDecimals === 0 ? '1' : '0.01'}
+                  dir="ltr"
+                  value={rates[type.id]?.rate ?? '0'}
+                  onChange={(e) =>
+                    setRates((previous) => ({
+                      ...previous,
+                      [type.id]: {
+                        rate: e.target.value,
+                        minutes: previous[type.id]?.minutes ?? '0',
+                      },
+                    }))
+                  }
+                />
+                <small dir="ltr">
+                  {money(
+                    toMinor(rates[type.id]?.rate ?? '0', settings.currencyDecimals),
+                    settings.currencySymbol,
+                    settings.currencyDecimals,
+                  )}
+                </small>
+              </label>
+              <label>
+                أدنى مدة (دقيقة)
+                <input
+                  className="input"
+                  type="number"
+                  min="0"
+                  max="240"
+                  step="5"
+                  dir="ltr"
+                  value={rates[type.id]?.minutes ?? '0'}
+                  onChange={(e) =>
+                    setRates((previous) => ({
+                      ...previous,
+                      [type.id]: {
+                        rate: previous[type.id]?.rate ?? '0',
+                        minutes: e.target.value,
+                      },
+                    }))
+                  }
+                />
+              </label>
+            </div>
+          ))}
+        </div>
+        <div className="form-actions">
+          <button className="primary" type="button" onClick={() => void saveRates()} disabled={busy}>
+            حفظ الأسعار
+          </button>
+        </div>
+      </section>
+
       <section className="card">
         <div className="section-head">
           <div>
@@ -333,27 +458,6 @@ export function AdminView() {
             <p className="muted tiny">لا طاولات بعد.</p>
           )}
         </div>
-      </section>
-
-      <section className="card">
-        <h3>أنواع الأجهزة وأسعارها</h3>
-        <div className="table-wrap">
-          <table>
-            <thead><tr><th>النوع</th><th>سعر الساعة</th><th>أدنى مدة</th></tr></thead>
-            <tbody>
-              {types.map((type) => (
-                <tr key={type.id}>
-                  <td><strong dir="ltr">{type.code}</strong> · {type.name}</td>
-                  <td dir="ltr">
-                    {money(type.hourlyRateMinor, settings.currencySymbol, settings.currencyDecimals)}
-                  </td>
-                  <td>{type.minMinutes} د</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-        <p className="muted tiny">عدّل الأسعار من «الإعدادات» — تُحفظ في قاعدة البيانات وتظهر هنا.</p>
       </section>
     </div>
   )

@@ -347,7 +347,6 @@ function Shell({
             {view === 'settings' && (
               <SettingsView
                 onSessionChanged={onRefresh}
-                onManageDevices={() => go('admin')}
                 isOwner={staff.role === 'superadmin'}
               />
             )}
