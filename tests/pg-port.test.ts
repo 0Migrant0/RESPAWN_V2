@@ -283,4 +283,67 @@ describe('portal on Postgres', () => {
     })
     expect(login.status).toBe(200)
   }, 120_000)
+
+  test('a device moves to another type without losing its identity', async () => {
+    const token = await ownerToken()
+
+    const catalog = await call('/api/admin/catalog', { token })
+    const setup = (await catalog.json()) as {
+      types: { id: string; code: string }[]
+    }
+    expect(setup.types.length).toBeGreaterThan(1)
+    const [from, to] = setup.types as [{ id: string; code: string }, { id: string; code: string }]
+
+    // Give the target type a price, so the move is visible in the same response.
+    const priced = await call('/api/admin/types', {
+      method: 'POST',
+      token,
+      body: JSON.stringify({
+        rates: [{ id: to.id, hourlyRateMinor: 37_500, minMinutes: 30 }],
+      }),
+    })
+    expect(priced.status).toBe(200)
+
+    const created = await call('/api/admin/devices', {
+      method: 'POST',
+      token,
+      body: JSON.stringify({ typeId: from.id, label: 'جهاز تغيير النوع' }),
+    })
+    expect(created.status).toBe(201)
+    const createdBody = (await created.json()) as { device: { id: string; typeId: string } }
+    expect(createdBody.device.typeId).toBe(from.id)
+
+    const moved = await call(`/api/admin/devices/${createdBody.device.id}`, {
+      method: 'PATCH',
+      token,
+      body: JSON.stringify({
+        label: 'جهاز تغيير النوع',
+        status: 'available',
+        typeId: to.id,
+        tableId: null,
+      }),
+    })
+    expect(moved.status).toBe(200)
+    const movedDevice = (await moved.json()) as {
+      device: { id: string; label: string; typeId: string; typeCode: string; hourlyRateMinor: number }
+    }
+    expect(movedDevice.device.id).toBe(createdBody.device.id)
+    expect(movedDevice.device.label).toBe('جهاز تغيير النوع')
+    expect(movedDevice.device.typeId).toBe(to.id)
+    expect(movedDevice.device.typeCode).toBe(to.code)
+    expect(movedDevice.device.hourlyRateMinor).toBe(37_500)
+
+    // A row editor can send anything; an unknown type is refused instead of written.
+    const rejected = await call(`/api/admin/devices/${createdBody.device.id}`, {
+      method: 'PATCH',
+      token,
+      body: JSON.stringify({ typeId: 'seed-type-missing' }),
+    })
+    expect(rejected.status).toBe(400)
+    expect(((await rejected.json()) as { error: { code: string } }).error.code).toBe('type')
+
+    const unchanged = await call('/api/admin/catalog', { token })
+    const after = (await unchanged.json()) as { devices: { id: string; typeId: string }[] }
+    expect(after.devices.find((device) => device.id === createdBody.device.id)?.typeId).toBe(to.id)
+  }, 120_000)
 })

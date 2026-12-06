@@ -1,24 +1,30 @@
 import { useCallback, useEffect, useState } from 'react'
-import type { Catalog, DeviceView, TableView } from '../shared/types'
+import type { Catalog, DeviceTypeView, DeviceView, TableView } from '../shared/types'
 import { api, errorText, money, STATUS_AR, toMajor, toMinor, ZONE_AR } from './lib'
 
 const ZONES = ['main', 'vip', 'outdoor', 'counter']
 
 function DeviceRow({
   device,
+  types,
   symbol,
   decimals,
   onSaved,
 }: {
   device: DeviceView
+  types: DeviceTypeView[]
   symbol: string
   decimals: number
   onSaved: () => Promise<void>
 }) {
   const [label, setLabel] = useState(device.label)
   const [status, setStatus] = useState(device.status)
+  const [typeId, setTypeId] = useState(device.typeId)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  // The price shown is the one the device will have once saved.
+  const rateMinor =
+    types.find((type) => type.id === typeId)?.hourlyRateMinor ?? device.hourlyRateMinor
 
   async function save() {
     setBusy(true)
@@ -27,7 +33,7 @@ function DeviceRow({
       await api(`/api/admin/devices/${device.id}`, {
         method: 'PATCH',
         // Devices are independent; a table is only used for order items.
-        body: JSON.stringify({ label, status, tableId: null }),
+        body: JSON.stringify({ label, status, typeId, tableId: null }),
       })
       await onSaved()
     } catch (e) {
@@ -54,15 +60,26 @@ function DeviceRow({
   return (
     <div className="admin-row">
       <div className="admin-main">
-        <span className="tag" dir="ltr">{device.typeCode}</span>
         <input
           className="input compact"
           value={label}
           aria-label="اسم الجهاز"
           onChange={(e) => setLabel(e.target.value)}
         />
+        <select
+          className="select compact"
+          value={typeId}
+          aria-label="نوع الجهاز"
+          onChange={(e) => setTypeId(e.target.value)}
+        >
+          {types.map((type) => (
+            <option key={type.id} value={type.id}>
+              {type.name}
+            </option>
+          ))}
+        </select>
         <span className="muted tiny" dir="ltr">
-          {money(device.hourlyRateMinor, symbol, decimals)}/h
+          {money(rateMinor, symbol, decimals)}/h
         </span>
       </div>
       <div className="admin-controls">
@@ -399,6 +416,7 @@ export function AdminView() {
               <DeviceRow
                 key={device.id}
                 device={device}
+                types={types}
                 symbol={settings.currencySymbol}
                 decimals={settings.currencyDecimals}
                 onSaved={load}

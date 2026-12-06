@@ -446,6 +446,18 @@ export function registerStage1(app: Hono<AppContext>) {
     if (label.length < 2 || label.length > 60)
       return fail(c, 400, 'label', 'Enter a device name.')
 
+    // A device can move to another type, which re-prices it from that type's
+    // hourly rate. Sessions and bookings keep the rate snapshotted when they
+    // were opened or booked, so a move never rewrites an existing bill.
+    const typeId =
+      body && typeof body.typeId === 'string' && body.typeId ? body.typeId : before.typeId
+    if (typeId !== before.typeId) {
+      const type = await c.env.DB.prepare('SELECT id FROM device_types WHERE id = ?')
+        .bind(typeId)
+        .first()
+      if (!type) return fail(c, 400, 'type', 'Pick a device type.')
+    }
+
     const tableId =
       body && 'tableId' in body
         ? typeof body.tableId === 'string' && body.tableId
@@ -464,8 +476,8 @@ export function registerStage1(app: Hono<AppContext>) {
     const now = nowIso()
     const statements = [
       c.env.DB.prepare(
-        'UPDATE devices SET label = ?, serial = ?, notes = ?, status = ?, updated_at = ? WHERE id = ?',
-      ).bind(label, serial, notes, status, now, id),
+        'UPDATE devices SET device_type_id = ?, label = ?, serial = ?, notes = ?, status = ?, updated_at = ? WHERE id = ?',
+      ).bind(typeId, label, serial, notes, status, now, id),
       c.env.DB.prepare('DELETE FROM cafe_table_devices WHERE device_id = ?').bind(id),
     ]
     if (tableId)
@@ -480,6 +492,7 @@ export function registerStage1(app: Hono<AppContext>) {
       return fail(c, 409, 'device_update', 'That device name or table is already in use.')
     }
     await audit(c, 'device.update', 'devices', id, before, {
+      typeId,
       label,
       serial,
       notes,
