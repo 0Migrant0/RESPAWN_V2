@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "vite --host 0.0.0.0",
     "build": "vite build && node scripts/postbuild.mjs",
-    "build:vercel": "vite build --config vite.vercel.config.ts",
+    "build:vercel": "vite build --config vite.vercel.config.ts && bun build src/vercel/entry.ts --target=node --format=esm --outfile=api/index.js --external pg",
     "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.worker.json",
     "test": "bun test",
     "db:migrate": "node --env-file=.env scripts/db-migrate.mjs"

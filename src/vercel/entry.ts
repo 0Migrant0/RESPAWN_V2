@@ -1,11 +1,14 @@
-// Vercel entry point. Every request lands here (vercel.json rewrites /api/* onto
-// this function) and the same Hono app the Sites deployment serves runs on it,
-// with Postgres in place of D1 and a database-backed store in place of R2.
-import { createApp } from '../src/worker/app'
-import type { Env } from '../src/worker/auth'
-import { PgDatabase } from '../src/worker/pg/database'
-import { createPoolRunner } from '../src/worker/pg/driver'
-import { PgFiles } from '../src/worker/pg/files'
+// Vercel entry point. This file is bundled by `bun run build:vercel` into a
+// single self-contained api/index.js, because Vercel runs everything under api/
+// as plain Node ESM without resolving relative TypeScript imports. Every
+// request lands here (vercel.json rewrites /api/* onto the function) and the
+// same Hono app the Sites deployment serves runs on it, with Postgres in place
+// of D1 and a database-backed store in place of R2.
+import { createApp } from '../worker/app'
+import type { Env } from '../worker/auth'
+import { PgDatabase } from '../worker/pg/database'
+import { createPoolRunner } from '../worker/pg/driver'
+import { PgFiles } from '../worker/pg/files'
 
 const app = createApp()
 
@@ -53,8 +56,8 @@ function runtimeEnv(): Env {
 }
 
 /**
- * A rewrite delivers the request as /api/index; the app routes on the path the
- * browser actually asked for, so that path is restored when it is available.
+ * A rewrite can deliver the request as /api/index; the app routes on the path
+ * the browser actually asked for, so that path is restored when it is available.
  */
 function restorePath(request: Request): Request {
   const url = new URL(request.url)
@@ -67,7 +70,14 @@ function restorePath(request: Request): Request {
   const restored = new URL(url)
   restored.pathname = path
   restored.search = query ? `?${query}` : ''
-  return new Request(restored, request)
+  // A body has to be handed on as a stream, which Node only accepts with duplex.
+  const body = request.method === 'GET' || request.method === 'HEAD' ? undefined : request.body
+  return new Request(restored, {
+    method: request.method,
+    headers: request.headers,
+    body,
+    duplex: 'half',
+  } as RequestInit)
 }
 
 function json(body: unknown, status: number): Response {

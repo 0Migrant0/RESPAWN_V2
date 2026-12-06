@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import entry, { connectionStringFrom } from '../api/index'
+import entry, { connectionStringFrom } from '../src/vercel/entry'
 
 const NAMES = [
   'DATABASE_URL',
