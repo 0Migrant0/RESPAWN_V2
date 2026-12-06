@@ -19,10 +19,28 @@ const app = createApp()
 const CONNECTION_VARS = [
   'DATABASE_URL',
   'POSTGRES_URL',
+  'POSTGRES_PRISMA_URL',
   'DATABASE_URL_UNPOOLED',
   'POSTGRES_URL_NON_POOLING',
   'PG_CONNECTION_STRING',
+  'SUPABASE_DB_URL',
+  'DATABASE_POSTGRES_URL',
+  'DB_URL',
 ] as const
+
+/** Names only, never values: what a health answer may say about the environment. */
+const DB_HINT_VARS = [
+  ...CONNECTION_VARS,
+  'PGHOST',
+  'PGUSER',
+  'PGDATABASE',
+  'PGURL',
+  'SUPABASE_URL',
+] as const
+
+function presentDbVariables(): string[] {
+  return DB_HINT_VARS.filter((name) => Boolean(process.env[name]?.trim()))
+}
 
 export function connectionStringFrom(env: Record<string, string | undefined>): string | null {
   for (const name of CONNECTION_VARS) {
@@ -101,8 +119,10 @@ export default {
       // so the reason can be read from outside without the function logs.
       console.error('portal runtime unavailable', error)
       const reason = error instanceof Error ? error.message : 'unknown error'
+      // The names are listed so a deployment pointed at the wrong variable can
+      // be diagnosed from outside; the values never leave the process.
       if (new URL(request.url).pathname === '/api/health')
-        return json({ ok: true, db: 'unconfigured', reason }, 200)
+        return json({ ok: true, db: 'unconfigured', reason, present: presentDbVariables() }, 200)
       return json({ error: 'server_unconfigured', message: reason }, 503)
     }
     try {

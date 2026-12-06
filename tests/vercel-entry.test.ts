@@ -37,9 +37,12 @@ describe('vercel entry without a database', () => {
     await unconfigured(async () => {
       const response = await entry.fetch(get('/api/health'))
       expect(response.status).toBe(200)
-      const body = (await response.json()) as { ok: boolean; db: string }
+      const body = (await response.json()) as { ok: boolean; db: string; present: string[] }
       expect(body.ok).toBe(true)
       expect(body.db).toBe('unconfigured')
+      // Names only, so a deployment can be diagnosed without printing a secret.
+      expect(Array.isArray(body.present)).toBe(true)
+      expect(body.present).not.toContain('DATABASE_URL')
     })
   })
 })

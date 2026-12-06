@@ -7846,10 +7846,25 @@ var app = createApp();
 var CONNECTION_VARS = [
   "DATABASE_URL",
   "POSTGRES_URL",
+  "POSTGRES_PRISMA_URL",
   "DATABASE_URL_UNPOOLED",
   "POSTGRES_URL_NON_POOLING",
-  "PG_CONNECTION_STRING"
+  "PG_CONNECTION_STRING",
+  "SUPABASE_DB_URL",
+  "DATABASE_POSTGRES_URL",
+  "DB_URL"
 ];
+var DB_HINT_VARS = [
+  ...CONNECTION_VARS,
+  "PGHOST",
+  "PGUSER",
+  "PGDATABASE",
+  "PGURL",
+  "SUPABASE_URL"
+];
+function presentDbVariables() {
+  return DB_HINT_VARS.filter((name) => Boolean(process.env[name]?.trim()));
+}
 function connectionStringFrom(env) {
   for (const name of CONNECTION_VARS) {
     const value = env[name]?.trim();
@@ -7915,7 +7930,7 @@ var entry_default = {
       console.error("portal runtime unavailable", error);
       const reason = error instanceof Error ? error.message : "unknown error";
       if (new URL(request.url).pathname === "/api/health")
-        return json({ ok: true, db: "unconfigured", reason }, 200);
+        return json({ ok: true, db: "unconfigured", reason, present: presentDbVariables() }, 200);
       return json({ error: "server_unconfigured", message: reason }, 503);
     }
     try {
