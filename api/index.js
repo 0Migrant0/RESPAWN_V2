@@ -7873,6 +7873,45 @@ function connectionStringFrom(env) {
   }
   return null;
 }
+function connectionVariable(env) {
+  return CONNECTION_VARS.find((name) => Boolean(env[name]?.trim())) ?? null;
+}
+function withoutSecrets(text) {
+  return text.replace(/postgres(?:ql)?:\/\/[^\s"']+/gi, "postgres://…").replace(/\b(password|passwd|pwd)\s*[=:]\s*\S+/gi, "$1=…").slice(0, 300);
+}
+function describeError(error) {
+  if (error instanceof Error) {
+    const code = error.code;
+    return {
+      ...typeof code === "string" ? { code } : {},
+      message: withoutSecrets(error.message || error.name)
+    };
+  }
+  return { message: withoutSecrets(String(error)) };
+}
+async function healthDetails(env) {
+  const name = connectionVariable(process.env);
+  const raw = name ? (process.env[name] ?? "").trim() : "";
+  const target = { var: name, present: presentDbVariables() };
+  if (raw) {
+    try {
+      const url = new URL(raw);
+      target.host = url.hostname;
+      target.port = url.port || "5432";
+      target.tls = sslFor(raw) === false ? "off" : "on";
+      target.pooler = /pooler\.supabase\.com$/.test(url.hostname);
+    } catch {
+      target.host = "unparsable";
+    }
+  }
+  try {
+    await ensureSchema(env.DB);
+    return { ...target, schema: "ready" };
+  } catch (error) {
+    console.error("health details: schema check failed", error);
+    return { ...target, schema: "error", reason: describeError(error) };
+  }
+}
 var cached = null;
 function runtimeEnv() {
   if (cached)
@@ -7934,7 +7973,13 @@ var entry_default = {
       return json({ error: "server_unconfigured", message: reason }, 503);
     }
     try {
-      return await app.fetch(restorePath(request), env);
+      const response = await app.fetch(restorePath(request), env);
+      if (new URL(request.url).pathname === "/api/health" && response.ok) {
+        const body = await response.clone().json().catch(() => null);
+        if (body?.db === "error")
+          return json({ ...body, ...await healthDetails(env) }, response.status);
+      }
+      return response;
     } catch (error) {
       console.error("portal request failed", error);
       return json({ error: "server_error", message: "The server could not complete this request." }, 500);
