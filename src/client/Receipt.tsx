@@ -101,52 +101,58 @@ export function ReceiptView({ receiptId, onBack }: { receiptId: string; onBack: 
         </div>
 
         {payload.devices.length > 0 && (
-          <table className="receipt-table">
-            <thead><tr><th>الجهاز</th><th>الدقائق</th><th>السعر/ساعة</th><th>المبلغ</th></tr></thead>
-            <tbody>
-              {payload.devices.map((device, index) => (
-                <tr key={`${device.label}-${index}`}>
-                  <td>{device.label} <small>{device.typeCode}</small></td>
-                  <td>{device.minutes}</td>
-                  <td dir="ltr">{fmt(device.rateMinor)}</td>
-                  <td dir="ltr">{fmt(device.amountMinor)}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+          <div className="table-wrap">
+            <table className="receipt-table">
+              <thead><tr><th>الجهاز</th><th>الدقائق</th><th>السعر/ساعة</th><th>المبلغ</th></tr></thead>
+              <tbody>
+                {payload.devices.map((device, index) => (
+                  <tr key={`${device.label}-${index}`}>
+                    <td>{device.label} <small>{device.typeCode}</small></td>
+                    <td>{device.minutes}</td>
+                    <td dir="ltr">{fmt(device.rateMinor)}</td>
+                    <td dir="ltr">{fmt(device.amountMinor)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         )}
 
         {payload.tableTime && payload.tableTime.rateMinor > 0 && (
-          <table className="receipt-table">
-            <thead>
-              <tr><th>الطاولة</th><th>الدقائق</th><th>السعر/ساعة</th><th>المبلغ</th></tr>
-            </thead>
-            <tbody>
-              <tr>
-                <td>{payload.tableTime.label}</td>
-                <td>{payload.tableTime.minutes}</td>
-                <td dir="ltr">{fmt(payload.tableTime.rateMinor)}</td>
-                <td dir="ltr">{fmt(payload.tableTime.amountMinor)}</td>
-              </tr>
-            </tbody>
-          </table>
+          <div className="table-wrap">
+            <table className="receipt-table">
+              <thead>
+                <tr><th>الطاولة</th><th>الدقائق</th><th>السعر/ساعة</th><th>المبلغ</th></tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>{payload.tableTime.label}</td>
+                  <td>{payload.tableTime.minutes}</td>
+                  <td dir="ltr">{fmt(payload.tableTime.rateMinor)}</td>
+                  <td dir="ltr">{fmt(payload.tableTime.amountMinor)}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
         )}
 
         {payload.items.length > 0 && (
-          <table className="receipt-table">
-            <thead><tr><th>#</th><th>الصنف</th><th>الكمية</th><th>السعر</th><th>الإجمالي</th></tr></thead>
-            <tbody>
-              {payload.items.map((item) => (
-                <tr key={item.seq}>
-                  <td>{item.seq}</td>
-                  <td>{item.name}</td>
-                  <td>{item.qty}</td>
-                  <td dir="ltr">{fmt(item.unitPriceMinor)}</td>
-                  <td dir="ltr">{fmt(item.lineTotalMinor)}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+          <div className="table-wrap">
+            <table className="receipt-table">
+              <thead><tr><th>#</th><th>الصنف</th><th>الكمية</th><th>السعر</th><th>الإجمالي</th></tr></thead>
+              <tbody>
+                {payload.items.map((item) => (
+                  <tr key={item.seq}>
+                    <td>{item.seq}</td>
+                    <td>{item.name}</td>
+                    <td>{item.qty}</td>
+                    <td dir="ltr">{fmt(item.unitPriceMinor)}</td>
+                    <td dir="ltr">{fmt(item.lineTotalMinor)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         )}
 
         <div className="receipt-totals">

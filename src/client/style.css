@@ -51,7 +51,7 @@ a { color: var(--blue); }
 .eyebrow { text-transform: uppercase; letter-spacing: 2px; font-size: 11px; color: var(--blue); margin-bottom: 6px; }
 
 /* Gate (setup / login) */
-.gate { min-height: 100vh; display: grid; place-items: center; padding: 32px 18px; position: relative; overflow: hidden; }
+.gate { min-height: 100vh; min-height: 100dvh; display: grid; place-items: center; padding: 32px 18px; position: relative; overflow: hidden; }
 .gate-art {
   position: fixed; inset: 0;
   background-image: linear-gradient(rgba(6, 8, 13, 0.92), rgba(6, 8, 13, 0.98)), url("/brand-hero.jpeg");
@@ -95,7 +95,7 @@ button { font: inherit; cursor: pointer; }
 .segmented button.active { background: var(--blue-soft); color: #bfe9ff; font-weight: 600; }
 
 /* App shell */
-.app { display: grid; grid-template-columns: 250px minmax(0, 1fr); min-height: 100vh; }
+.app { display: grid; grid-template-columns: 250px minmax(0, 1fr); min-height: 100vh; min-height: 100dvh; }
 .sidebar {
   border-inline-end: 1px solid var(--line);
   background: rgba(8, 12, 19, 0.75);
@@ -421,8 +421,8 @@ td[dir="ltr"], th[dir="ltr"] { text-align: end; }
 .order-pick.active { border-color: rgba(53, 182, 255, 0.5); background: var(--blue-soft); }
 .order-pick strong { color: var(--text); font-size: 13px; }
 .order-pick-meta { display: flex; justify-content: space-between; gap: 8px; font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
-.coupon-apply { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 12px; border-top: 1px dashed var(--line); padding-top: 10px; }
-.coupon-apply .input { flex: 1 1 150px; max-width: 210px; text-transform: uppercase; }
+.coupon-form { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 12px; border-top: 1px dashed var(--line); padding-top: 10px; }
+.coupon-form .input { flex: 1 1 150px; max-width: 210px; text-transform: uppercase; }
 .coupon-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 290px), 1fr)); gap: 12px; }
 .coupon-card { border: 1px solid var(--line); border-radius: 14px; padding: 16px; background: linear-gradient(180deg, var(--panel-2), var(--bg-soft)); display: flex; flex-direction: column; gap: 9px; }
 .coupon-code { font-family: ui-monospace, "SFMono-Regular", monospace; letter-spacing: 1.5px; font-size: 16px; color: #dff4ff; }
@@ -498,6 +498,7 @@ td[dir="ltr"], th[dir="ltr"] { text-align: end; }
   .main { padding: 0; max-width: none; }
   .receipt-sheet { box-shadow: none; border-radius: 0; width: 100%; padding: 0; }
   .receipt-sheet, .receipt-table th { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+  .table-wrap { overflow: visible; }
 }
 
 @media (max-width: 900px) {
@@ -593,14 +594,17 @@ td[dir="ltr"], th[dir="ltr"] { text-align: end; }
 
 @media (max-width: 560px) {
   .app { grid-template-columns: minmax(0, 1fr); padding-bottom: calc(68px + env(safe-area-inset-bottom)); }
-  .sidebar { padding: 10px 14px; gap: 8px; }
+  .sidebar { padding: calc(10px + env(safe-area-inset-top)) 14px 10px; gap: 8px; }
   .sidebar nav, .sidebar > .quiet { display: none; }
-  .who { margin-inline-start: auto; border: 0; padding: 0; }
+  .who { margin-inline-start: auto; border: 0; padding: 0; min-width: 0; }
+  .who strong { min-width: 0; max-width: 42vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .main { padding: 14px 14px 28px; gap: 14px; }
   .card, .hero { padding: 14px; }
   .hero h2 { font-size: 21px; }
   .hero-badges { gap: 6px; }
   .topbar { gap: 10px; }
+  .topbar > div { min-width: 0; }
+  .topbar .tiny { overflow-wrap: anywhere; }
   .topbar h1 { font-size: 20px; }
 
   .input, .select, input, textarea { font-size: 16px; }
@@ -611,6 +615,9 @@ td[dir="ltr"], th[dir="ltr"] { text-align: end; }
   .tiny-btn { padding: 10px 12px; font-size: 12px; }
 
   .floor-grid { grid-template-columns: 1fr; }
+  /* A long attention label wraps under the device name instead of widening the tile. */
+  .table-tile header { flex-wrap: wrap; align-items: flex-start; gap: 6px; }
+  .table-tile header .pill { white-space: normal; text-align: center; }
   /* Device/menu/staff rows keep a fixed-width name field and a pill on one
      line; on a phone they wrap instead of pushing the page sideways. */
   .admin-main { flex-wrap: wrap; }
@@ -626,14 +633,33 @@ td[dir="ltr"], th[dir="ltr"] { text-align: end; }
   .form-actions { flex-direction: column; gap: 8px; }
   .form-actions > * { width: 100%; }
   .section-head { flex-wrap: wrap; }
+  .day-nav { width: 100%; }
+  .day-nav input[type="date"] { flex: 1 1 140px; min-width: 0; max-width: 100%; }
+  .check-grid label { min-height: 40px; align-items: center; }
+  .check-grid, .loyalty-list, .card-field-list, .sidebar nav { overscroll-behavior: contain; }
+  .coupon-apply { display: flex; flex-direction: column; align-items: stretch; gap: 10px; }
+  .coupon-apply .coupon-entry .input { max-width: none; }
   .rate-row { gap: 10px 12px; }
 
   .modal-backdrop { align-items: end; padding: 0; }
   .modal, .modal.wide {
-    width: 100%; max-height: 88vh; border-radius: 18px 18px 0 0;
+    width: 100%; max-height: 88vh; max-height: 88dvh; overscroll-behavior: contain;
+    border-radius: 18px 18px 0 0;
     padding: 16px 14px calc(16px + env(safe-area-inset-bottom));
   }
-  .session-head { padding: 14px; }
+  /* The header stops being a squeezed three-column row: the heading takes the
+     width, the elapsed clock its own line, and the total (with the close
+     button inside it) the last one as a full-width thumb target. */
+  .session-head {
+    display: grid; grid-template-columns: minmax(0, 1fr) auto;
+    align-items: start; gap: 10px 14px; padding: 14px;
+  }
+  .session-head > div:first-child { grid-column: 1 / -1; min-width: 0; }
+  .session-head > div:first-child .tiny { overflow-wrap: anywhere; }
+  .session-clock { grid-column: 1; align-items: flex-start; }
+  .session-total { grid-column: 1 / -1; align-items: stretch; }
+  .session-head .head-actions { width: 100%; margin-top: 4px; }
+  .session-head .head-actions > * { width: 100%; }
   .clock { font-size: 28px; }
   .receipt-sheet { padding: 16px; }
   .receipt-head { flex-direction: column; align-items: flex-start; gap: 10px; }
@@ -643,7 +669,7 @@ td[dir="ltr"], th[dir="ltr"] { text-align: end; }
   .qr-actions { width: 100%; }
 
   .tabbar {
-    display: grid; grid-template-columns: repeat(5, minmax(0, 1fr));
+    display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr);
     position: fixed; inset-inline: 0; bottom: 0; z-index: 40;
     background: rgba(9, 14, 22, 0.97); border-top: 1px solid var(--line);
     padding: 6px 6px calc(6px + env(safe-area-inset-bottom));
@@ -664,7 +690,8 @@ td[dir="ltr"], th[dir="ltr"] { text-align: end; }
     background: linear-gradient(180deg, var(--panel-2), var(--bg-soft));
     border: 1px solid var(--line); border-radius: 18px 18px 0 0;
     padding: 16px 14px calc(16px + env(safe-area-inset-bottom));
-    max-height: 86vh; overflow: auto; display: flex; flex-direction: column; gap: 12px;
+    max-height: 86vh; max-height: 86dvh; overflow: auto; overscroll-behavior: contain;
+    display: flex; flex-direction: column; gap: 12px;
   }
   .sheet .section-head { margin-bottom: 0; align-items: center; }
   .sheet-group { display: flex; flex-direction: column; gap: 6px; }
@@ -675,4 +702,12 @@ td[dir="ltr"], th[dir="ltr"] { text-align: end; }
     background: #0a111a; border: 1px solid var(--line); border-radius: 10px; color: #c4d2e4;
   }
   .sheet-item.active { border-color: rgba(53, 182, 255, 0.5); background: var(--blue-soft); color: #dff1ff; }
+}
+
+/* Narrow phones: the gate and the price book stop keeping two columns. */
+@media (max-width: 420px) {
+  .gate { padding: 20px 14px; }
+  .gate-card { padding: 22px 18px; }
+  .rate-row { grid-template-columns: 1fr; }
+  .type-add .input.code, .type-add .input.price { flex: 1 1 100%; }
 }

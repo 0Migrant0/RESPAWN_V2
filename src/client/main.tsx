@@ -256,11 +256,25 @@ function Shell({
   const daily = items.filter((item) => DAILY_KEYS.includes(item.key))
   const onTab = !sessionId && !receiptId
 
+  // Every navigation starts at the top: a tab tapped at the bottom of a long
+  // floor must not land half-way down the screen it opens.
+  function startAtTop() {
+    window.scrollTo({ top: 0 })
+  }
   function go(key: string) {
     setView(key)
     setSessionId(null)
     setReceiptId(null)
     setMoreOpen(false)
+    startAtTop()
+  }
+  function openSession(id: string) {
+    setSessionId(id)
+    startAtTop()
+  }
+  function openReceipt(id: string) {
+    setReceiptId(id)
+    startAtTop()
   }
   const current = NAV.find((item) => item.key === view) || NAV[0]
   const built = [
@@ -338,11 +352,11 @@ function Shell({
           <SessionView
             sessionId={sessionId}
             onBack={() => setSessionId(null)}
-            onReceipt={setReceiptId}
+            onReceipt={openReceipt}
           />
         ) : (
           <>
-            {view === 'floor' && <FloorView onOpenSession={setSessionId} />}
+            {view === 'floor' && <FloorView onOpenSession={openSession} />}
             {view === 'admin' && <AdminView />}
             {view === 'settings' && (
               <SettingsView
@@ -351,10 +365,10 @@ function Shell({
               />
             )}
             {view === 'bookings' && <BookingsView />}
-            {view === 'receipts' && <ReceiptsView onOpen={setReceiptId} />}
+            {view === 'receipts' && <ReceiptsView onOpen={openReceipt} />}
             {view === 'menu' && <MenuView />}
             {view === 'staff' && <StaffView isOwner={staff.role === 'superadmin'} />}
-            {view === 'orders' && <OrdersView onReceipt={setReceiptId} />}
+            {view === 'orders' && <OrdersView onReceipt={openReceipt} />}
             {view === 'coupons' && <CouponsView />}
             {view === 'loyalty' && <LoyaltyView canManage={staff.role !== 'employee'} />}
             {view === 'reports' && <ReportsView />}

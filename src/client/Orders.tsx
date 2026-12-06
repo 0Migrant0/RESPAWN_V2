@@ -604,7 +604,7 @@ export function OrdersView({ onReceipt }: { onReceipt: (id: string) => void }) {
                 </table>
               </div>
 
-              <form className="coupon-apply" onSubmit={applyCoupon}>
+              <form className="coupon-apply coupon-form" onSubmit={applyCoupon}>
                 {selected.coupon ? (
                   <>
                     <span className="tag" dir="ltr">{selected.coupon.code}</span>
