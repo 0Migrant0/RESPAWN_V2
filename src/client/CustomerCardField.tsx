@@ -1,6 +1,6 @@
 import { useEffect, useId, useState } from 'react'
 import type { LoyaltyBoard, LoyaltyCustomer } from '../shared/types'
-import { api } from './lib'
+import { api, errorText } from './lib'
 
 /**
  * The one card field the desk forms share. Typing a name, a phone number or a
@@ -15,19 +15,32 @@ export function CustomerCardField({
   onPick,
   label = 'بطاقة الولاء (اختياري)',
   hint,
+  createFrom,
 }: {
   value: string
   onChange: (code: string) => void
   onPick?: (customer: LoyaltyCustomer) => void
   label?: string
   hint?: string
+  /**
+   * The name to issue a new card for when the search matches nothing: the desk
+   * can enrol the customer here instead of leaving the form for the card page.
+   */
+  createFrom?: { name: string; phone?: string }
 }) {
   const listId = useId()
   const [matches, setMatches] = useState<LoyaltyCustomer[]>([])
   const [goal, setGoal] = useState(0)
   const [open, setOpen] = useState(false)
   const [loading, setLoading] = useState(false)
+  const [creating, setCreating] = useState(false)
+  const [createError, setCreateError] = useState('')
   const query = value.trim()
+  // A typed name with no card behind it is a customer the programme does not
+  // know yet. A card code or a phone number is not a name, so those never
+  // become the new card's name — the form's own name is used instead.
+  const looksLikeName = /^\p{L}[\p{L}\s'.-]*$/u.test(query)
+  const createName = (looksLikeName ? query : createFrom?.name ?? '').trim()
 
   // Same search the loyalty desk uses, trimmed to a shortlist. A code typed in
   // full matches itself, so it is filtered out and the list closes.
@@ -58,6 +71,26 @@ export function CustomerCardField({
       clearTimeout(timer)
     }
   }, [query])
+
+  async function createCard() {
+    if (!createFrom || createName.length < 2) return
+    setCreating(true)
+    setCreateError('')
+    try {
+      const result = await api<{ customer: LoyaltyCustomer }>('/api/loyalty/customers', {
+        method: 'POST',
+        body: JSON.stringify({ name: createName, phone: createFrom.phone ?? '' }),
+      })
+      onChange(result.customer.cardCode)
+      onPick?.(result.customer)
+      setMatches([])
+      setOpen(false)
+    } catch (error) {
+      setCreateError(errorText(error))
+    } finally {
+      setCreating(false)
+    }
+  }
 
   function pick(customer: LoyaltyCustomer) {
     onChange(customer.cardCode)
@@ -119,6 +152,18 @@ export function CustomerCardField({
         </div>
       )}
       {noMatch && <small className="muted">لا بطاقة مطابقة لهذا البحث.</small>}
+      {noMatch && createFrom && createName.length >= 2 && (
+        <button
+          type="button"
+          className="quiet tiny-btn card-field-create"
+          onMouseDown={(event) => event.preventDefault()}
+          onClick={() => void createCard()}
+          disabled={creating}
+        >
+          {creating ? 'جارٍ إصدار البطاقة…' : `إصدار بطاقة ولاء باسم «${createName}»`}
+        </button>
+      )}
+      {createError && <small className="error">{createError}</small>}
     </div>
   )
 }

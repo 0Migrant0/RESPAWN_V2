@@ -171,7 +171,8 @@ function Form({
               if (!name.trim()) setName(customer.name)
               if (!phone.trim() && customer.phone) setPhone(customer.phone)
             }}
-            hint="اكتب الاسم أو الهاتف لاختيار بطاقة العميل — تُختم عند تنفيذ الحجز."
+            hint="اكتب الاسم أو الهاتف لاختيار بطاقة العميل — تُختم عند تنفيذ الحجز. إن كان عميلًا جديدًا أصدر له بطاقة من هنا."
+            createFrom={{ name, phone }}
           />
           <label>
             الطاولة
@@ -462,6 +463,9 @@ export function BookingsView() {
                 {booking.loyaltyCard && (
                   <p className="muted tiny">
                     بطاقة ولاء العميل <span dir="ltr">{booking.loyaltyCard.cardCode}</span>
+                    {booking.loyaltyCard.customerName
+                      ? ` · ${booking.loyaltyCard.customerName}`
+                      : ''}
                   </p>
                 )}
                 {booking.devices.length > 0 && (

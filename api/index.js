@@ -2343,6 +2343,29 @@ var schemaMigrations = [
     }
   }
 ];
+schemaMigrations.push({
+  version: "0009",
+  apply: async (db) => {
+    await db.batch([
+      db.prepare(`CREATE TABLE IF NOT EXISTS queue_entries (
+          id                   TEXT PRIMARY KEY,
+          name                 TEXT NOT NULL,
+          phone                TEXT,
+          party_size           INTEGER NOT NULL DEFAULT 1 CHECK (party_size BETWEEN 1 AND 30),
+          notes                TEXT,
+          loyalty_customer_id  TEXT REFERENCES loyalty_customers(id),
+          status               TEXT NOT NULL DEFAULT 'waiting'
+                                 CHECK (status IN ('waiting','seated')),
+          session_id           TEXT REFERENCES play_sessions(id),
+          created_by           TEXT NOT NULL REFERENCES staff(id),
+          created_at           TEXT NOT NULL,
+          updated_at           TEXT NOT NULL,
+          seated_at            TEXT
+        ) STRICT`),
+      db.prepare("CREATE INDEX IF NOT EXISTS queue_entries_status_idx ON queue_entries(status, created_at)")
+    ]);
+  }
+});
 var seedVersion = "0002";
 function defaultSettingsStatement(now) {
   return `INSERT OR IGNORE INTO settings
@@ -5014,6 +5037,17 @@ function registerStage2(app) {
         return fail(c, 409, "loyalty_blocked", "This loyalty card is blocked.");
       loyaltyCustomerId = card.id;
     }
+    const queueId = typeof body?.queueId === "string" && body.queueId ? body.queueId : null;
+    let queued = null;
+    if (queueId) {
+      queued = await c.env.DB.prepare(`SELECT id, name, status, loyalty_customer_id FROM queue_entries WHERE id = ?`).bind(queueId).first();
+      if (!queued)
+        return fail(c, 404, "queue", "Waiting-list entry not found.");
+      if (queued.status !== "waiting")
+        return fail(c, 409, "queue_seated", "That customer is no longer waiting.");
+      if (!loyaltyCode && program.enabled && queued.loyalty_customer_id)
+        loyaltyCustomerId = queued.loyalty_customer_id;
+    }
     const plannedEndAt = plannedMinutes ? new Date(new Date(now).getTime() + plannedMinutes * 60000).toISOString() : null;
     const statements = [
       c.env.DB.prepare(`INSERT INTO play_sessions
@@ -5026,6 +5060,10 @@ function registerStage2(app) {
         staff_name: staff.full_name
       })
     ];
+    if (queued)
+      statements.push(c.env.DB.prepare(`UPDATE queue_entries
+              SET status = 'seated', session_id = ?, seated_at = ?, updated_at = ?
+            WHERE id = ? AND status = 'waiting'`).bind(sessionId, now, now, queued.id));
     for (const deviceId of deviceIds)
       statements.push(c.env.DB.prepare(`INSERT INTO session_devices
              (id, session_id, device_id, hourly_rate_minor, added_at, added_by)
@@ -5044,8 +5082,11 @@ function registerStage2(app) {
       tableId,
       bookingId,
       deviceIds,
-      loyalty: loyaltyCustomerId ? { customerId: loyaltyCustomerId, cardCode: loyaltyCode || null } : null
+      loyalty: loyaltyCustomerId ? { customerId: loyaltyCustomerId, cardCode: loyaltyCode || null } : null,
+      queue: queued ? { id: queued.id, name: queued.name } : null
     });
+    if (queued)
+      await audit(c, "queue.seat", "queue_entries", queued.id, { status: "waiting" }, { status: "seated", sessionId });
     return c.json({ session: { id: sessionId } }, 201);
   });
   app.get("/api/sessions/:id", async (c) => {
@@ -5819,6 +5860,168 @@ function registerStage3(app) {
         payload
       }
     });
+  });
+}
+
+// src/worker/queue.ts
+var baseSelect2 = `
+  SELECT q.id, q.name, q.phone, q.party_size, q.notes, q.status, q.session_id,
+         q.created_by, q.created_at, q.updated_at, q.seated_at,
+         q.loyalty_customer_id, lc.card_code AS loyalty_card_code,
+         lc.name AS loyalty_customer_name, s.full_name AS staff_name
+    FROM queue_entries q
+    LEFT JOIN loyalty_customers lc ON lc.id = q.loyalty_customer_id
+    JOIN staff s ON s.id = q.created_by`;
+var entryView = (row, ticket) => ({
+  id: row.id,
+  ticket,
+  name: row.name,
+  phone: row.phone,
+  partySize: Number(row.party_size ?? 1),
+  notes: row.notes,
+  status: row.status,
+  loyaltyCard: row.loyalty_customer_id ? {
+    customerId: row.loyalty_customer_id,
+    cardCode: row.loyalty_card_code ?? "",
+    customerName: row.loyalty_customer_name ?? ""
+  } : null,
+  createdAt: row.created_at,
+  seatedAt: row.seated_at,
+  sessionId: row.session_id,
+  addedBy: row.staff_name
+});
+async function ticketOf(db, createdAt) {
+  const row = await db.prepare(`SELECT COUNT(*) AS n FROM queue_entries
+        WHERE status = 'waiting' AND created_at < ?`).bind(createdAt).first();
+  return Number(row?.n ?? 0) + 1;
+}
+function draftOf(body, before) {
+  const text = (value, previous) => (value === undefined ? previous ?? "" : typeof value === "string" ? value : "").trim();
+  const name = text(body.name, before?.name);
+  const phone = text(body.phone, before?.phone);
+  const notes = text(body.notes, before?.notes);
+  const partySize = Number(body.partySize ?? before?.party_size ?? 1);
+  if (name.length < 2 || name.length > 80)
+    return { ok: false, code: "queue_name", message: "Enter the customer name." };
+  if (phone.length > 30 || phone && !/^[+\d\s()-]{3,30}$/.test(phone))
+    return { ok: false, code: "queue_phone", message: "Enter a valid phone number." };
+  if (notes.length > 300)
+    return { ok: false, code: "queue_notes", message: "Keep the note under 300 characters." };
+  if (!Number.isInteger(partySize) || partySize < 1 || partySize > 30)
+    return { ok: false, code: "queue_party", message: "Party size must be between 1 and 30." };
+  return { ok: true, draft: { name, phone: phone || null, partySize, notes: notes || null } };
+}
+async function cardFor(db, settings, value) {
+  const code = normalizeCard(value);
+  if (!code)
+    return { ok: true, card: null };
+  if (!loyaltyProgram(settings).enabled)
+    return {
+      ok: false,
+      status: 409,
+      code: "loyalty_disabled",
+      message: "Enable the loyalty program first."
+    };
+  const card = await loadCustomerByCode(db, code);
+  if (!card)
+    return { ok: false, status: 404, code: "loyalty_card", message: "No loyalty card matches that code." };
+  if (card.status !== "active")
+    return { ok: false, status: 409, code: "loyalty_blocked", message: "This loyalty card is blocked." };
+  return { ok: true, card };
+}
+function registerQueue(app) {
+  app.get("/api/queue", async (c) => {
+    const settings = await getSettings(c.env.DB);
+    if (!settings)
+      return fail(c, 503, "settings", "Settings are missing.");
+    const rows = await c.env.DB.prepare(`${baseSelect2} WHERE q.status = 'waiting' ORDER BY q.created_at`).all();
+    const entries = (rows.results ?? []).map((row, index) => entryView(row, index + 1));
+    const todayStart = dayStart(settings, localDate(settings));
+    const seated = await c.env.DB.prepare(`SELECT COUNT(*) AS n FROM queue_entries WHERE status = 'seated' AND seated_at >= ?`).bind(todayStart.toISOString()).first();
+    return c.json({
+      entries,
+      seatedToday: Number(seated?.n ?? 0),
+      loyaltyEnabled: loyaltyProgram(settings).enabled
+    });
+  });
+  app.post("/api/queue", async (c) => {
+    const staff = c.get("staff");
+    const settings = await getSettings(c.env.DB);
+    if (!settings)
+      return fail(c, 503, "settings", "Settings are missing.");
+    const body = await c.req.json().catch(() => null);
+    if (!body)
+      return fail(c, 400, "body", "Send the entry details.");
+    const draft = draftOf(body);
+    if (!draft.ok)
+      return fail(c, 400, draft.code, draft.message);
+    const card = await cardFor(c.env.DB, settings, body.loyaltyCode);
+    if (!card.ok)
+      return fail(c, card.status, card.code, card.message);
+    const id = crypto.randomUUID();
+    const now = nowIso();
+    await c.env.DB.prepare(`INSERT INTO queue_entries
+         (id, name, phone, party_size, notes, loyalty_customer_id, status,
+          created_by, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'waiting', ?, ?, ?)`).bind(id, draft.draft.name, draft.draft.phone, draft.draft.partySize, draft.draft.notes, card.card?.id ?? null, staff.id, now, now).run();
+    await audit(c, "queue.create", "queue_entries", id, null, {
+      name: draft.draft.name,
+      phone: draft.draft.phone,
+      partySize: draft.draft.partySize,
+      loyalty: card.card?.card_code ?? null
+    });
+    const row = await c.env.DB.prepare(`${baseSelect2} WHERE q.id = ?`).bind(id).first();
+    return c.json({ entry: row ? entryView(row, await ticketOf(c.env.DB, row.created_at)) : null }, 201);
+  });
+  app.patch("/api/queue/:id", async (c) => {
+    const id = c.req.param("id");
+    const settings = await getSettings(c.env.DB);
+    if (!settings)
+      return fail(c, 503, "settings", "Settings are missing.");
+    const row = await c.env.DB.prepare(`${baseSelect2} WHERE q.id = ?`).bind(id).first();
+    if (!row)
+      return fail(c, 404, "queue", "Waiting-list entry not found.");
+    if (row.status !== "waiting")
+      return fail(c, 409, "queue_status", "A seated customer can no longer be edited.");
+    const body = await c.req.json().catch(() => null);
+    if (!body)
+      return fail(c, 400, "body", "Send the entry details.");
+    const draft = draftOf(body, row);
+    if (!draft.ok)
+      return fail(c, 400, draft.code, draft.message);
+    let loyaltyCustomerId = row.loyalty_customer_id;
+    if (body.loyaltyCode !== undefined) {
+      const card = await cardFor(c.env.DB, settings, body.loyaltyCode);
+      if (!card.ok)
+        return fail(c, card.status, card.code, card.message);
+      loyaltyCustomerId = card.card?.id ?? null;
+    }
+    await c.env.DB.prepare(`UPDATE queue_entries
+          SET name = ?, phone = ?, party_size = ?, notes = ?,
+              loyalty_customer_id = ?, updated_at = ?
+        WHERE id = ? AND status = 'waiting'`).bind(draft.draft.name, draft.draft.phone, draft.draft.partySize, draft.draft.notes, loyaltyCustomerId, nowIso(), id).run();
+    await audit(c, "queue.update", "queue_entries", id, { name: row.name, phone: row.phone, partySize: Number(row.party_size), notes: row.notes }, {
+      name: draft.draft.name,
+      phone: draft.draft.phone,
+      partySize: draft.draft.partySize,
+      notes: draft.draft.notes,
+      loyalty: loyaltyCustomerId
+    });
+    const updated = await c.env.DB.prepare(`${baseSelect2} WHERE q.id = ?`).bind(id).first();
+    return c.json({
+      entry: updated ? entryView(updated, await ticketOf(c.env.DB, updated.created_at)) : null
+    });
+  });
+  app.delete("/api/queue/:id", async (c) => {
+    const id = c.req.param("id");
+    const row = await c.env.DB.prepare(`${baseSelect2} WHERE q.id = ?`).bind(id).first();
+    if (!row)
+      return fail(c, 404, "queue", "Waiting-list entry not found.");
+    if (row.status !== "waiting")
+      return fail(c, 409, "queue_status", "A seated customer is kept as history.");
+    await c.env.DB.prepare(`DELETE FROM queue_entries WHERE id = ? AND status = 'waiting'`).bind(id).run();
+    await audit(c, "queue.remove", "queue_entries", id, { name: row.name, phone: row.phone, partySize: Number(row.party_size), notes: row.notes }, null);
+    return c.json({ ok: true });
   });
 }
 
@@ -7129,6 +7332,7 @@ var BACKUP_TABLES = [
   "bookings",
   "booking_devices",
   "play_sessions",
+  "queue_entries",
   "session_devices",
   "orders",
   "order_items",
@@ -7162,6 +7366,7 @@ var STAFF_REFS = {
   coupons: ["created_by"],
   coupon_redemptions: ["redeemed_by"],
   loyalty_customers: ["created_by"],
+  queue_entries: ["created_by"],
   loyalty_ledger: ["actor_id"],
   receipts: ["issued_by"],
   report_runs: ["generated_by"],
@@ -7623,6 +7828,7 @@ function createApp() {
   registerStage2(app);
   registerStage3(app);
   registerStage4(app);
+  registerQueue(app);
   registerStaffAdmin(app);
   registerMenu(app);
   registerOrders(app);

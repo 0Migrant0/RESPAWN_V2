@@ -29,6 +29,9 @@ export const BACKUP_TABLES = [
   'bookings',
   'booking_devices',
   'play_sessions',
+  // The waiting list names the session that seated the customer, so sessions
+  // restore (and are deleted) around it.
+  'queue_entries',
   'session_devices',
   'orders',
   'order_items',
@@ -68,6 +71,7 @@ const STAFF_REFS: Record<string, string[]> = {
   coupons: ['created_by'],
   coupon_redemptions: ['redeemed_by'],
   loyalty_customers: ['created_by'],
+  queue_entries: ['created_by'],
   loyalty_ledger: ['actor_id'],
   receipts: ['issued_by'],
   report_runs: ['generated_by'],

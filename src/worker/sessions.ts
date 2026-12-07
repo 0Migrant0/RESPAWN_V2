@@ -207,6 +207,34 @@ export function registerStage2(app: Hono<AppContext>) {
         return fail(c, 409, 'loyalty_blocked', 'This loyalty card is blocked.')
       loyaltyCustomerId = card.id
     }
+    // A queued customer can be the one this session seats. The entry leaves the
+    // waiting list in the same batch that opens the session, so a seated guest is
+    // never missing from the floor nor left waiting on it. When the desk did not
+    // type a card, the entry's own card rides the visit.
+    const queueId = typeof body?.queueId === 'string' && body.queueId ? body.queueId : null
+    let queued: {
+      id: string
+      name: string
+      status: string
+      loyalty_customer_id: string | null
+    } | null = null
+    if (queueId) {
+      queued = await c.env.DB.prepare(
+        `SELECT id, name, status, loyalty_customer_id FROM queue_entries WHERE id = ?`,
+      )
+        .bind(queueId)
+        .first<{
+          id: string
+          name: string
+          status: string
+          loyalty_customer_id: string | null
+        }>()
+      if (!queued) return fail(c, 404, 'queue', 'Waiting-list entry not found.')
+      if (queued.status !== 'waiting')
+        return fail(c, 409, 'queue_seated', 'That customer is no longer waiting.')
+      if (!loyaltyCode && program.enabled && queued.loyalty_customer_id)
+        loyaltyCustomerId = queued.loyalty_customer_id
+    }
     const plannedEndAt = plannedMinutes
       ? new Date(new Date(now).getTime() + plannedMinutes * 60_000).toISOString()
       : null
@@ -243,6 +271,16 @@ export function registerStage2(app: Hono<AppContext>) {
         },
       ),
     ]
+    // Seating the queued customer is part of the same batch as the session it
+    // belongs to: either both land or neither does.
+    if (queued)
+      statements.push(
+        c.env.DB.prepare(
+          `UPDATE queue_entries
+              SET status = 'seated', session_id = ?, seated_at = ?, updated_at = ?
+            WHERE id = ? AND status = 'waiting'`,
+        ).bind(sessionId, now, now, queued.id),
+      )
     for (const deviceId of deviceIds)
       statements.push(
         c.env.DB.prepare(
@@ -270,7 +308,17 @@ export function registerStage2(app: Hono<AppContext>) {
       loyalty: loyaltyCustomerId
         ? { customerId: loyaltyCustomerId, cardCode: loyaltyCode || null }
         : null,
+      queue: queued ? { id: queued.id, name: queued.name } : null,
     })
+    if (queued)
+      await audit(
+        c,
+        'queue.seat',
+        'queue_entries',
+        queued.id,
+        { status: 'waiting' },
+        { status: 'seated', sessionId },
+      )
     return c.json({ session: { id: sessionId } }, 201)
   })
 

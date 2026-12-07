@@ -501,4 +501,88 @@ describe('portal on Postgres', () => {
     const after = (await unchanged.json()) as { devices: { id: string; typeId: string }[] }
     expect(after.devices.find((device) => device.id === createdBody.device.id)?.typeId).toBe(to.id)
   }, 120_000)
+
+  test('the waiting list seats the customer staff pick, not the first in line', async () => {
+    const token = await ownerToken()
+
+    const catalog = await call('/api/admin/catalog', { token })
+    const setup = (await catalog.json()) as { types: { id: string }[] }
+    const makeDevice = async (label: string) => {
+      const created = await call('/api/admin/devices', {
+        method: 'POST',
+        token,
+        body: JSON.stringify({ typeId: setup.types[0]!.id, label }),
+      })
+      expect(created.status).toBe(201)
+      return ((await created.json()) as { device: { id: string } }).device.id
+    }
+    const deviceId = await makeDevice('جهاز الدور')
+    const spareDeviceId = await makeDevice('جهاز الدور الاحتياطي')
+
+    const first = await call('/api/queue', {
+      method: 'POST',
+      token,
+      body: JSON.stringify({ name: 'زبون أول', phone: '0999000111', partySize: 2 }),
+    })
+    expect(first.status).toBe(201)
+    const firstEntry = ((await first.json()) as { entry: { id: string; ticket: number } }).entry
+    expect(firstEntry.ticket).toBe(1)
+
+    const second = await call('/api/queue', {
+      method: 'POST',
+      token,
+      body: JSON.stringify({ name: 'زبون ثانٍ', partySize: 3, notes: 'قريب من الشاشة' }),
+    })
+    expect(second.status).toBe(201)
+    const secondEntry = ((await second.json()) as { entry: { id: string; ticket: number } })
+      .entry
+    expect(secondEntry.ticket).toBe(2)
+
+    // Editing keeps the entry's place in the queue.
+    const edited = await call(`/api/queue/${secondEntry.id}`, {
+      method: 'PATCH',
+      token,
+      body: JSON.stringify({ name: 'زبون ثانٍ المعدل', partySize: 4 }),
+    })
+    expect(edited.status).toBe(200)
+    const editedEntry = ((await edited.json()) as {
+      entry: { name: string; partySize: number; ticket: number }
+    }).entry
+    expect(editedEntry.name).toBe('زبون ثانٍ المعدل')
+    expect(editedEntry.partySize).toBe(4)
+    expect(editedEntry.ticket).toBe(2)
+
+    // The second arrival is seated first: the desk picks who goes next.
+    const started = await call('/api/sessions', {
+      method: 'POST',
+      token,
+      body: JSON.stringify({ deviceIds: [deviceId], queueId: secondEntry.id }),
+    })
+    expect(started.status).toBe(201)
+
+    const board = await call('/api/queue', { token })
+    const boardBody = (await board.json()) as {
+      entries: { id: string; ticket: number }[]
+      seatedToday: number
+    }
+    expect(boardBody.entries.map((entry) => entry.id)).toEqual([firstEntry.id])
+    expect(boardBody.entries[0]?.ticket).toBe(1)
+    expect(boardBody.seatedToday).toBeGreaterThan(0)
+
+    // A seated entry cannot be seated again, and it stays as history.
+    const again = await call('/api/sessions', {
+      method: 'POST',
+      token,
+      body: JSON.stringify({ deviceIds: [spareDeviceId], queueId: secondEntry.id }),
+    })
+    expect(again.status).toBe(409)
+    expect(((await again.json()) as { error: { code: string } }).error.code).toBe('queue_seated')
+    const seatedDelete = await call(`/api/queue/${secondEntry.id}`, { method: 'DELETE', token })
+    expect(seatedDelete.status).toBe(409)
+
+    const removed = await call(`/api/queue/${firstEntry.id}`, { method: 'DELETE', token })
+    expect(removed.status).toBe(200)
+    const gone = await call(`/api/queue/${firstEntry.id}`, { method: 'DELETE', token })
+    expect(gone.status).toBe(404)
+  }, 120_000)
 })

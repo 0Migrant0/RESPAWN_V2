@@ -412,6 +412,20 @@ td[dir="ltr"], th[dir="ltr"] { text-align: end; }
 .booking-actions { display: flex; flex-direction: column; gap: 6px; align-items: stretch; justify-content: flex-start; }
 .booking-actions .tiny-btn { white-space: nowrap; }
 
+/* The door's waiting list */
+.queue-list { display: flex; flex-direction: column; gap: 10px; }
+.queue-card { display: grid; grid-template-columns: 56px minmax(0, 1fr) auto; gap: 14px; align-items: start; padding: 14px 16px; border-radius: var(--radius); border: 1px solid var(--line); border-right: 4px solid transparent; background: var(--panel); }
+.queue-card.next { border-right-color: var(--green); box-shadow: 0 0 0 1px rgba(70, 214, 160, 0.3) inset; }
+.queue-ticket { display: flex; flex-direction: column; align-items: center; gap: 2px; padding-inline-end: 10px; border-inline-end: 1px solid var(--line); }
+.queue-ticket strong { font-size: 22px; color: #dff1ff; font-variant-numeric: tabular-nums; }
+.queue-ticket small { font-size: 10px; color: var(--muted); }
+.queue-main { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.queue-main h3 { margin: 0; }
+.queue-meta { display: flex; gap: 10px; flex-wrap: wrap; color: var(--muted); font-size: 12px; }
+.queue-wait { color: #ffe0a3; }
+.queue-actions { display: flex; flex-direction: column; gap: 6px; }
+.card-field-create { align-self: flex-start; margin-top: 4px; }
+
 /* Orders desk + coupons */
 .order-grid { display: grid; grid-template-columns: 300px minmax(0, 1fr); gap: 16px; align-items: start; }
 .order-grid .card { min-width: 0; }
@@ -625,6 +639,9 @@ td[dir="ltr"], th[dir="ltr"] { text-align: end; }
   .booking-card { padding: 14px; }
   .booking-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
   .booking-actions .tiny-btn { width: 100%; }
+  .queue-card { grid-template-columns: 44px minmax(0, 1fr); gap: 10px; }
+  .queue-actions { grid-column: 1 / -1; flex-direction: row; flex-wrap: wrap; }
+  .queue-actions .tiny-btn { flex: 1 1 auto; }
   .day-bar { grid-template-columns: minmax(0, 1fr) auto; gap: 4px 10px; }
   .day-bar strong { grid-column: 2; grid-row: 1; }
   .bar-track { grid-column: 1 / -1; grid-row: 2; }

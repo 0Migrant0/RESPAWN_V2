@@ -933,6 +933,42 @@ export const schemaMigrations: SchemaMigration[] = [
   },
 ]
 
+// The waiting list is appended after the array above so its number follows the
+// order the migrations run in. It only names tables the base schema already
+// creates (staff, play_sessions, loyalty_customers), so it is safe on any
+// database that reached this build.
+schemaMigrations.push({
+  version: '0009',
+  // Walk-ins queued at the door. FIFO by created_at; the number a customer is
+  // called by is computed from that order, so editing an entry never reshuffles
+  // the list. An entry leaves the waiting list when a session is started for it
+  // (queue_entries.session_id), and a seated row stays as history.
+  apply: async (db) => {
+    await db.batch([
+      db.prepare(
+        `CREATE TABLE IF NOT EXISTS queue_entries (
+          id                   TEXT PRIMARY KEY,
+          name                 TEXT NOT NULL,
+          phone                TEXT,
+          party_size           INTEGER NOT NULL DEFAULT 1 CHECK (party_size BETWEEN 1 AND 30),
+          notes                TEXT,
+          loyalty_customer_id  TEXT REFERENCES loyalty_customers(id),
+          status               TEXT NOT NULL DEFAULT 'waiting'
+                                 CHECK (status IN ('waiting','seated')),
+          session_id           TEXT REFERENCES play_sessions(id),
+          created_by           TEXT NOT NULL REFERENCES staff(id),
+          created_at           TEXT NOT NULL,
+          updated_at           TEXT NOT NULL,
+          seated_at            TEXT
+        ) STRICT`,
+      ),
+      db.prepare(
+        'CREATE INDEX IF NOT EXISTS queue_entries_status_idx ON queue_entries(status, created_at)',
+      ),
+    ])
+  },
+})
+
 export const seedVersion = '0002'
 
 /** The default settings row; OR IGNORE keeps whatever an owner has saved. */

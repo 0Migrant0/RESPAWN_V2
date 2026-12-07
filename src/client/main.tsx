@@ -9,6 +9,7 @@ import { SessionView } from './Session'
 import { ReceiptView } from './Receipt'
 import { ReceiptsView } from './Receipts'
 import { BookingsView } from './Bookings'
+import { QueueView } from './Queue'
 import { StaffView } from './Staff'
 import { MenuView } from './Menu'
 import { OrdersView } from './Orders'
@@ -206,7 +207,7 @@ type NavItem = {
 
 // The four screens a shift actually touches; the phone tab bar keeps them at
 // thumb height and puts everything else behind "المزيد".
-const DAILY_KEYS = ['floor', 'orders', 'bookings', 'loyalty']
+const DAILY_KEYS = ['floor', 'orders', 'queue', 'bookings', 'loyalty']
 
 const NAV_GROUPS: { key: NavGroup; ar: string }[] = [
   { key: 'ops', ar: 'التشغيل' },
@@ -218,6 +219,7 @@ const NAV_GROUPS: { key: NavGroup; ar: string }[] = [
 const NAV: NavItem[] = [
   { key: 'floor', ar: 'الصالة', en: 'Floor', stage: 1, group: 'ops' },
   { key: 'orders', ar: 'الطلبات', en: 'Orders', stage: 2, group: 'ops' },
+  { key: 'queue', ar: 'الدور', en: 'Queue', stage: 4, group: 'ops' },
   { key: 'loyalty', ar: 'الولاء', en: 'Loyalty', stage: 9, group: 'ops' },
   { key: 'bookings', ar: 'الحجوزات', en: 'Bookings', stage: 4, group: 'ops' },
   { key: 'receipts', ar: 'الفواتير', en: 'Receipts', stage: 3, group: 'ops' },
@@ -282,6 +284,7 @@ function Shell({
     'admin',
     'settings',
     'bookings',
+    'queue',
     'staff',
     'menu',
     'receipts',
@@ -365,6 +368,7 @@ function Shell({
               />
             )}
             {view === 'bookings' && <BookingsView />}
+            {view === 'queue' && <QueueView />}
             {view === 'receipts' && <ReceiptsView onOpen={openReceipt} />}
             {view === 'menu' && <MenuView />}
             {view === 'staff' && <StaffView isOwner={staff.role === 'superadmin'} />}
@@ -389,7 +393,7 @@ function Shell({
         )}
       </main>
 
-      {/* Phone only (hidden by CSS above 560px): four daily screens, the rest
+      {/* Phone only (hidden by CSS above 560px): five daily screens, the rest
           behind المزيد, so nothing needs a sideways scroll to reach. */}
       <nav className="tabbar" aria-label="أقسام سريعة">
         {daily.map((item) => (

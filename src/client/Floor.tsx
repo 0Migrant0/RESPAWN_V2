@@ -3,6 +3,7 @@ import type {
   BookingStatus,
   Floor as FloorData,
   FloorDevice,
+  QueueBoard,
   SessionAttention,
   TableView,
 } from '../shared/types'
@@ -40,6 +41,13 @@ const ATTENTION_AR: Record<SessionAttention, string> = {
 
 const timeShort = (iso: string) => formatTime(iso)
 
+/** How long a queued customer has been waiting, in the door's shorthand. */
+function waited(fromIso: string): string {
+  const minutes = Math.max(0, Math.floor((Date.now() - new Date(fromIso).getTime()) / 60_000))
+  if (minutes < 60) return `${minutes} د`
+  return `${Math.floor(minutes / 60)} س ${minutes % 60} د`
+}
+
 function StartModal({
   devices,
   tables,
@@ -71,8 +79,22 @@ function StartModal({
   const [plannedMinutes, setPlannedMinutes] = useState('')
   const [loyaltyCode, setLoyaltyCode] = useState('')
   const [loyaltyEnabled, setLoyaltyEnabled] = useState(false)
+  const [queue, setQueue] = useState<QueueBoard['entries']>([])
+  const [queueId, setQueueId] = useState('')
   // A table session is for order items alone; devices always start their own sessions.
   const canStart = tableMode || selected.length > 0
+
+  // The door queues walk-ins; picking one here seats that customer with this
+  // session instead of the queue's first name, which is the whole point.
+  useEffect(() => {
+    let live = true
+    api<QueueBoard>('/api/queue')
+      .then((result) => live && setQueue(result.entries))
+      .catch(() => live && setQueue([]))
+    return () => {
+      live = false
+    }
+  }, [])
 
   // The card field only exists when the owner runs the program.
   useEffect(() => {
@@ -99,6 +121,7 @@ function StartModal({
                 plannedMinutes: plannedMinutes ? Number(plannedMinutes) : null,
               }),
           ...(loyaltyCode.trim() ? { loyaltyCode: loyaltyCode.trim() } : {}),
+          ...(queueId ? { queueId } : {}),
         }),
       })
       onStarted(result.session.id)
@@ -164,6 +187,34 @@ function StartModal({
               <option value="90">ساعة ونصف</option>
               <option value="120">ساعتان</option>
               <option value="180">٣ ساعات</option>
+            </select>
+          </label>
+        )}
+        {queue.length > 0 && (
+          <label className="start-duration">
+            <span>من قائمة الانتظار (اختياري)</span>
+            <select
+              className="select"
+              value={queueId}
+              onChange={(event) => {
+                const previous = queue.find((entry) => entry.id === queueId)
+                const picked = queue.find((entry) => entry.id === event.target.value)
+                setQueueId(event.target.value)
+                // A card typed by hand is left alone; one carried over from the
+                // previous pick is cleared before the new pick's card lands.
+                if (previous?.loyaltyCard?.cardCode && loyaltyCode === previous.loyaltyCard.cardCode)
+                  setLoyaltyCode('')
+                if (picked?.loyaltyCard && loyaltyEnabled)
+                  setLoyaltyCode(picked.loyaltyCard.cardCode)
+              }}
+            >
+              <option value="">زبون جديد — ليس في الدور</option>
+              {queue.map((entry) => (
+                <option key={entry.id} value={entry.id}>
+                  {entry.ticket} · {entry.name} · {entry.partySize} أشخاص · ينتظر{' '}
+                  {waited(entry.createdAt)}
+                </option>
+              ))}
             </select>
           </label>
         )}

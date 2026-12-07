@@ -381,6 +381,31 @@ export type SessionDetail = {
   tables: { id: string; name: string }[]
 }
 
+export type QueueEntry = {
+  id: string
+  /** Position in the waiting list counted from 1: the number staff call out. */
+  ticket: number
+  name: string
+  phone: string | null
+  partySize: number
+  notes: string | null
+  status: 'waiting' | 'seated'
+  /** The customer's stamp card, when the entry names one. */
+  loyaltyCard: { customerId: string; cardCode: string; customerName: string } | null
+  createdAt: string
+  seatedAt: string | null
+  sessionId: string | null
+  addedBy: string
+}
+
+export type QueueBoard = {
+  /** Waiting entries, oldest first: the first one is next. */
+  entries: QueueEntry[]
+  /** Customers seated from the list today. */
+  seatedToday: number
+  loyaltyEnabled: boolean
+}
+
 export type ApiError = { error: { code: string; message: string } }
 
 export type OrderKind = 'counter' | 'takeaway'
