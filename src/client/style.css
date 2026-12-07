@@ -133,6 +133,11 @@ nav { display: flex; flex-direction: column; gap: 0; flex: 1; }
 .hero { display: flex; align-items: center; justify-content: space-between; gap: 18px; padding: 22px; border-radius: var(--radius); border: 1px solid rgba(53, 182, 255, 0.22); background: radial-gradient(600px 240px at 100% 0%, rgba(53, 182, 255, 0.16), transparent 65%), var(--panel); }
 .hero h2 { font-size: 26px; }
 .hero-badges { display: flex; flex-wrap: wrap; gap: 8px; }
+/* The loyalty header carries a long sentence and three badges: the sentence
+   takes the width and the badges keep one row to its side. */
+.loyalty-hero { flex-wrap: wrap; align-items: flex-start; }
+.loyalty-hero > div:first-child { flex: 1 1 420px; min-width: 0; }
+.loyalty-hero .hero-badges { flex: 0 1 auto; justify-content: flex-end; align-content: flex-start; }
 .pill { display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; border-radius: 999px; border: 1px solid var(--line); background: rgba(255, 255, 255, 0.03); color: #c4d2e4; font-size: 11px; white-space: nowrap; }
 .pill.on { border-color: rgba(70, 214, 160, 0.35); background: rgba(70, 214, 160, 0.1); color: #a8f0d2; }
 .pill.on::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--green); }
@@ -578,8 +583,6 @@ td[dir="ltr"], th[dir="ltr"] { text-align: end; }
 .stamp.filled { border-style: solid; border-color: rgba(111, 227, 180, 0.55); background: rgba(111, 227, 180, 0.18); }
 .stamp.reward { border-style: solid; border-color: rgba(53, 182, 255, 0.6); background: rgba(53, 182, 255, 0.25); }
 .loyalty-new, .loyalty-adjust { display: flex; flex-direction: column; gap: 10px; border-top: 1px solid var(--line); margin-top: 14px; padding-top: 12px; }
-.loyalty-rules { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
-.loyalty-rules span { font-size: 11px; color: #c4d2e4; border: 1px solid var(--line); border-radius: 999px; padding: 4px 9px; }
 .loyalty-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin: 12px 0; }
 .loyalty-stats div { border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; background: rgba(255, 255, 255, 0.02); display: flex; flex-direction: column; gap: 2px; }
 .loyalty-stats span { font-size: 11px; color: var(--muted); }
