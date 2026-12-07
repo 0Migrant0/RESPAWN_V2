@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import type { SessionAttention, SessionDetail } from '../shared/types'
-import { api, errorText, formatDateTime, METHOD_AR, money, toMinor, withOwnerApproval } from './lib'
+import { api, errorText, formatDateTime, METHOD_AR, money, rtlJoin, toMinor, withOwnerApproval } from './lib'
 import { CloseDialog, PaymentDialog } from './SessionPayments'
 import { CustomerCardField } from './CustomerCardField'
 import { useOwnerApproval } from './OwnerApproval'
@@ -665,7 +665,7 @@ export function SessionView({
                   <option value="">أضف جهازًا للجلسة…</option>
                   {detail.availableDevices.map((device) => (
                     <option key={device.id} value={device.id}>
-                      {device.label} · {device.typeCode} · {fmt(device.hourlyRateMinor)}/h
+                      {rtlJoin([device.label, device.typeCode, `${fmt(device.hourlyRateMinor)}/h`])}
                     </option>
                   ))}
                 </select>

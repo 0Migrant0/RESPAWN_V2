@@ -9,7 +9,7 @@ import type {
 } from '../shared/types'
 import { CustomerCardField } from './CustomerCardField'
 import { CustomerNameField } from './CustomerNameField'
-import { api, errorText, formatTime, money, ZONE_AR } from './lib'
+import { api, errorText, formatTime, money, rtlJoin, ZONE_AR } from './lib'
 
 function elapsed(fromIso: string, now: number) {
   const total = Math.max(0, Math.floor((now - new Date(fromIso).getTime()) / 1000))
@@ -227,17 +227,12 @@ function StartModal({
               <option value="">زبون جديد — ليس في الدور</option>
               {queue.map((entry) => (
                 <option key={entry.id} value={entry.id}>
-                  {[
+                  {rtlJoin([
                     entry.ticket,
                     entry.name,
                     `${entry.partySize} أشخاص`,
                     `ينتظر ${waited(entry.createdAt)}`,
-                  ]
-                    // Each part is isolated so the digits of a ticket or a party
-                    // size stay with their own words in this RTL line instead
-                    // of being pulled into one left-to-right run.
-                    .map((part) => `\u2068${part}\u2069`)
-                    .join(' · ')}
+                  ])}
                 </option>
               ))}
             </select>

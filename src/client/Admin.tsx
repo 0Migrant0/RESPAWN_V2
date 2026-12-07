@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import type { Catalog, DeviceTypeView, DeviceView, TableView } from '../shared/types'
-import { api, errorText, money, STATUS_AR, toMajor, toMinor, ZONE_AR } from './lib'
+import { api, errorText, money, rtlJoin, STATUS_AR, toMajor, toMinor, ZONE_AR } from './lib'
 
 const ZONES = ['main', 'vip', 'outdoor', 'counter']
 
@@ -494,7 +494,13 @@ export function AdminView() {
           >
             {types.map((type) => (
               <option key={type.id} value={type.id}>
-                {type.name} — {money(type.hourlyRateMinor, settings.currencySymbol, settings.currencyDecimals)}/h
+                {rtlJoin(
+                  [
+                    type.name,
+                    `${money(type.hourlyRateMinor, settings.currencySymbol, settings.currencyDecimals)}/h`,
+                  ],
+                  ' — ',
+                )}
               </option>
             ))}
           </select>

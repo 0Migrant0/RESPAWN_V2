@@ -264,6 +264,15 @@ export function money(minor: number, symbol: string, decimals: number): string {
   })} ${symbol}`
 }
 
+/**
+ * Joins the pieces of a right-to-left line with « · », isolating each piece so
+ * an English name or a stray number cannot pull its neighbours into a single
+ * left-to-right run and reverse the visible order.
+ */
+export function rtlJoin(parts: (string | number)[], separator = ' · '): string {
+  return parts.map((part) => `\u2068${part}\u2069`).join(separator)
+}
+
 /** Human input (major units) to integer minor units. */
 export function toMinor(value: string, decimals: number): number {
   const parsed = Number(value.replace(/,/g, '').trim())
