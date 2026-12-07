@@ -137,8 +137,8 @@ export function LoyaltyRedeem({
         <div>
           <h4>بطاقة الولاء</h4>
           <p className="muted tiny">
-            كل {program.stampGoal} زيارات = خصم {rewardText} على فاتورة واحدة ·{' '}
-            {loyaltySessionStamp} الحجز يُختم {loyaltyTriggerTitle(program.stampTrigger)}.
+            كل {program.stampGoal} نقطة = خصم {rewardText} على فاتورة واحدة ·{' '}
+            {loyaltySessionStamp} الحجز يحتسب نقاطه {loyaltyTriggerTitle(program.stampTrigger)}.
           </p>
         </div>
         {quote && (
@@ -160,7 +160,7 @@ export function LoyaltyRedeem({
           <div className="loyalty-stamp-line">
             <span>
               <strong>{quote.customer.name}</strong> ·{' '}
-              <span dir="ltr">{quote.reward.stamps} / {quote.reward.goal}</span> ختم
+              <span dir="ltr">{quote.reward.stamps} / {quote.reward.goal}</span> نقطة
             </span>
             <span className={quote.reward.rewards > 0 ? 'pill on' : 'pill'}>
               {quote.reward.rewards > 0

@@ -328,7 +328,9 @@ export type ReceiptPayload = {
     stamps: number
     goal: number
     rewardsAfter: number
-    /** 1 when closing this session added the visit's stamp. */
+    /** Points this session added to the card. */
+    pointsAwarded?: number
+    /** 1 when closing this session added the visit's points. */
     stampAdded?: number
   } | null
   payments: SessionPayment[]
@@ -597,7 +599,12 @@ export type BackupFile = {
 
 export type LoyaltyProgram = {
   enabled: boolean
+  /** Points a card holds before it is full. */
   stampGoal: number
+  /** Points every visit is worth, before the extra-hour bonus. */
+  pointsPerSession: number
+  /** Points each started hour after the first adds. */
+  pointsPerExtraHour: number
   stampTrigger: 'honored' | 'created'
   rewardKind: 'percent' | 'fixed'
   rewardBp: number

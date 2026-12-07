@@ -1,10 +1,10 @@
 import type { LoyaltyProgram, Role } from '../shared/types'
 
-// One wording for the stamp rule, shared by Settings, the loyalty page and both
-// payment dialogs. The copy drifted once when every screen kept its own text.
+// One wording for the points rule, shared by Settings, the loyalty page and
+// both payment dialogs. The copy drifted once when every screen kept its own.
 export type StampTrigger = LoyaltyProgram['stampTrigger']
 
-export const loyaltySessionStamp = 'الجلسات تُختم مرة واحدة عند إغلاقها.'
+export const loyaltySessionStamp = 'الجلسة تحتسب نقاطها مرة واحدة عند إغلاقها.'
 
 export function loyaltyTriggerTitle(trigger: StampTrigger): string {
   return trigger === 'created' ? 'عند إنشاء الحجز' : 'عند الجلوس أو إتمام الحجز'
@@ -12,14 +12,19 @@ export function loyaltyTriggerTitle(trigger: StampTrigger): string {
 
 export function loyaltyTriggerRule(trigger: StampTrigger): string {
   return trigger === 'created'
-    ? 'يبقى الختم لو أُلغي الحجز بعد إنشائه أو لم يحضر'
-    : 'الحجز الملغى أو الغائب لا يختم'
+    ? 'تبقى نقاط الحجز لو أُلغي بعد إنشائه أو لم يحضر'
+    : 'الحجز الملغى أو الغائب لا يحتسب نقاطًا'
 }
 
 export function loyaltyTriggerHelp(trigger: StampTrigger): string {
   return trigger === 'created'
-    ? `يُختم الحجز لحظة إنشائه، و${loyaltyTriggerRule(trigger)}. ${loyaltySessionStamp}`
-    : `${loyaltyTriggerRule(trigger)} — الختم عند الجلوس أو الإتمام فقط. ${loyaltySessionStamp}`
+    ? `يحتسب الحجز نقاطه لحظة إنشائه، و${loyaltyTriggerRule(trigger)}. ${loyaltySessionStamp}`
+    : `${loyaltyTriggerRule(trigger)} — النقاط عند الجلوس أو الإتمام فقط. ${loyaltySessionStamp}`
+}
+
+/** The points a visit is worth, as the desk explains them. */
+export function loyaltyPointsRule(program: LoyaltyProgram): string {
+  return `${program.pointsPerSession} نقاط لكل جلسة، ونقطة عن كل ساعة بعد الساعة الأولى.`
 }
 
 /** The value of one card reward, as the desk writes it. */
@@ -33,8 +38,8 @@ export function loyaltyRewardText(
     : `${(program.rewardBp / 100).toFixed(program.rewardBp % 100 ? 1 : 0)}%`
 }
 
-const arabicVisits = (n: number) =>
-  n === 1 ? 'زيارة واحدة' : n === 2 ? 'زيارتان' : n <= 10 ? `${n} زيارات` : `${n} زيارة`
+const arabicPoints = (n: number) =>
+  n === 1 ? 'نقطة واحدة' : n === 2 ? 'نقطتان' : n <= 10 ? `${n} نقاط` : `${n} نقطة`
 
 /**
  * How far the card is and what reaching the goal is worth. Single-sourced so
@@ -44,7 +49,7 @@ export function loyaltyProgressText(stamps: number, goal: number, rewardText: st
   const left = Math.max(0, goal - stamps)
   if (left === 0)
     return `المكافأة جاهزة — خصم ${rewardText} يُستخدم عند التحصيل أو إغلاق الجلسة، بحد أقصى إجمالي الفاتورة.`
-  return `باقي ${arabicVisits(left)} للمكافأة — خصم ${rewardText} على فاتورة واحدة، بحد أقصى إجمالي الفاتورة.`
+  return `باقي ${arabicPoints(left)} للمكافأة — خصم ${rewardText} على فاتورة واحدة، بحد أقصى إجمالي الفاتورة.`
 }
 
 // The session cookie is the primary credential. Some browsers (privacy modes,
@@ -149,11 +154,11 @@ const AR_CODES: Record<string, string> = {
   loyalty_blocked: 'هذه البطاقة موقوفة.',
   loyalty_reward: 'لا توجد مكافأة جاهزة على هذه البطاقة بعد.',
   loyalty_zero: 'إجمالي الفاتورة صغير جدًا لهذه المكافأة.',
-  loyalty_balance: 'البطاقة لا تحمل هذا العدد من الأختام أو المكافآت.',
-  loyalty_stamps: 'أدخل تغييرًا صحيحًا وغير صفري في الأختام أو المكافآت.',
+  loyalty_balance: 'البطاقة لا تحمل هذا العدد من النقاط أو المكافآت.',
+  loyalty_stamps: 'أدخل تغييرًا صحيحًا وغير صفري في النقاط أو المكافآت.',
   loyalty_note: 'اكتب سبب تعديل البطاقة.',
-  loyalty_goal: 'عدد الزيارات لكل بطاقة يجب أن يكون بين ١ و ٥٠.',
-  loyalty_trigger: 'اختر متى يُختم الحجز.',
+  loyalty_goal: 'عدد نقاط البطاقة يجب أن يكون بين ١ و ١٠٠٠.',
+  loyalty_trigger: 'اختر متى يحتسب الحجز نقاطه.',
   loyalty_kind: 'اختر نوع المكافأة: نسبة أو مبلغ ثابت.',
   loyalty_value: 'أدخل قيمة مكافأة صحيحة.',
   phone_taken: 'هذا الهاتف مرتبط ببطاقة أخرى.',

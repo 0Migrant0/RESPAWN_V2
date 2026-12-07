@@ -33,7 +33,7 @@ export function SettingsView({
   const [qrVersion, setQrVersion] = useState(0)
   const [loyalty, setLoyalty] = useState({
     enabled: false,
-    goal: '8',
+    goal: '80',
     trigger: 'honored' as 'honored' | 'created',
     kind: 'percent' as 'percent' | 'fixed',
     percent: '10',
@@ -116,8 +116,8 @@ export function SettingsView({
       const stampGoal = Number(loyalty.goal)
       const rewardBp = Number.isFinite(percent) && percent > 0 ? Math.round(percent * 100) : 1000
       const rewardMinor = toMinor(loyalty.amount, Number(decimals))
-      if (!Number.isInteger(stampGoal) || stampGoal < 1 || stampGoal > 50)
-        throw new Error('عدد الزيارات لكل بطاقة يجب أن يكون بين ١ و ٥٠.')
+      if (!Number.isInteger(stampGoal) || stampGoal < 1 || stampGoal > 1000)
+        throw new Error('عدد نقاط البطاقة يجب أن يكون بين ١ و ١٠٠٠.')
       if (loyalty.kind === 'percent' && (rewardBp < 100 || rewardBp > 10000))
         throw new Error('أدخل نسبة خصم بين ١٪ و ١٠٠٪.')
       if (loyalty.kind === 'fixed' && rewardMinor < 1)
@@ -314,9 +314,9 @@ export function SettingsView({
             <div>
               <h3>برنامج الولاء</h3>
               <p className="muted tiny">
-                بطاقة أختام: كل زيارة تُختم مرة واحدة — حجز يُنفَّذ أو جلسة تُغلق — وعند
-                اكتمال البطاقة يحصل العميل على خصم في فاتورة جلسة أو طلب. البرنامج متوقف حتى
-                تشغّله هنا.
+                بطاقة نقاط: الجلسة تمنح ١٠ نقاط ونقطة عن كل ساعة بعد الأولى، والحجز يحتسب
+                نقاطه مرة واحدة، وعند اكتمال البطاقة يحصل العميل على خصم في فاتورة جلسة أو
+                طلب. البرنامج متوقف حتى تشغّله هنا.
               </p>
             </div>
             <span className={loyalty.enabled ? 'pill on' : 'pill warn'}>
@@ -332,26 +332,26 @@ export function SettingsView({
             <span>
               <strong>تشغيل برنامج الولاء</strong>
               <small className="muted tiny">
-                عند الإيقاف تبقى البطاقات والأختام والمكافآت محفوظة، ولا ختم جديد ولا استبدال.
+                عند الإيقاف تبقى البطاقات والنقاط والمكافآت محفوظة، ولا نقاط جديدة ولا استبدال.
               </small>
             </span>
           </label>
           <div className="form-grid">
             <label>
-              عدد الزيارات لإكمال البطاقة
+              نقاط إكمال البطاقة
               <input
                 dir="ltr"
                 type="number"
                 min={1}
-                max={50}
+                max={1000}
                 step={1}
                 value={loyalty.goal}
                 onChange={(event) => setLoyalty({ ...loyalty, goal: event.target.value })}
               />
-              <small>بعد هذا العدد من الزيارات تصبح البطاقة كاملة ويأخذ العميل مكافأة.</small>
+              <small>بعد هذا العدد من النقاط تصبح البطاقة كاملة ويأخذ العميل مكافأة.</small>
             </label>
             <label>
-              متى يُختم الحجز
+              متى يحتسب الحجز نقاطه
               <select
                 className="select"
                 value={loyalty.trigger}
@@ -410,7 +410,7 @@ export function SettingsView({
             </label>
           </div>
           <p className="muted tiny">
-            مثال: كل {loyalty.goal || '0'} زيارة مكتملة ={' '}
+            مثال: كل {loyalty.goal || '0'} نقطة مكتملة ={' '}
             {loyalty.kind === 'percent'
               ? `خصم ${loyalty.percent || '0'}% على فاتورة واحدة`
               : `خصم ${loyalty.amount || '0'} ${symbol || 'ل.س'} على فاتورة واحدة`}

@@ -835,7 +835,7 @@ describe('portal on Postgres', () => {
     expect(named.session.customerName).toBe('ليلى الحسن')
     expect(named.loyaltyCard?.cardCode).toBe(cardCode)
 
-    // A name nobody holds is kept on the session and borrows no card.
+    // A name nobody holds is enrolled on the spot, with a generated code.
     const stranger = await call('/api/sessions', {
       method: 'POST',
       token,
@@ -848,9 +848,12 @@ describe('portal on Postgres', () => {
     const strangerId = ((await stranger.json()) as { session: { id: string } }).session.id
     const strangerDetail = (await (
       await call(`/api/sessions/${strangerId}`, { token })
-    ).json()) as { session: { customerName: string }; loyaltyCard: unknown }
+    ).json()) as {
+      session: { customerName: string }
+      loyaltyCard: { cardCode: string } | null
+    }
     expect(strangerDetail.session.customerName).toBe('زبون بلا بطاقة')
-    expect(strangerDetail.loyaltyCard).toBeNull()
+    expect(strangerDetail.loyaltyCard?.cardCode).toMatch(/^LY-[A-Z0-9]{4}-[A-Z0-9]{4}$/)
 
     const disabled = await call('/api/loyalty/settings', {
       method: 'PATCH',
@@ -858,5 +861,157 @@ describe('portal on Postgres', () => {
       body: JSON.stringify({ ...program, enabled: false }),
     })
     expect(disabled.status).toBe(200)
+  }, 120_000)
+
+  test('a name started at the desk gets a card and points by the hour', async () => {
+    const token = await ownerToken()
+    const program = {
+      enabled: true,
+      stampGoal: 80,
+      stampTrigger: 'created',
+      rewardKind: 'percent',
+      rewardBp: 1000,
+      rewardMinor: 0,
+    }
+    expect(
+      (
+        await call('/api/loyalty/settings', {
+          method: 'PATCH',
+          token,
+          body: JSON.stringify(program),
+        })
+      ).status,
+    ).toBe(200)
+
+    const catalog = await call('/api/admin/catalog', { token })
+    const setup = (await catalog.json()) as {
+      types: { id: string }[]
+      tables: { id: string }[]
+    }
+    const makeDevice = async (label: string) => {
+      const made = await call('/api/admin/devices', {
+        method: 'POST',
+        token,
+        body: JSON.stringify({ typeId: setup.types[0]!.id, label }),
+      })
+      expect(made.status).toBe(201)
+      return ((await made.json()) as { device: { id: string } }).device.id
+    }
+    const start = async (customerName: string, label: string) => {
+      const started = await call('/api/sessions', {
+        method: 'POST',
+        token,
+        body: JSON.stringify({ deviceIds: [await makeDevice(label)], customerName }),
+      })
+      expect(started.status).toBe(201)
+      const id = ((await started.json()) as { session: { id: string } }).session.id
+      const detail = (await (await call(`/api/sessions/${id}`, { token })).json()) as {
+        loyaltyCard: { cardCode: string } | null
+      }
+      return { id, cardCode: detail.loyaltyCard?.cardCode ?? null }
+    }
+    const pointsOf = async (name: string) => {
+      const board = (await (
+        await call(`/api/loyalty?q=${encodeURIComponent(name)}`, { token })
+      ).json()) as { customers: { name: string; stamps: number }[] }
+      return board.customers.find((customer) => customer.name === name)?.stamps ?? -1
+    }
+
+    // A name nobody knows is enrolled at the door, with a generated code.
+    const first = await start('يوسف النقاط', 'جهاز نقاط أ')
+    expect(first.cardCode).toMatch(/^LY-[A-Z0-9]{4}-[A-Z0-9]{4}$/)
+
+    // 150 minutes is two started hours over the first: 10 + 2 points.
+    const closed = await call(`/api/sessions/${first.id}/close`, {
+      method: 'POST',
+      token,
+      body: JSON.stringify({ mode: 'manual', minutes: 150 }),
+    })
+    expect(closed.status).toBe(200)
+    expect(await pointsOf('يوسف النقاط')).toBe(12)
+
+    // An ordinary visit is the base ten.
+    const second = await start('سلمى النقاط', 'جهاز نقاط ب')
+    expect(second.cardCode).toMatch(/^LY-/)
+    const short = await call(`/api/sessions/${second.id}/close`, {
+      method: 'POST',
+      token,
+      body: JSON.stringify({ mode: 'manual', minutes: 45 }),
+    })
+    expect(short.status).toBe(200)
+    expect(await pointsOf('سلمى النقاط')).toBe(10)
+
+    // A booking enrols by name too, so the visit arrives with its card.
+    const booked = await call('/api/bookings', {
+      method: 'POST',
+      token,
+      body: JSON.stringify({
+        customerName: 'رامي الحجز',
+        customerPhone: '0988777666',
+        tableId: setup.tables[2]!.id,
+        source: 'phone',
+        durationMinutes: 90,
+        startsAt: new Date(Date.now() + 4 * 86_400_000).toISOString(),
+        expectedGuests: 2,
+        guests: 2,
+      }),
+    })
+    expect(booked.status).toBe(201)
+    const bookedBody = (await booked.json()) as {
+      booking: { loyaltyCard: { cardCode: string } | null }
+    }
+    expect(bookedBody.booking.loyaltyCard?.cardCode).toMatch(/^LY-/)
+    // 90 booked minutes is one started extra hour: 11 points, once.
+    expect(await pointsOf('رامي الحجز')).toBe(11)
+
+    // An employee may not issue a card by hand, but a named session still enrols.
+    await call('/api/admin/staff', {
+      method: 'POST',
+      token,
+      body: JSON.stringify({
+        role: 'employee',
+        fullName: 'موظف نقاط',
+        username: 'pointsdesk',
+        pin: '4321',
+      }),
+    })
+    const login = await call('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ provider: 'employee', identifier: 'pointsdesk', secret: '4321' }),
+    })
+    const employee = ((await login.json()) as { sessionToken?: string }).sessionToken
+    expect(employee).toBeTruthy()
+
+    const refused = await call('/api/loyalty/customers', {
+      method: 'POST',
+      token: employee,
+      body: JSON.stringify({ name: 'بطاقة يدوية' }),
+    })
+    expect(refused.status).toBe(403)
+
+    const employeeStart = await call('/api/sessions', {
+      method: 'POST',
+      token: employee,
+      body: JSON.stringify({
+        deviceIds: [await makeDevice('جهاز نقاط الموظف')],
+        customerName: 'عميل الموظف',
+      }),
+    })
+    expect(employeeStart.status).toBe(201)
+    const employeeSession = ((await employeeStart.json()) as { session: { id: string } }).session.id
+    const employeeDetail = (await (
+      await call(`/api/sessions/${employeeSession}`, { token: employee })
+    ).json()) as { loyaltyCard: { cardCode: string } | null }
+    expect(employeeDetail.loyaltyCard?.cardCode).toMatch(/^LY-/)
+
+    expect(
+      (
+        await call('/api/loyalty/settings', {
+          method: 'PATCH',
+          token,
+          body: JSON.stringify({ ...program, enabled: false }),
+        })
+      ).status,
+    ).toBe(200)
   }, 120_000)
 })

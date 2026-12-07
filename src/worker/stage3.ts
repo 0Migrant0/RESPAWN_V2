@@ -16,9 +16,9 @@ import {
   loyaltyProgram,
   loyaltyStatements,
   normalizeCard,
-  planStamp,
+  planPoints,
   stampStatements,
-  type StampPlan,
+  type PointsPlan,
 } from './loyalty'
 
 type SessionCore = {
@@ -272,11 +272,11 @@ export function registerStage3(app: Hono<AppContext>) {
     const totalMinor = Math.max(0, quote.totalMinor - loyaltyDiscount)
     const dueMinor = totalMinor - quote.paidMinor
 
-    // One visit, one stamp: the card on the ticket earns it when the session
-    // closes, unless this visit already earned one — a retried close, or a
-    // booking that was seated (and stamped) before this session started.
+    // One visit, one award: the card on the ticket earns its points when the
+    // session closes, unless this visit already earned them — a retried close,
+    // or a booking that was seated (and awarded) before this session started.
     const program = loyaltyProgram(settings)
-    let stamp: { plan: StampPlan; goal: number } | null = null
+    let stamp: { plan: PointsPlan; goal: number } | null = null
     if (ticket && program.enabled) {
       // A null booking id matches nothing, so one query covers both a plain
       // walk-in and a session that belongs to a seated booking.
@@ -287,7 +287,9 @@ export function registerStage3(app: Hono<AppContext>) {
         .bind(session.id, session.booking_id)
         .first<{ n: number }>()
       if (!stamped) {
-        const plan = planStamp(program, ticket.stamps, ticket.rewardsAfter)
+        // The points are what the customer actually played, so an overrun is
+        // worth its extra hours.
+        const plan = planPoints(program, quote.billedMinutes, ticket.stamps, ticket.rewardsAfter)
         stamp = { plan, goal: program.stampGoal }
       }
     }
@@ -427,6 +429,7 @@ export function registerStage3(app: Hono<AppContext>) {
             stamps: stamp?.plan.stampsAfter ?? ticket.stamps,
             goal: ticket.goal,
             rewardsAfter: stamp?.plan.rewardsAfter ?? ticket.rewardsAfter,
+            pointsAwarded: stamp?.plan.pointsAwarded ?? 0,
             stampAdded: stamp ? 1 : 0,
           }
         : null,
@@ -512,7 +515,7 @@ export function registerStage3(app: Hono<AppContext>) {
           sessionId: session.id,
           goal: stamp.goal,
           at: endAt,
-          note: `Stamp from session ${session.table_name ?? 'walk-in'}`,
+          note: `Points from session ${session.table_name ?? 'walk-in'}`,
         }),
       )
     if (finalPayment)
@@ -563,6 +566,7 @@ export function registerStage3(app: Hono<AppContext>) {
             rewardsAfter: ticket.rewardsAfter,
             stamp: stamp
               ? {
+                  pointsAwarded: stamp.plan.pointsAwarded,
                   stamps: stamp.plan.stampsAfter,
                   rewardsAfter: stamp.plan.rewardsAfter,
                   completed: stamp.plan.completed,

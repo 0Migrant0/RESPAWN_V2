@@ -3,13 +3,14 @@ import { fail, nowIso, audit, type AppContext } from './context'
 import { getSettings, legacyInsert, type SettingsRow } from './db'
 import { localDate } from './billing'
 import {
+  findOrCreateCard,
   loadCustomerByCode,
   loyaltyProgram,
   normalizeCard,
-  planStamp,
+  planPoints,
   stampStatements,
   type LoyaltyCustomerRow,
-  type StampPlan,
+  type PointsPlan,
 } from './loyalty'
 
 type BookingStatus = 'pending' | 'confirmed' | 'seated' | 'completed' | 'cancelled' | 'no_show'
@@ -144,12 +145,15 @@ export function isDate(value: unknown): value is string {
 async function nextCode(db: D1Database, settings: SettingsRow): Promise<string> {
   const date = localDate(settings)
   const prefix = `BK-${date.replaceAll('-', '')}-`
+  // The prefix is stripped as text: a bound start position for substr() is an
+  // untyped parameter on Postgres, which silently matches nothing and makes the
+  // day's second booking reuse code 0001.
   const row = await db
     .prepare(
-      `SELECT COALESCE(MAX(CAST(substr(code, ?) AS INTEGER)), 0) + 1 AS next
+      `SELECT COALESCE(MAX(CAST(REPLACE(code, ?, '') AS INTEGER)), 0) + 1 AS next
          FROM bookings WHERE code LIKE ?`,
     )
-    .bind(prefix.length + 1, `${prefix}%`)
+    .bind(prefix, `${prefix}%`)
     .first<{ next: number }>()
   return `${prefix}${String(Number(row?.next ?? 1)).padStart(4, '0')}`
 }
@@ -371,7 +375,7 @@ export function registerStage4(app: Hono<AppContext>) {
     const program = loyaltyProgram(settings)
     const loyaltyCode = normalizeCard(body.loyaltyCode)
     let card: LoyaltyCustomerRow | null = null
-    let stamped: { plan: StampPlan; goal: number } | null = null
+    let stamped: { plan: PointsPlan; goal: number } | null = null
     if (loyaltyCode) {
       if (!program.enabled)
         return fail(c, 409, 'loyalty_disabled', 'Enable the loyalty program first.')
@@ -379,6 +383,17 @@ export function registerStage4(app: Hono<AppContext>) {
       if (!card) return fail(c, 404, 'loyalty_card', 'No loyalty card matches that code.')
       if (card.status !== 'active')
         return fail(c, 409, 'loyalty_blocked', 'This loyalty card is blocked.')
+    }
+    // The name is enough to enrol the customer: a returning name keeps the one
+    // card it already has, and a new name gets a card with a generated code, so
+    // the visit earns its points without anyone retyping a code.
+    if (!loyaltyCode && program.enabled && customerName) {
+      const enrol = await findOrCreateCard(c.env.DB, {
+        name: customerName,
+        phone: customerPhone || null,
+        createdBy: staff.id,
+      })
+      card = enrol.card
     }
 
     // The live bookings table is the older build's, whose resource and staff
@@ -432,7 +447,12 @@ export function registerStage4(app: Hono<AppContext>) {
         ).bind(id, deviceId, rates.get(deviceId) ?? 0),
       )
     if (card && program.enabled && program.stampTrigger === 'created') {
-      const plan = planStamp(program, Number(card.stamps ?? 0), Number(card.rewards ?? 0))
+      const plan = planPoints(
+        program,
+        durationMinutes,
+        Number(card.stamps ?? 0),
+        Number(card.rewards ?? 0),
+      )
       statements.push(
         ...stampStatements(c.env.DB, {
           customerId: card.id,
@@ -658,7 +678,7 @@ export function registerStage4(app: Hono<AppContext>) {
     // Seating or completing a booking is the moment the visit is honored, so it
     // is where a stamp lands. Cancelled and no-show bookings never stamp, and a
     // booking that already carries a stamp row is left alone.
-    let stamped: { plan: StampPlan; goal: number } | null = null
+    let stamped: { plan: PointsPlan; goal: number } | null = null
     if (settings && row.loyalty_customer_id && (action === 'seat' || action === 'complete')) {
       const program = loyaltyProgram(settings)
       if (program.enabled && program.stampTrigger === 'honored') {
@@ -670,8 +690,19 @@ export function registerStage4(app: Hono<AppContext>) {
         )
           .bind(id)
           .first<{ n: number }>()
+        // The booking knows how long the table was taken for, so that is what
+        // the visit is worth.
+        const bookedMinutes = Math.max(
+          0,
+          Math.round((Date.parse(row.ends_at) - Date.parse(row.starts_at)) / 60_000),
+        )
         if (card && card.status === 'active' && !already) {
-          const plan = planStamp(program, Number(card.stamps ?? 0), Number(card.rewards ?? 0))
+          const plan = planPoints(
+            program,
+            bookedMinutes,
+            Number(card.stamps ?? 0),
+            Number(card.rewards ?? 0),
+          )
           statements.push(
             ...stampStatements(c.env.DB, {
               customerId: card.id,

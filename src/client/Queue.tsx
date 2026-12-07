@@ -100,7 +100,7 @@ function EntryForm({
             value={loyaltyCode}
             onChange={setLoyaltyCode}
             createFrom={{ name, phone }}
-            hint="تُختم البطاقة مرة واحدة عند إغلاق جلسة هذا الزبون."
+            hint="تُحتسب نقاط البطاقة مرة واحدة عند إغلاق جلسة هذا الزبون."
           />
         )}
       </div>

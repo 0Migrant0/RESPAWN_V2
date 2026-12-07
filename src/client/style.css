@@ -561,6 +561,8 @@ td[dir="ltr"], th[dir="ltr"] { text-align: end; }
 .loyalty-pick small { color: var(--muted); font-size: 11px; letter-spacing: 0.02em; }
 .loyalty-points { align-items: flex-end; text-align: end; }
 .loyalty-points strong { font-size: 16px; color: #a8f0d2; font-variant-numeric: tabular-nums; }
+.loyalty-bar { height: 10px; border-radius: 999px; border: 1px solid var(--line); background: rgba(255, 255, 255, 0.03); overflow: hidden; margin: 6px 0 12px; }
+.loyalty-bar span { display: block; height: 100%; border-radius: 999px; background: linear-gradient(90deg, rgba(111, 227, 180, 0.55), rgba(53, 182, 255, 0.55)); }
 .loyalty-stamp-line { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; color: var(--muted); margin-top: 8px; }
 .loyalty-stamp-line strong { color: var(--text); }
 .stamp-row { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0; }

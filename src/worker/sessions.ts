@@ -7,9 +7,11 @@ import { requireApproval } from './approval'
 import { sessionAttention } from './sessionAttention'
 import {
   customerByName,
+  findOrCreateCard,
   loadCustomerByCode,
   loyaltyProgram,
   normalizeCard,
+  type LoyaltyCustomerRow,
 } from './loyalty'
 
 type SessionRow = {
@@ -363,12 +365,18 @@ export function registerStage2(app: Hono<AppContext>) {
     // Whose visit this is: the waiting-list customer being seated, the booking
     // the table session belongs to, or the name typed at the door.
     const customerName = queued?.name || seatedName || typedName || null
-    // A returning customer is recognised by name at the door. When nothing named
-    // a card and exactly one active card carries that name, the visit rides it:
-    // no retyping a code, and no second card for the same person.
+    // The name typed at the door is the customer's card. A returning customer
+    // keeps the one card the name already holds; a new name is enrolled on the
+    // spot with a generated code, so the visit earns its points without anyone
+    // typing a code. Two cards under one name stay ambiguous and link nothing.
+    let issuedCard: LoyaltyCustomerRow | null = null
     if (!loyaltyCode && program.enabled && !loyaltyCustomerId && customerName) {
-      const known = await customerByName(c.env.DB, customerName)
-      if (known) loyaltyCustomerId = known.id
+      const enrol = await findOrCreateCard(c.env.DB, {
+        name: customerName,
+        createdBy: staff.id,
+      })
+      if (enrol.card) loyaltyCustomerId = enrol.card.id
+      if (enrol.created) issuedCard = enrol.card
     }
     const plannedEndAt = plannedMinutes
       ? new Date(new Date(now).getTime() + plannedMinutes * 60_000).toISOString()
@@ -445,6 +453,13 @@ export function registerStage2(app: Hono<AppContext>) {
       deviceIds,
       loyalty: loyaltyCustomerId
         ? { customerId: loyaltyCustomerId, cardCode: loyaltyCode || null }
+        : null,
+      issuedCard: issuedCard
+        ? {
+            customerId: issuedCard.id,
+            cardCode: issuedCard.card_code,
+            name: issuedCard.name,
+          }
         : null,
       queue: queued ? { id: queued.id, name: queued.name } : null,
     })

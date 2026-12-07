@@ -2304,7 +2304,7 @@ var schemaMigrations = [
       const settingsColumns = await db.prepare(`SELECT name FROM pragma_table_info('settings')`).all();
       const settingsPresent = new Set((settingsColumns.results ?? []).map((row) => row.name));
       const settingsAdditions = [
-        ["loyalty_stamp_goal", "INTEGER NOT NULL DEFAULT 8"],
+        ["loyalty_stamp_goal", "INTEGER NOT NULL DEFAULT 80"],
         ["loyalty_stamp_trigger", "TEXT NOT NULL DEFAULT 'honored'"],
         ["loyalty_reward_kind", "TEXT NOT NULL DEFAULT 'percent'"],
         ["loyalty_reward_bp", "INTEGER NOT NULL DEFAULT 1000"],
@@ -2396,6 +2396,27 @@ schemaMigrations.push({
     if (rows.length)
       await db.batch(rows.map((row) => db.prepare("UPDATE loyalty_customers SET name_key = ? WHERE id = ?").bind(nameKey(row.name), row.id)));
     await db.prepare("CREATE INDEX IF NOT EXISTS loyalty_customers_name_key_idx ON loyalty_customers(name_key, status)").run();
+  }
+});
+schemaMigrations.push({
+  version: "0012",
+  apply: async (db) => {
+    await db.prepare(`UPDATE settings SET loyalty_stamp_goal = loyalty_stamp_goal * 10
+          WHERE id = 'default' AND loyalty_stamp_goal BETWEEN 1 AND 50`).run();
+    await db.prepare("UPDATE loyalty_ledger SET stamps_after = stamps_after * 10").run();
+    const cards = await db.prepare("SELECT id, stamps, rewards FROM loyalty_customers").all();
+    const rows = cards.results ?? [];
+    if (!rows.length)
+      return;
+    const now = new Date().toISOString();
+    await db.batch(rows.flatMap((row) => [
+      db.prepare(`INSERT INTO loyalty_ledger
+               (id, customer_id, kind, stamps_after, rewards_after, value_minor, note, created_at)
+             VALUES (?, ?, 'adjust', ?, ?, 0, ?, ?)`).bind(crypto.randomUUID(), row.id, Number(row.stamps) * 10, Number(row.rewards), "تحويل الأختام إلى نقاط ×١٠", now),
+      db.prepare(`UPDATE loyalty_customers
+                SET stamps = stamps * 10, lifetime_stamps = lifetime_stamps * 10
+              WHERE id = ?`).bind(row.id)
+    ]));
   }
 });
 var seedVersion = "0002";
@@ -2848,10 +2869,21 @@ async function nextReceiptNumber(db, settings, at = new Date) {
 var PAYMENT_METHODS = ["cash", "card", "ewallet", "transfer", "other"];
 var isPaymentMethod = (value) => typeof value === "string" && PAYMENT_METHODS.includes(value);
 
+// src/shared/points.ts
+var POINTS_PER_SESSION = 10;
+var POINTS_PER_EXTRA_HOUR = 1;
+function sessionPoints(minutes) {
+  const played = Number.isFinite(minutes) ? Math.max(0, Math.floor(minutes)) : 0;
+  const extraHours = played > 60 ? Math.ceil((played - 60) / 60) : 0;
+  return POINTS_PER_SESSION + extraHours * POINTS_PER_EXTRA_HOUR;
+}
+
 // src/worker/loyalty.ts
 var loyaltyProgram = (settings) => ({
   enabled: Boolean(settings.loyalty_enabled),
-  stampGoal: Math.max(1, Number(settings.loyalty_stamp_goal ?? 8)),
+  stampGoal: Math.max(1, Number(settings.loyalty_stamp_goal ?? 80)),
+  pointsPerSession: POINTS_PER_SESSION,
+  pointsPerExtraHour: POINTS_PER_EXTRA_HOUR,
   stampTrigger: settings.loyalty_stamp_trigger === "created" ? "created" : "honored",
   rewardKind: settings.loyalty_reward_kind === "fixed" ? "fixed" : "percent",
   rewardBp: Number(settings.loyalty_reward_bp ?? 0),
@@ -2878,15 +2910,50 @@ function newCardCode() {
   return `LY-${chars.slice(0, 4).join("")}-${chars.slice(4).join("")}`;
 }
 var normalizeCard = (value) => typeof value === "string" ? value.trim().toUpperCase() : "";
-async function customerByName(db, name) {
+async function cardsByName(db, name) {
   const key = nameKey(name);
   if (key.length < 2)
-    return null;
+    return [];
   const rows = await db.prepare(`SELECT * FROM loyalty_customers
-        WHERE status = 'active' AND name_key = ?
+        WHERE name_key = ?
+        ORDER BY created_at
         LIMIT 2`).bind(key).all();
-  const matches = rows.results ?? [];
-  return matches.length === 1 ? matches[0] : null;
+  return rows.results ?? [];
+}
+async function customerByName(db, name) {
+  const matches = await cardsByName(db, name);
+  return matches.length === 1 && matches[0].status === "active" ? matches[0] : null;
+}
+async function findOrCreateCard(db, input) {
+  const name = input.name.trim().slice(0, 60);
+  const key = nameKey(name);
+  if (key.length < 2)
+    return { card: null, created: false };
+  const known = await cardsByName(db, name);
+  if (known.length)
+    return {
+      card: known.length === 1 && known[0].status === "active" ? known[0] : null,
+      created: false
+    };
+  const id = crypto.randomUUID();
+  const now = nowIso();
+  for (let attempt = 0;attempt < 5; attempt += 1) {
+    try {
+      await db.prepare(`INSERT INTO loyalty_customers
+             (id, card_code, name, name_key, phone, notes, stamps, rewards,
+              lifetime_stamps, lifetime_spend_minor, status, created_by,
+              created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, NULL, 0, 0, 0, 0, 'active', ?, ?, ?)`).bind(id, newCardCode(), name, key, input.phone ?? null, input.createdBy ?? null, now, now).run();
+    } catch {
+      continue;
+    }
+    const after = await cardsByName(db, name);
+    if (after.length === 1 && after[0].id === id)
+      return { card: after[0], created: true };
+    await db.prepare("DELETE FROM loyalty_customers WHERE id = ?").bind(id).run();
+    return { card: null, created: false };
+  }
+  return { card: null, created: false };
 }
 var loadCustomerByCode = (db, code) => db.prepare("SELECT * FROM loyalty_customers WHERE UPPER(card_code) = ?").bind(normalizeCard(code)).first();
 function rewardDiscount(program, eligibleMinor) {
@@ -2907,25 +2974,26 @@ function planReward(program, card, eligibleMinor) {
     return { ...base, reason: "small_ticket" };
   return { ...base, discountMinor: discount, available: true, reason: null };
 }
-function planStamp(program, stamps, rewards) {
+function planPoints(program, minutes, stamps, rewards) {
   const goal = Math.max(1, program.stampGoal);
   const stampsBefore = Math.max(0, Math.floor(stamps));
   const rewardsBefore = Math.max(0, Math.floor(rewards));
-  const next = stampsBefore + 1;
-  if (next >= goal)
-    return {
-      stampsBefore,
-      rewardsBefore,
-      stampsAfter: 0,
-      rewardsAfter: rewardsBefore + 1,
-      completed: true
-    };
+  const pointsAwarded = sessionPoints(minutes);
+  let balance = stampsBefore + pointsAwarded;
+  let rewardsAfter = rewardsBefore;
+  let completed = false;
+  while (balance >= goal) {
+    balance -= goal;
+    rewardsAfter += 1;
+    completed = true;
+  }
   return {
+    pointsAwarded,
     stampsBefore,
     rewardsBefore,
-    stampsAfter: next,
-    rewardsAfter: rewardsBefore,
-    completed: false
+    stampsAfter: balance,
+    rewardsAfter,
+    completed
   };
 }
 async function applyReward(db, settings, input) {
@@ -2986,14 +3054,15 @@ function stampStatements(db, input) {
         booking_id, session_id, note, actor_id, created_at)
      VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`);
   const statements = [
-    insert.bind(crypto.randomUUID(), input.customerId, "stamp", input.plan.stampsAfter, input.plan.rewardsAfter, input.bookingId ?? null, input.sessionId ?? null, input.note ?? "Visit stamp", null, input.at)
+    insert.bind(crypto.randomUUID(), input.customerId, "stamp", input.plan.stampsAfter, input.plan.rewardsAfter, input.bookingId ?? null, input.sessionId ?? null, input.note ?? "Visit points", null, input.at)
   ];
   if (input.plan.completed)
     statements.push(insert.bind(crypto.randomUUID(), input.customerId, "reward", 0, input.plan.rewardsAfter, null, null, `Card filled at ${input.goal} stamps`, null, input.at));
   statements.push(db.prepare(`UPDATE loyalty_customers
-            SET stamps = ?, rewards = rewards + ?, lifetime_stamps = lifetime_stamps + 1,
+            SET stamps = ?, rewards = rewards + ?,
+                lifetime_stamps = lifetime_stamps + ?,
                 last_visit_at = ?, updated_at = ?
-          WHERE id = ?`).bind(input.plan.stampsAfter, input.plan.completed ? 1 : 0, input.at, input.at, input.customerId));
+          WHERE id = ?`).bind(input.plan.stampsAfter, input.plan.completed ? 1 : 0, input.plan.pointsAwarded, input.at, input.at, input.customerId));
   return statements;
 }
 var MAX_MINOR = 1e8;
@@ -3076,6 +3145,8 @@ function registerLoyalty(app) {
     });
   });
   app.post("/api/loyalty/customers", async (c) => {
+    if (!canManage(c.get("staff")))
+      return fail(c, 403, "role", "Only an admin can issue a loyalty card.");
     const settings = await getSettings(c.env.DB);
     if (!settings)
       return fail(c, 503, "settings", "Settings are missing.");
@@ -3232,8 +3303,8 @@ function registerLoyalty(app) {
     const rewardKind = body?.rewardKind ?? settings.loyalty_reward_kind;
     const rewardBp = Number(body?.rewardBp ?? settings.loyalty_reward_bp);
     const rewardMinor = Number(body?.rewardMinor ?? settings.loyalty_reward_minor);
-    if (!Number.isInteger(stampGoal) || stampGoal < 1 || stampGoal > 50)
-      return fail(c, 400, "loyalty_goal", "Stamps per card must be 1 to 50.");
+    if (!Number.isInteger(stampGoal) || stampGoal < 1 || stampGoal > 1000)
+      return fail(c, 400, "loyalty_goal", "Points per card must be 1 to 1000.");
     if (stampTrigger !== "honored" && stampTrigger !== "created")
       return fail(c, 400, "loyalty_trigger", "Pick when a booking stamps the card.");
     if (rewardKind !== "percent" && rewardKind !== "fixed")
@@ -3252,6 +3323,8 @@ function registerLoyalty(app) {
     const after = {
       enabled,
       stampGoal,
+      pointsPerSession: POINTS_PER_SESSION,
+      pointsPerExtraHour: POINTS_PER_EXTRA_HOUR,
       stampTrigger,
       rewardKind,
       rewardBp,
@@ -3345,8 +3418,8 @@ function isDate(value) {
 async function nextCode(db, settings) {
   const date = localDate(settings);
   const prefix = `BK-${date.replaceAll("-", "")}-`;
-  const row = await db.prepare(`SELECT COALESCE(MAX(CAST(substr(code, ?) AS INTEGER)), 0) + 1 AS next
-         FROM bookings WHERE code LIKE ?`).bind(prefix.length + 1, `${prefix}%`).first();
+  const row = await db.prepare(`SELECT COALESCE(MAX(CAST(REPLACE(code, ?, '') AS INTEGER)), 0) + 1 AS next
+         FROM bookings WHERE code LIKE ?`).bind(prefix, `${prefix}%`).first();
   return `${prefix}${String(Number(row?.next ?? 1)).padStart(4, "0")}`;
 }
 async function tableDevices(db, tableId) {
@@ -3513,6 +3586,14 @@ function registerStage4(app) {
       if (card.status !== "active")
         return fail(c, 409, "loyalty_blocked", "This loyalty card is blocked.");
     }
+    if (!loyaltyCode && program.enabled && customerName) {
+      const enrol = await findOrCreateCard(c.env.DB, {
+        name: customerName,
+        phone: customerPhone || null,
+        createdBy: staff.id
+      });
+      card = enrol.card;
+    }
     const statements = [
       await legacyInsert(c.env.DB, "bookings", [
         "id",
@@ -3552,7 +3633,7 @@ function registerStage4(app) {
     for (const deviceId of deviceIds)
       statements.push(c.env.DB.prepare("INSERT INTO booking_devices (booking_id, device_id, hourly_rate_minor) VALUES (?, ?, ?)").bind(id, deviceId, rates.get(deviceId) ?? 0));
     if (card && program.enabled && program.stampTrigger === "created") {
-      const plan = planStamp(program, Number(card.stamps ?? 0), Number(card.rewards ?? 0));
+      const plan = planPoints(program, durationMinutes, Number(card.stamps ?? 0), Number(card.rewards ?? 0));
       statements.push(...stampStatements(c.env.DB, {
         customerId: card.id,
         plan,
@@ -3711,8 +3792,9 @@ function registerStage4(app) {
       if (program.enabled && program.stampTrigger === "honored") {
         const card = await c.env.DB.prepare("SELECT * FROM loyalty_customers WHERE id = ?").bind(row.loyalty_customer_id).first();
         const already = await c.env.DB.prepare(`SELECT 1 AS n FROM loyalty_ledger WHERE booking_id = ? AND kind = 'stamp'`).bind(id).first();
+        const bookedMinutes = Math.max(0, Math.round((Date.parse(row.ends_at) - Date.parse(row.starts_at)) / 60000));
         if (card && card.status === "active" && !already) {
-          const plan = planStamp(program, Number(card.stamps ?? 0), Number(card.rewards ?? 0));
+          const plan = planPoints(program, bookedMinutes, Number(card.stamps ?? 0), Number(card.rewards ?? 0));
           statements.push(...stampStatements(c.env.DB, {
             customerId: card.id,
             plan,
@@ -5167,10 +5249,16 @@ function registerStage2(app) {
         loyaltyCustomerId = queued.loyalty_customer_id;
     }
     const customerName = queued?.name || seatedName || typedName || null;
+    let issuedCard = null;
     if (!loyaltyCode && program.enabled && !loyaltyCustomerId && customerName) {
-      const known = await customerByName(c.env.DB, customerName);
-      if (known)
-        loyaltyCustomerId = known.id;
+      const enrol = await findOrCreateCard(c.env.DB, {
+        name: customerName,
+        createdBy: staff.id
+      });
+      if (enrol.card)
+        loyaltyCustomerId = enrol.card.id;
+      if (enrol.created)
+        issuedCard = enrol.card;
     }
     const plannedEndAt = plannedMinutes ? new Date(new Date(now).getTime() + plannedMinutes * 60000).toISOString() : null;
     const statements = [
@@ -5209,6 +5297,11 @@ function registerStage2(app) {
       customerName,
       deviceIds,
       loyalty: loyaltyCustomerId ? { customerId: loyaltyCustomerId, cardCode: loyaltyCode || null } : null,
+      issuedCard: issuedCard ? {
+        customerId: issuedCard.id,
+        cardCode: issuedCard.card_code,
+        name: issuedCard.name
+      } : null,
       queue: queued ? { id: queued.id, name: queued.name } : null
     });
     if (queued)
@@ -5698,7 +5791,7 @@ function registerStage3(app) {
       const stamped = await c.env.DB.prepare(`SELECT 1 AS n FROM loyalty_ledger
           WHERE kind = 'stamp' AND (session_id = ? OR booking_id = ?)`).bind(session.id, session.booking_id).first();
       if (!stamped) {
-        const plan = planStamp(program, ticket.stamps, ticket.rewardsAfter);
+        const plan = planPoints(program, quote.billedMinutes, ticket.stamps, ticket.rewardsAfter);
         stamp = { plan, goal: program.stampGoal };
       }
     }
@@ -5804,6 +5897,7 @@ function registerStage3(app) {
         stamps: stamp?.plan.stampsAfter ?? ticket.stamps,
         goal: ticket.goal,
         rewardsAfter: stamp?.plan.rewardsAfter ?? ticket.rewardsAfter,
+        pointsAwarded: stamp?.plan.pointsAwarded ?? 0,
         stampAdded: stamp ? 1 : 0
       } : null,
       payments,
@@ -5840,7 +5934,7 @@ function registerStage3(app) {
         sessionId: session.id,
         goal: stamp.goal,
         at: endAt,
-        note: `Stamp from session ${session.table_name ?? "walk-in"}`
+        note: `Points from session ${session.table_name ?? "walk-in"}`
       }));
     if (finalPayment)
       statements.push(c.env.DB.prepare(`INSERT INTO payments
@@ -5871,6 +5965,7 @@ function registerStage3(app) {
         stamps: ticket.stamps,
         rewardsAfter: ticket.rewardsAfter,
         stamp: stamp ? {
+          pointsAwarded: stamp.plan.pointsAwarded,
           stamps: stamp.plan.stampsAfter,
           rewardsAfter: stamp.plan.rewardsAfter,
           completed: stamp.plan.completed

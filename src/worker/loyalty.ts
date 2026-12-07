@@ -1,21 +1,27 @@
-// Loyalty cards are stamp cards: every honored visit adds one stamp — a booking
-// that is seated or completed, or a walk-in session when it closes — the card
-// fills at the owner's goal, and the customer then holds one reward that a later
-// session close or order settle turns into a discount. The card row is the
-// balance staff read; the ledger is append-only and explains every stamp, every
-// filled card and every reward spent, so a card can always be reconstructed.
+// Loyalty cards hold points: every honored visit — a booking that is seated or
+// completed, or a walk-in session when it closes — adds ten points plus one for
+// every started hour after the first, the card fills at the owner's goal, and
+// the customer then holds one reward that a later session close or order settle
+// turns into a discount. The card row is the balance staff read; the ledger is
+// append-only and explains every award, every filled card and every reward
+// spent, so a card can always be reconstructed.
 import type { Hono } from 'hono'
 import { canManage, fail, nowIso, audit, type AppContext } from './context'
 import { getSettings, type SettingsRow } from './db'
 import { nameKey } from '../shared/names'
+import { POINTS_PER_EXTRA_HOUR, POINTS_PER_SESSION, sessionPoints } from '../shared/points'
 
 export type StampTrigger = 'honored' | 'created'
 export type RewardKind = 'percent' | 'fixed'
 
 export type LoyaltyProgram = {
   enabled: boolean
-  /** Stamps a card holds before it is full. */
+  /** Points a card holds before it is full. */
   stampGoal: number
+  /** Points every visit is worth, before the extra-hour bonus. */
+  pointsPerSession: number
+  /** Points each started hour after the first adds. */
+  pointsPerExtraHour: number
   /** Whether a booking stamps when it is honored or as soon as it is taken. */
   stampTrigger: StampTrigger
   rewardKind: RewardKind
@@ -27,7 +33,9 @@ export type LoyaltyProgram = {
 
 export const loyaltyProgram = (settings: SettingsRow): LoyaltyProgram => ({
   enabled: Boolean(settings.loyalty_enabled),
-  stampGoal: Math.max(1, Number(settings.loyalty_stamp_goal ?? 8)),
+  stampGoal: Math.max(1, Number(settings.loyalty_stamp_goal ?? 80)),
+  pointsPerSession: POINTS_PER_SESSION,
+  pointsPerExtraHour: POINTS_PER_EXTRA_HOUR,
   stampTrigger: settings.loyalty_stamp_trigger === 'created' ? 'created' : 'honored',
   rewardKind: settings.loyalty_reward_kind === 'fixed' ? 'fixed' : 'percent',
   rewardBp: Number(settings.loyalty_reward_bp ?? 0),
@@ -77,29 +85,93 @@ export const normalizeCard = (value: unknown): string =>
   typeof value === 'string' ? value.trim().toUpperCase() : ''
 
 /**
- * The one card that carries this name, however it is typed. The door retypes
+ * Every card that carries this name, however it is typed. The door retypes
  * names rather than card codes, so a returning customer is recognised by name.
  * Names that fold to the same key (an alef with or without hamza, a yaa or an
  * alef maqsura, a taa marbuta or a haa, tatweel, diacritics, extra spaces) are
- * one name. Two cards under the same name are deliberately ambiguous: nothing
- * is linked, and the desk picks the card itself.
+ * one name. At most two rows come back: two cards under one name are
+ * deliberately ambiguous, and a third would tell us nothing more.
  */
-export async function customerByName(
+export async function cardsByName(
   db: D1Database,
   name: string,
-): Promise<LoyaltyCustomerRow | null> {
+): Promise<LoyaltyCustomerRow[]> {
   const key = nameKey(name)
-  if (key.length < 2) return null
+  if (key.length < 2) return []
   const rows = await db
     .prepare(
       `SELECT * FROM loyalty_customers
-        WHERE status = 'active' AND name_key = ?
+        WHERE name_key = ?
+        ORDER BY created_at
         LIMIT 2`,
     )
     .bind(key)
     .all<LoyaltyCustomerRow>()
-  const matches = rows.results ?? []
-  return matches.length === 1 ? matches[0]! : null
+  return rows.results ?? []
+}
+
+/** The one active card that carries this name, or nothing when it is ambiguous. */
+export async function customerByName(
+  db: D1Database,
+  name: string,
+): Promise<LoyaltyCustomerRow | null> {
+  const matches = await cardsByName(db, name)
+  return matches.length === 1 && matches[0]!.status === 'active' ? matches[0]! : null
+}
+
+export type CardEnrolment = {
+  /** The card the name belongs to; null when the name is ambiguous or unusable. */
+  card: LoyaltyCustomerRow | null
+  /** True when this call issued the card. */
+  created: boolean
+}
+
+/**
+ * The card a name typed at the desk belongs to, issued on the spot when the
+ * programme has never seen the name. The code is generated, so nobody types or
+ * remembers one. A name that already has two cards is left alone rather than
+ * given a third, and a blocked card is never quietly replaced by a new one.
+ */
+export async function findOrCreateCard(
+  db: D1Database,
+  input: { name: string; phone?: string | null; createdBy?: string | null },
+): Promise<CardEnrolment> {
+  const name = input.name.trim().slice(0, 60)
+  const key = nameKey(name)
+  if (key.length < 2) return { card: null, created: false }
+  const known = await cardsByName(db, name)
+  if (known.length)
+    return {
+      card: known.length === 1 && known[0]!.status === 'active' ? known[0]! : null,
+      created: false,
+    }
+
+  const id = crypto.randomUUID()
+  const now = nowIso()
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    try {
+      await db
+        .prepare(
+          `INSERT INTO loyalty_customers
+             (id, card_code, name, name_key, phone, notes, stamps, rewards,
+              lifetime_stamps, lifetime_spend_minor, status, created_by,
+              created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, NULL, 0, 0, 0, 0, 'active', ?, ?, ?)`,
+        )
+        .bind(id, newCardCode(), name, key, input.phone ?? null, input.createdBy ?? null, now, now)
+        .run()
+    } catch {
+      // A short code can collide; draw another one.
+      continue
+    }
+    // Two desks can enrol the same name at the same moment. One card is the
+    // rule, so the loser withdraws the card it just wrote and links nothing.
+    const after = await cardsByName(db, name)
+    if (after.length === 1 && after[0]!.id === id) return { card: after[0]!, created: true }
+    await db.prepare('DELETE FROM loyalty_customers WHERE id = ?').bind(id).run()
+    return { card: null, created: false }
+  }
+  return { card: null, created: false }
 }
 
 export const loadCustomerByCode = (db: D1Database, code: string) =>
@@ -143,8 +215,9 @@ export function planReward(
   return { ...base, discountMinor: discount, available: true, reason: null }
 }
 
-/** One stamp, and the reward it completes. */
-export type StampPlan = {
+/** One visit's points, and the reward they complete. */
+export type PointsPlan = {
+  pointsAwarded: number
   stampsBefore: number
   rewardsBefore: number
   stampsAfter: number
@@ -152,29 +225,36 @@ export type StampPlan = {
   completed: boolean
 }
 
-export function planStamp(
+/**
+ * The points one visit adds and the reward it completes. What is left over after
+ * a filled card stays on the card, so a long session never loses a point, and a
+ * very long one can complete more than one reward.
+ */
+export function planPoints(
   program: LoyaltyProgram,
+  minutes: number,
   stamps: number,
   rewards: number,
-): StampPlan {
+): PointsPlan {
   const goal = Math.max(1, program.stampGoal)
   const stampsBefore = Math.max(0, Math.floor(stamps))
   const rewardsBefore = Math.max(0, Math.floor(rewards))
-  const next = stampsBefore + 1
-  if (next >= goal)
-    return {
-      stampsBefore,
-      rewardsBefore,
-      stampsAfter: 0,
-      rewardsAfter: rewardsBefore + 1,
-      completed: true,
-    }
+  const pointsAwarded = sessionPoints(minutes)
+  let balance = stampsBefore + pointsAwarded
+  let rewardsAfter = rewardsBefore
+  let completed = false
+  while (balance >= goal) {
+    balance -= goal
+    rewardsAfter += 1
+    completed = true
+  }
   return {
+    pointsAwarded,
     stampsBefore,
     rewardsBefore,
-    stampsAfter: next,
-    rewardsAfter: rewardsBefore,
-    completed: false,
+    stampsAfter: balance,
+    rewardsAfter,
+    completed,
   }
 }
 
@@ -307,7 +387,7 @@ export function loyaltyStatements(
 }
 
 /**
- * One visit's stamp, the reward it completes, and the card totals. Appended to
+ * One visit's points, the reward they complete, and the card totals. Appended to
  * the batch that changes the booking or closes the session, so a visit never
  * gains a stamp its change did not commit; the partial unique indexes reject a
  * second stamp for the same booking or the same session. The reward total moves
@@ -317,7 +397,7 @@ export function stampStatements(
   db: D1Database,
   input: {
     customerId: string
-    plan: StampPlan
+    plan: PointsPlan
     bookingId?: string | null
     sessionId?: string | null
     goal: number
@@ -340,7 +420,7 @@ export function stampStatements(
       input.plan.rewardsAfter,
       input.bookingId ?? null,
       input.sessionId ?? null,
-      input.note ?? 'Visit stamp',
+      input.note ?? 'Visit points',
       null,
       input.at,
     ),
@@ -364,13 +444,15 @@ export function stampStatements(
     db
       .prepare(
         `UPDATE loyalty_customers
-            SET stamps = ?, rewards = rewards + ?, lifetime_stamps = lifetime_stamps + 1,
+            SET stamps = ?, rewards = rewards + ?,
+                lifetime_stamps = lifetime_stamps + ?,
                 last_visit_at = ?, updated_at = ?
           WHERE id = ?`,
       )
       .bind(
         input.plan.stampsAfter,
         input.plan.completed ? 1 : 0,
+        input.plan.pointsAwarded,
         input.at,
         input.at,
         input.customerId,
@@ -496,7 +578,11 @@ export function registerLoyalty(app: Hono<AppContext>) {
     })
   })
 
+  // Issuing a card by hand is the exception, for the owner and admins. Every
+  // employee still gets one automatically by naming the customer at the desk.
   app.post('/api/loyalty/customers', async (c) => {
+    if (!canManage(c.get('staff')))
+      return fail(c, 403, 'role', 'Only an admin can issue a loyalty card.')
     const settings = await getSettings(c.env.DB)
     if (!settings) return fail(c, 503, 'settings', 'Settings are missing.')
     if (!settings.loyalty_enabled)
@@ -734,8 +820,8 @@ export function registerLoyalty(app: Hono<AppContext>) {
     const rewardBp = Number(body?.rewardBp ?? settings.loyalty_reward_bp)
     const rewardMinor = Number(body?.rewardMinor ?? settings.loyalty_reward_minor)
 
-    if (!Number.isInteger(stampGoal) || stampGoal < 1 || stampGoal > 50)
-      return fail(c, 400, 'loyalty_goal', 'Stamps per card must be 1 to 50.')
+    if (!Number.isInteger(stampGoal) || stampGoal < 1 || stampGoal > 1000)
+      return fail(c, 400, 'loyalty_goal', 'Points per card must be 1 to 1000.')
     if (stampTrigger !== 'honored' && stampTrigger !== 'created')
       return fail(c, 400, 'loyalty_trigger', 'Pick when a booking stamps the card.')
     if (rewardKind !== 'percent' && rewardKind !== 'fixed')
@@ -773,6 +859,8 @@ export function registerLoyalty(app: Hono<AppContext>) {
     const after = {
       enabled,
       stampGoal,
+      pointsPerSession: POINTS_PER_SESSION,
+      pointsPerExtraHour: POINTS_PER_EXTRA_HOUR,
       stampTrigger,
       rewardKind,
       rewardBp,

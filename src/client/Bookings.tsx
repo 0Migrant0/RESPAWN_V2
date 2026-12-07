@@ -171,7 +171,7 @@ function Form({
               if (!name.trim()) setName(customer.name)
               if (!phone.trim() && customer.phone) setPhone(customer.phone)
             }}
-            hint="اكتب الاسم أو الهاتف لاختيار بطاقة العميل — تُختم عند تنفيذ الحجز. إن كان عميلًا جديدًا أصدر له بطاقة من هنا."
+            hint="اكتب الاسم أو الهاتف لاختيار بطاقة العميل — تُحتسب نقاطها عند تنفيذ الحجز. الاسم وحده يكفي: تُصدر البطاقة تلقائيًا إن لم تكن موجودة."
             createFrom={{ name, phone }}
           />
           <label>

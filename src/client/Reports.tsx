@@ -328,25 +328,26 @@ export function ReportsView() {
               <div>
                 <h3>برنامج الولاء</h3>
                 <p className="muted tiny">
-                  أختام منحت للزيارات والحجوزات ومكافآت كُسبت واستُخدمت داخل الفترة، وما خصمته من
-                  الفواتير.
+                  نقاط منحت للزيارات والحجوزات، ومكافآت كُسبت واستُخدمت داخل الفترة، وما خصمته
+                  من الفواتير.
                 </p>
               </div>
               <span className="pill">{report.loyalty.cards} بطاقة</span>
             </div>
             <div className="pay-summary">
               <div><span>بطاقات جديدة</span><strong dir="ltr">{report.loyalty.newCards}</strong></div>
-              <div><span>أختام صادرة</span><strong dir="ltr">{report.loyalty.stampsIssued}</strong></div>
+              <div><span>زيارات محتسبة</span><strong dir="ltr">{report.loyalty.stampsIssued}</strong></div>
               <div><span>مكافآت مكتسبة</span><strong dir="ltr">{report.loyalty.rewardsEarned}</strong></div>
               <div><span>مكافآت مستخدمة</span><strong dir="ltr">{report.loyalty.rewardsRedeemed}</strong></div>
               <div><span>خصم المكافآت</span><strong dir="ltr">{fmt(report.loyalty.discountMinor)}</strong></div>
               <div><span>مكافآت قائمة</span><strong dir="ltr">{report.loyalty.rewardsOutstanding}</strong></div>
+              <div><span>نقاط قائمة</span><strong dir="ltr">{report.loyalty.stampsCurrent}</strong></div>
             </div>
             {report.loyalty.topCards.length > 0 && (
               <div className="table-wrap">
                 <table>
                   <thead>
-                    <tr><th>العميل</th><th>البطاقة</th><th>الأختام</th><th>المكافآت</th><th>إجمالي الأختام</th></tr>
+                    <tr><th>العميل</th><th>البطاقة</th><th>النقاط</th><th>المكافآت</th><th>إجمالي النقاط</th></tr>
                   </thead>
                   <tbody>
                     {report.loyalty.topCards.map((card) => (

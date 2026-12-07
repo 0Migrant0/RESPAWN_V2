@@ -197,8 +197,10 @@ export function ReceiptView({ receiptId, onBack }: { receiptId: string; onBack: 
         {payload.loyalty && (
           <p className="receipt-note">
             بطاقة الولاء {payload.loyalty.cardCode} · {payload.loyalty.customerName} ·{' '}
-            {payload.loyalty.rewardUsed ? 'استُخدمت مكافأة' : 'لم تُستخدم مكافأة'} · الأختام{' '}
-            {payload.loyalty.stamps} من {payload.loyalty.goal} · المكافآت بعد الفاتورة{' '}
+            {payload.loyalty.rewardUsed ? 'استُخدمت مكافأة' : 'لم تُستخدم مكافأة'} · النقاط{' '}
+            {payload.loyalty.stamps} من {payload.loyalty.goal}
+            {payload.loyalty.pointsAwarded ? ` (+${payload.loyalty.pointsAwarded})` : ''} · المكافآت
+            بعد الفاتورة{' '}
             {payload.loyalty.rewardsAfter}
           </p>
         )}

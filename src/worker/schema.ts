@@ -855,7 +855,7 @@ export const schemaMigrations: SchemaMigration[] = [
         .all<{ name: string }>()
       const settingsPresent = new Set((settingsColumns.results ?? []).map((row) => row.name))
       const settingsAdditions: [string, string][] = [
-        ['loyalty_stamp_goal', "INTEGER NOT NULL DEFAULT 8"],
+        ['loyalty_stamp_goal', "INTEGER NOT NULL DEFAULT 80"],
         ['loyalty_stamp_trigger', "TEXT NOT NULL DEFAULT 'honored'"],
         ['loyalty_reward_kind', "TEXT NOT NULL DEFAULT 'percent'"],
         ['loyalty_reward_bp', 'INTEGER NOT NULL DEFAULT 1000'],
@@ -1021,6 +1021,59 @@ schemaMigrations.push({
         'CREATE INDEX IF NOT EXISTS loyalty_customers_name_key_idx ON loyalty_customers(name_key, status)',
       )
       .run()
+  },
+})
+
+// Loyalty moved from one stamp per visit to points: a visit is worth ten points
+// plus one for every started hour after the first. Balances, history and the
+// owner's goal are rescaled by ten, so an eight-visit card is still eight
+// visits' worth, and each card gets one ledger row that explains the change.
+schemaMigrations.push({
+  version: '0012',
+  apply: async (db) => {
+    // The settings row is seeded after migrations, so a fresh database has no
+    // goal to rescale here; the column default is already in points. The old
+    // goal never exceeded 50 visits, which keeps this step a single shot.
+    await db
+      .prepare(
+        `UPDATE settings SET loyalty_stamp_goal = loyalty_stamp_goal * 10
+          WHERE id = 'default' AND loyalty_stamp_goal BETWEEN 1 AND 50`,
+      )
+      .run()
+    // Ledger rows hold the balance after each movement, so the history moves
+    // with the card rather than showing figures the card no longer uses.
+    await db.prepare('UPDATE loyalty_ledger SET stamps_after = stamps_after * 10').run()
+    const cards = await db
+      .prepare('SELECT id, stamps, rewards FROM loyalty_customers')
+      .all<{ id: string; stamps: number; rewards: number }>()
+    const rows = cards.results ?? []
+    if (!rows.length) return
+    const now = new Date().toISOString()
+    await db.batch(
+      rows.flatMap((row) => [
+        db
+          .prepare(
+            `INSERT INTO loyalty_ledger
+               (id, customer_id, kind, stamps_after, rewards_after, value_minor, note, created_at)
+             VALUES (?, ?, 'adjust', ?, ?, 0, ?, ?)`,
+          )
+          .bind(
+            crypto.randomUUID(),
+            row.id,
+            Number(row.stamps) * 10,
+            Number(row.rewards),
+            'تحويل الأختام إلى نقاط ×١٠',
+            now,
+          ),
+        db
+          .prepare(
+            `UPDATE loyalty_customers
+                SET stamps = stamps * 10, lifetime_stamps = lifetime_stamps * 10
+              WHERE id = ?`,
+          )
+          .bind(row.id),
+      ]),
+    )
   },
 })
 

@@ -454,7 +454,7 @@ export function CloseDialog({
         {detail.loyaltyCard && (
           <p className="muted tiny">
             بطاقة الجلسة <strong dir="ltr">{detail.loyaltyCard.cardCode}</strong> — {detail.loyaltyCard.customerName}.
-            تُختم مرة واحدة عند إغلاق الجلسة.
+            تُحتسب نقاطها مرة واحدة عند إغلاق الجلسة.
           </p>
         )}
 

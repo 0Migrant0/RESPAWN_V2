@@ -32,6 +32,8 @@ export function CustomerCardField({
   const listId = useId()
   const [matches, setMatches] = useState<LoyaltyCustomer[]>([])
   const [goal, setGoal] = useState(0)
+  // Issuing a card by hand is the owner's exception; the server refuses it too.
+  const [canIssue, setCanIssue] = useState(false)
   const [open, setOpen] = useState(false)
   const [loading, setLoading] = useState(false)
   const [creating, setCreating] = useState(false)
@@ -59,6 +61,7 @@ export function CustomerCardField({
         .then((result) => {
           if (!live) return
           setGoal(result.program.stampGoal)
+          setCanIssue(result.canAdjust)
           setMatches(
             result.customers
               .filter((customer) => customer.cardCode.toUpperCase() !== query.toUpperCase())
@@ -174,7 +177,7 @@ export function CustomerCardField({
         </div>
       )}
       {noMatch && <small className="muted">لا بطاقة مطابقة لهذا البحث.</small>}
-      {noMatch && createFrom && createName.length >= 2 && (
+      {noMatch && createFrom && canIssue && createName.length >= 2 && (
         <button
           type="button"
           className="quiet tiny-btn card-field-create"

@@ -238,7 +238,7 @@ function StartModal({
             value={loyaltyCode}
             onChange={setLoyaltyCode}
             createFrom={{ name: customerName }}
-            hint="تُختم البطاقة مرة واحدة عند إغلاق الجلسة."
+            hint="تُحتسب نقاط البطاقة مرة واحدة عند إغلاق الجلسة، والاسم وحده يكفي لإصدارها تلقائيًا."
           />
         )}
         {error && <p role="alert" className="error">{error}</p>}

@@ -213,7 +213,7 @@ export function SessionView({
   async function detachCard() {
     if (!detail) return
     const code = detail.loyaltyCard?.cardCode ?? ''
-    if (!confirm(`فصل بطاقة ${code} عن هذه الجلسة؟ لن تُختم عند الإغلاق.`)) return
+    if (!confirm(`فصل بطاقة ${code} عن هذه الجلسة؟ لن تُحتسب نقاطها عند الإغلاق.`)) return
     setBusy(true)
     setError('')
     try {
@@ -574,7 +574,7 @@ export function SessionView({
                     )}
                   </div>
                   <p className="muted tiny">
-                    لا تُختم البطاقة إلا عند إغلاق الجلسة، فالتصحيح هنا يمنع ختم عميل آخر.
+                    لا تُحتسب نقاط البطاقة إلا عند إغلاق الجلسة، فالتصحيح هنا يمنع إضافة نقاط لعميل آخر.
                   </p>
                 </>
               )}
