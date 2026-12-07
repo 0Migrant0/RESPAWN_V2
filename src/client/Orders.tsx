@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import type { CounterOrder, OrderBoard, OrderKind, OrderMenuItem } from '../shared/types'
-import { api, errorText, formatTime, METHOD_AR, money, toMajor, toMinor, withOwnerApproval } from './lib'
+import { api, errorText, formatTime, METHOD_AR, money, rtlJoin, toMajor, toMinor, withOwnerApproval } from './lib'
 import { useOwnerApproval } from './OwnerApproval'
 import { emptySelection, LoyaltyRedeem, type LoyaltySelection } from './LoyaltyRedeem'
 
@@ -502,7 +502,7 @@ export function OrdersView({ onReceipt }: { onReceipt: (id: string) => void }) {
                         <optgroup key={category} label={category}>
                           {items.map((item) => (
                             <option key={item.id} value={item.id}>
-                              {item.name} — {fmt(item.priceMinor)}
+                              {rtlJoin([item.name, fmt(item.priceMinor)], ' — ')}
                             </option>
                           ))}
                         </optgroup>

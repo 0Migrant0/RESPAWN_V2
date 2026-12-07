@@ -372,7 +372,7 @@ export function SessionView({
                   >
                     {detail.menu.map((product) => (
                       <option key={product.id} value={product.id}>
-                        {product.name} — {fmt(product.priceMinor)}
+                        {rtlJoin([product.name, fmt(product.priceMinor)], ' — ')}
                       </option>
                     ))}
                   </select>

@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import type { Booking, BookingList, BookingStatus, Floor } from '../shared/types'
 import { CustomerCardField } from './CustomerCardField'
-import { api, errorText, formatDay, formatTime, ZONE_AR } from './lib'
+import { api, errorText, formatDay, formatTime, rtlJoin, ZONE_AR } from './lib'
 
 const STATUS_AR: Record<BookingStatus, string> = {
   pending: 'بانتظار التأكيد',
@@ -187,7 +187,7 @@ function Form({
             >
               {tables.map((entry) => (
                 <option key={entry.id} value={entry.id}>
-                  {entry.name} · {ZONE_AR[entry.zone] || entry.zone}
+                  {rtlJoin([entry.name, ZONE_AR[entry.zone] || entry.zone])}
                 </option>
               ))}
             </select>
