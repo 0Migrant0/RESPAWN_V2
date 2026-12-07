@@ -227,8 +227,17 @@ function StartModal({
               <option value="">زبون جديد — ليس في الدور</option>
               {queue.map((entry) => (
                 <option key={entry.id} value={entry.id}>
-                  {entry.ticket} · {entry.name} · {entry.partySize} أشخاص · ينتظر{' '}
-                  {waited(entry.createdAt)}
+                  {[
+                    entry.ticket,
+                    entry.name,
+                    `${entry.partySize} أشخاص`,
+                    `ينتظر ${waited(entry.createdAt)}`,
+                  ]
+                    // Each part is isolated so the digits of a ticket or a party
+                    // size stay with their own words in this RTL line instead
+                    // of being pulled into one left-to-right run.
+                    .map((part) => `\u2068${part}\u2069`)
+                    .join(' · ')}
                 </option>
               ))}
             </select>
