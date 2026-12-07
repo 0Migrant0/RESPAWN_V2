@@ -2,6 +2,8 @@
 // Every statement is idempotent so a fresh local D1 and a deployed D1 converge.
 // Money is stored as INTEGER minor units (piastres). See the spec, section 5-10.
 
+import { nameKey } from '../shared/names'
+
 export const schemaVersion = '0001'
 
 export const schemaStatements: string[] = [
@@ -983,6 +985,42 @@ schemaMigrations.push({
       .first<{ n: number }>()
     if (Number(column?.n ?? 0) > 0) return
     await db.prepare('ALTER TABLE play_sessions ADD COLUMN customer_name TEXT').run()
+  },
+})
+
+// Names are matched by a folded key so a returning customer found at the door is
+// still the same person when the name is typed another way. The column is
+// additive and backfilled here, and every card write keeps it current.
+schemaMigrations.push({
+  version: '0011',
+  apply: async (db) => {
+    const column = await db
+      .prepare(
+        `SELECT COUNT(*) AS n FROM pragma_table_info('loyalty_customers')
+          WHERE name = 'name_key'`,
+      )
+      .first<{ n: number }>()
+    if (Number(column?.n ?? 0) === 0)
+      await db.prepare('ALTER TABLE loyalty_customers ADD COLUMN name_key TEXT').run()
+    // Cards issued before this migration have no key yet; fill them from the
+    // name already stored on the card.
+    const cards = await db
+      .prepare('SELECT id, name FROM loyalty_customers WHERE name_key IS NULL')
+      .all<{ id: string; name: string }>()
+    const rows = cards.results ?? []
+    if (rows.length)
+      await db.batch(
+        rows.map((row) =>
+          db
+            .prepare('UPDATE loyalty_customers SET name_key = ? WHERE id = ?')
+            .bind(nameKey(row.name), row.id),
+        ),
+      )
+    await db
+      .prepare(
+        'CREATE INDEX IF NOT EXISTS loyalty_customers_name_key_idx ON loyalty_customers(name_key, status)',
+      )
+      .run()
   },
 })
 

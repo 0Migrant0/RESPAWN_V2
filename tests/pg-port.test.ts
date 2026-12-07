@@ -689,6 +689,95 @@ describe('portal on Postgres', () => {
     expect(disabled.status).toBe(200)
   }, 120_000)
 
+  test('a name typed another way still finds its one card', async () => {
+    const token = await ownerToken()
+    const program = {
+      enabled: true,
+      stampGoal: 8,
+      stampTrigger: 'honored',
+      rewardKind: 'percent',
+      rewardBp: 1000,
+      rewardMinor: 0,
+    }
+    expect(
+      (
+        await call('/api/loyalty/settings', {
+          method: 'PATCH',
+          token,
+          body: JSON.stringify(program),
+        })
+      ).status,
+    ).toBe(200)
+
+    const makeCard = async (name: string) => {
+      const created = await call('/api/loyalty/customers', {
+        method: 'POST',
+        token,
+        body: JSON.stringify({ name }),
+      })
+      expect(created.status).toBe(201)
+      return ((await created.json()) as { customer: { cardCode: string } }).customer.cardCode
+    }
+    const makeDevice = async (label: string) => {
+      const catalog = await call('/api/admin/catalog', { token })
+      const setup = (await catalog.json()) as { types: { id: string }[] }
+      const made = await call('/api/admin/devices', {
+        method: 'POST',
+        token,
+        body: JSON.stringify({ typeId: setup.types[0]!.id, label }),
+      })
+      expect(made.status).toBe(201)
+      return ((await made.json()) as { device: { id: string } }).device.id
+    }
+    const start = async (customerName: string, label: string) => {
+      const started = await call('/api/sessions', {
+        method: 'POST',
+        token,
+        body: JSON.stringify({ deviceIds: [await makeDevice(label)], customerName }),
+      })
+      expect(started.status).toBe(201)
+      const id = ((await started.json()) as { session: { id: string } }).session.id
+      return (await (await call(`/api/sessions/${id}`, { token })).json()) as {
+        session: { customerName: string }
+        loyaltyCard: { cardCode: string } | null
+      }
+    }
+
+    // On file as «أحمد الحُسيني»; the door types it with a bare alef, no damma
+    // and a double space.
+    const husseini = await makeCard('أحمد الحُسيني')
+    const typed = await start('  احمد   الحسيني ', 'جهاز الاسم العربي')
+    expect(typed.loyaltyCard?.cardCode).toBe(husseini)
+
+    // The desk's own search folds the same way, so a variant spelling finds the
+    // card instead of offering to issue a second one.
+    const searched = (await (
+      await call(`/api/loyalty?q=${encodeURIComponent('احمد الحسيني')}`, { token })
+    ).json()) as { customers: { cardCode: string }[] }
+    expect(searched.customers.map((customer) => customer.cardCode)).toContain(husseini)
+
+    // A taa marbuta and a haa, or a yaa and an alef maqsura, are the same name.
+    const huda = await makeCard('هدى')
+    const hoda = await start('هدي', 'جهاز الألف المقصورة')
+    expect(hoda.loyaltyCard?.cardCode).toBe(huda)
+
+    // Two cards that fold to one name stay ambiguous: the visit carries none.
+    await makeCard('سامر خليل')
+    await makeCard('سـامر خليل')
+    const ambiguous = await start('سامر  خليل', 'جهاز الاسم المكرر')
+    expect(ambiguous.loyaltyCard).toBeNull()
+
+    expect(
+      (
+        await call('/api/loyalty/settings', {
+          method: 'PATCH',
+          token,
+          body: JSON.stringify({ ...program, enabled: false }),
+        })
+      ).status,
+    ).toBe(200)
+  }, 120_000)
+
   test('a walk-in is named at the door and rides the card of that name', async () => {
     const token = await ownerToken()
 

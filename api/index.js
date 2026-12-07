@@ -1609,6 +1609,14 @@ function sameOrigin(request, env) {
   }
 }
 
+// src/shared/names.ts
+var TATWEEL_AND_JOINERS = /[\u0640\u200c\u200d]/g;
+var ARABIC_MARKS = /[\u0610-\u061a\u064b-\u065f\u0670\u06d6-\u06ed]/g;
+var ALEF_FORMS = /[\u0622\u0623\u0625\u0671]/g;
+function nameKey(value) {
+  return value.normalize("NFKC").toLowerCase().replace(TATWEEL_AND_JOINERS, "").replace(ARABIC_MARKS, "").replace(ALEF_FORMS, "ا").replace(/\u0649/g, "ي").replace(/\u0629/g, "ه").replace(/\s+/g, " ").trim();
+}
+
 // src/worker/schema.ts
 var schemaVersion = "0001";
 var schemaStatements = [
@@ -2376,6 +2384,20 @@ schemaMigrations.push({
     await db.prepare("ALTER TABLE play_sessions ADD COLUMN customer_name TEXT").run();
   }
 });
+schemaMigrations.push({
+  version: "0011",
+  apply: async (db) => {
+    const column = await db.prepare(`SELECT COUNT(*) AS n FROM pragma_table_info('loyalty_customers')
+          WHERE name = 'name_key'`).first();
+    if (Number(column?.n ?? 0) === 0)
+      await db.prepare("ALTER TABLE loyalty_customers ADD COLUMN name_key TEXT").run();
+    const cards = await db.prepare("SELECT id, name FROM loyalty_customers WHERE name_key IS NULL").all();
+    const rows = cards.results ?? [];
+    if (rows.length)
+      await db.batch(rows.map((row) => db.prepare("UPDATE loyalty_customers SET name_key = ? WHERE id = ?").bind(nameKey(row.name), row.id)));
+    await db.prepare("CREATE INDEX IF NOT EXISTS loyalty_customers_name_key_idx ON loyalty_customers(name_key, status)").run();
+  }
+});
 var seedVersion = "0002";
 function defaultSettingsStatement(now) {
   return `INSERT OR IGNORE INTO settings
@@ -2857,12 +2879,12 @@ function newCardCode() {
 }
 var normalizeCard = (value) => typeof value === "string" ? value.trim().toUpperCase() : "";
 async function customerByName(db, name) {
-  const trimmed = name.trim();
-  if (trimmed.length < 2)
+  const key = nameKey(name);
+  if (key.length < 2)
     return null;
   const rows = await db.prepare(`SELECT * FROM loyalty_customers
-        WHERE status = 'active' AND LOWER(TRIM(name)) = LOWER(?)
-        LIMIT 2`).bind(trimmed).all();
+        WHERE status = 'active' AND name_key = ?
+        LIMIT 2`).bind(key).all();
   const matches = rows.results ?? [];
   return matches.length === 1 ? matches[0] : null;
 }
@@ -2990,10 +3012,12 @@ function registerLoyalty(app) {
       return fail(c, 503, "settings", "Settings are missing.");
     const query = (c.req.query("q") ?? "").trim();
     const like = `%${query.replace(/[%_]/g, "")}%`;
+    const nameLike = `%${nameKey(query).replace(/[%_]/g, "")}%`;
     const rows = await c.env.DB.prepare(`SELECT * FROM loyalty_customers
         WHERE ? = '' OR name LIKE ? OR phone LIKE ? OR card_code LIKE ?
+           OR name_key LIKE ?
         ORDER BY last_visit_at DESC NULLS LAST, created_at DESC
-        LIMIT 60`).bind(query, like, like, like).all();
+        LIMIT 60`).bind(query, like, like, like, nameLike).all();
     const totals = await c.env.DB.prepare(`SELECT COUNT(*) AS cards,
               COALESCE(SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END), 0) AS active,
               COALESCE(SUM(stamps), 0) AS stamps,
@@ -3081,9 +3105,9 @@ function registerLoyalty(app) {
     const now = nowIso();
     try {
       await c.env.DB.prepare(`INSERT INTO loyalty_customers
-           (id, card_code, name, phone, notes, stamps, rewards, lifetime_stamps,
+           (id, card_code, name, name_key, phone, notes, stamps, rewards, lifetime_stamps,
             lifetime_spend_minor, status, created_by, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, 0, 0, 0, 0, 'active', ?, ?, ?)`).bind(id, cardCode, name, phone, notes, c.get("staff").id, now, now).run();
+         VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 'active', ?, ?, ?)`).bind(id, cardCode, name, nameKey(name), phone, notes, c.get("staff").id, now, now).run();
     } catch {
       return fail(c, 409, "card_taken", "Could not issue a unique card code; try again.");
     }
@@ -3117,8 +3141,8 @@ function registerLoyalty(app) {
         return fail(c, 409, "phone_taken", "Another card already uses that phone.");
     }
     const now = nowIso();
-    await c.env.DB.prepare(`UPDATE loyalty_customers SET name = ?, phone = ?, notes = ?, status = ?, updated_at = ?
-        WHERE id = ?`).bind(name, phone, notes, status, now, id).run();
+    await c.env.DB.prepare(`UPDATE loyalty_customers SET name = ?, name_key = ?, phone = ?, notes = ?, status = ?, updated_at = ?
+        WHERE id = ?`).bind(name, nameKey(name), phone, notes, status, now, id).run();
     await audit(c, "loyalty.card_update", "loyalty_customers", id, customerView(before), {
       name,
       phone,

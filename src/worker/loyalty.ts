@@ -7,6 +7,7 @@
 import type { Hono } from 'hono'
 import { canManage, fail, nowIso, audit, type AppContext } from './context'
 import { getSettings, type SettingsRow } from './db'
+import { nameKey } from '../shared/names'
 
 export type StampTrigger = 'honored' | 'created'
 export type RewardKind = 'percent' | 'fixed'
@@ -76,24 +77,26 @@ export const normalizeCard = (value: unknown): string =>
   typeof value === 'string' ? value.trim().toUpperCase() : ''
 
 /**
- * The one card that carries this exact name. The door retypes names rather than
- * card codes, so a returning customer is recognised by name. Two customers
- * sharing a name are deliberately ambiguous: nothing is linked, and the desk
- * picks the card itself.
+ * The one card that carries this name, however it is typed. The door retypes
+ * names rather than card codes, so a returning customer is recognised by name.
+ * Names that fold to the same key (an alef with or without hamza, a yaa or an
+ * alef maqsura, a taa marbuta or a haa, tatweel, diacritics, extra spaces) are
+ * one name. Two cards under the same name are deliberately ambiguous: nothing
+ * is linked, and the desk picks the card itself.
  */
 export async function customerByName(
   db: D1Database,
   name: string,
 ): Promise<LoyaltyCustomerRow | null> {
-  const trimmed = name.trim()
-  if (trimmed.length < 2) return null
+  const key = nameKey(name)
+  if (key.length < 2) return null
   const rows = await db
     .prepare(
       `SELECT * FROM loyalty_customers
-        WHERE status = 'active' AND LOWER(TRIM(name)) = LOWER(?)
+        WHERE status = 'active' AND name_key = ?
         LIMIT 2`,
     )
-    .bind(trimmed)
+    .bind(key)
     .all<LoyaltyCustomerRow>()
   const matches = rows.results ?? []
   return matches.length === 1 ? matches[0]! : null
@@ -396,13 +399,18 @@ export function registerLoyalty(app: Hono<AppContext>) {
     if (!settings) return fail(c, 503, 'settings', 'Settings are missing.')
     const query = (c.req.query('q') ?? '').trim()
     const like = `%${query.replace(/[%_]/g, '')}%`
+    // A name typed with another alef, yaa or taa marbuta still finds the card:
+    // the folded key is searched too, so the desk reuses the one card instead
+    // of issuing a second one under the same name.
+    const nameLike = `%${nameKey(query).replace(/[%_]/g, '')}%`
     const rows = await c.env.DB.prepare(
       `SELECT * FROM loyalty_customers
         WHERE ? = '' OR name LIKE ? OR phone LIKE ? OR card_code LIKE ?
+           OR name_key LIKE ?
         ORDER BY last_visit_at DESC NULLS LAST, created_at DESC
         LIMIT 60`,
     )
-      .bind(query, like, like, like)
+      .bind(query, like, like, like, nameLike)
       .all<LoyaltyCustomerRow>()
     const totals = await c.env.DB.prepare(
       `SELECT COUNT(*) AS cards,
@@ -532,11 +540,11 @@ export function registerLoyalty(app: Hono<AppContext>) {
     try {
       await c.env.DB.prepare(
         `INSERT INTO loyalty_customers
-           (id, card_code, name, phone, notes, stamps, rewards, lifetime_stamps,
+           (id, card_code, name, name_key, phone, notes, stamps, rewards, lifetime_stamps,
             lifetime_spend_minor, status, created_by, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, 0, 0, 0, 0, 'active', ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 'active', ?, ?, ?)`,
       )
-        .bind(id, cardCode, name, phone, notes, c.get('staff').id, now, now)
+        .bind(id, cardCode, name, nameKey(name), phone, notes, c.get('staff').id, now, now)
         .run()
     } catch {
       return fail(c, 409, 'card_taken', 'Could not issue a unique card code; try again.')
@@ -586,10 +594,10 @@ export function registerLoyalty(app: Hono<AppContext>) {
     }
     const now = nowIso()
     await c.env.DB.prepare(
-      `UPDATE loyalty_customers SET name = ?, phone = ?, notes = ?, status = ?, updated_at = ?
+      `UPDATE loyalty_customers SET name = ?, name_key = ?, phone = ?, notes = ?, status = ?, updated_at = ?
         WHERE id = ?`,
     )
-      .bind(name, phone, notes, status, now, id)
+      .bind(name, nameKey(name), phone, notes, status, now, id)
       .run()
     await audit(c, 'loyalty.card_update', 'loyalty_customers', id, customerView(before), {
       name,

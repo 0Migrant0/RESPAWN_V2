@@ -1,6 +1,7 @@
 import { useEffect, useId, useState } from 'react'
 import type { LoyaltyBoard, LoyaltyCustomer } from '../shared/types'
 import { api, errorText } from './lib'
+import { nameKey } from '../shared/names'
 
 /**
  * The one card field the desk forms share. Typing a name, a phone number or a
@@ -86,7 +87,7 @@ export function CustomerCardField({
       const existing = known.customers.find(
         (customer) =>
           customer.status === 'active' &&
-          customer.name.trim().toLowerCase() === createName.trim().toLowerCase(),
+          nameKey(customer.name) === nameKey(createName),
       )
       if (existing) {
         onChange(existing.cardCode)
