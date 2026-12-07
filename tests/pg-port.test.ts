@@ -586,6 +586,109 @@ describe('portal on Postgres', () => {
     expect(gone.status).toBe(404)
   }, 120_000)
 
+  test('a mistyped name is corrected and its card replaced before close', async () => {
+    const token = await ownerToken()
+    const program = {
+      enabled: true,
+      stampGoal: 8,
+      stampTrigger: 'honored',
+      rewardKind: 'percent',
+      rewardBp: 1000,
+      rewardMinor: 0,
+    }
+    const enabled = await call('/api/loyalty/settings', {
+      method: 'PATCH',
+      token,
+      body: JSON.stringify(program),
+    })
+    expect(enabled.status).toBe(200)
+
+    const makeCard = async (name: string) => {
+      const created = await call('/api/loyalty/customers', {
+        method: 'POST',
+        token,
+        body: JSON.stringify({ name }),
+      })
+      expect(created.status).toBe(201)
+      return ((await created.json()) as { customer: { cardCode: string } }).customer.cardCode
+    }
+    // The name typed at the door matches the first card; the corrected name
+    // matches the second, so the mistake is visible on the session.
+    const typedCard = await makeCard('نور الدين')
+    const rightCard = await makeCard('نور')
+
+    const catalog = await call('/api/admin/catalog', { token })
+    const setup = (await catalog.json()) as { types: { id: string }[] }
+    const made = await call('/api/admin/devices', {
+      method: 'POST',
+      token,
+      body: JSON.stringify({ typeId: setup.types[0]!.id, label: 'جهاز تصحيح الاسم' }),
+    })
+    expect(made.status).toBe(201)
+    const deviceId = ((await made.json()) as { device: { id: string } }).device.id
+
+    const started = await call('/api/sessions', {
+      method: 'POST',
+      token,
+      body: JSON.stringify({ deviceIds: [deviceId], customerName: 'نور الدين' }),
+    })
+    expect(started.status).toBe(201)
+    const sessionId = ((await started.json()) as { session: { id: string } }).session.id
+    const before = (await (await call(`/api/sessions/${sessionId}`, { token })).json()) as {
+      loyaltyCard: { cardCode: string } | null
+    }
+    expect(before.loyaltyCard?.cardCode).toBe(typedCard)
+
+    // Correcting the name drops the card that only carried the wrong name and
+    // picks up the card of the customer staff meant.
+    const corrected = await call(`/api/sessions/${sessionId}/customer`, {
+      method: 'PATCH',
+      token,
+      body: JSON.stringify({ customerName: 'نور' }),
+    })
+    expect(corrected.status).toBe(200)
+    const correctedBody = (await corrected.json()) as {
+      session: { customerName: string }
+      loyaltyCard: { cardCode: string } | null
+    }
+    expect(correctedBody.session.customerName).toBe('نور')
+    expect(correctedBody.loyaltyCard?.cardCode).toBe(rightCard)
+
+    // Staff can take the card off, and name a different one, before close.
+    const detached = await call(`/api/sessions/${sessionId}/customer`, {
+      method: 'PATCH',
+      token,
+      body: JSON.stringify({ customerName: 'نور', detachCard: true }),
+    })
+    expect(detached.status).toBe(200)
+    expect(((await detached.json()) as { loyaltyCard: unknown }).loyaltyCard).toBeNull()
+
+    const replaced = await call(`/api/sessions/${sessionId}/customer`, {
+      method: 'PATCH',
+      token,
+      body: JSON.stringify({ customerName: 'نور', loyaltyCode: typedCard }),
+    })
+    expect(replaced.status).toBe(200)
+    expect(
+      ((await replaced.json()) as { loyaltyCard: { cardCode: string } | null }).loyaltyCard
+        ?.cardCode,
+    ).toBe(typedCard)
+
+    const saved = (await (await call(`/api/sessions/${sessionId}`, { token })).json()) as {
+      session: { customerName: string }
+      loyaltyCard: { cardCode: string } | null
+    }
+    expect(saved.session.customerName).toBe('نور')
+    expect(saved.loyaltyCard?.cardCode).toBe(typedCard)
+
+    const disabled = await call('/api/loyalty/settings', {
+      method: 'PATCH',
+      token,
+      body: JSON.stringify({ ...program, enabled: false }),
+    })
+    expect(disabled.status).toBe(200)
+  }, 120_000)
+
   test('a walk-in is named at the door and rides the card of that name', async () => {
     const token = await ownerToken()
 

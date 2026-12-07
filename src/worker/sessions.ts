@@ -104,6 +104,120 @@ const itemView = (row: {
 })
 
 export function registerStage2(app: Hono<AppContext>) {
+  // A name typed at the door can be wrong, and the card that name found rides
+  // the visit until it closes. Staff correct both here, before a stamp lands on
+  // the wrong customer. A card picked by code is taken as given; otherwise the
+  // card follows the name exactly as it did at the door.
+  app.patch('/api/sessions/:id/customer', async (c) => {
+    const session = await c.env.DB.prepare(
+      `SELECT id, status, customer_name, loyalty_customer_id
+         FROM play_sessions WHERE id = ?`,
+    )
+      .bind(c.req.param('id'))
+      .first<{
+        id: string
+        status: string
+        customer_name: string | null
+        loyalty_customer_id: string | null
+      }>()
+    if (!session) return fail(c, 404, 'session', 'Session not found.')
+    if (session.status !== 'open')
+      return fail(c, 409, 'closed', 'This session is closed; its card is already stamped.')
+
+    const body = await c.req.json().catch(() => null)
+    if (!body || typeof body.customerName !== 'string')
+      return fail(c, 400, 'customer_name', 'Enter the customer name.')
+    const name = body.customerName.trim()
+    if (name.length > 80)
+      return fail(c, 400, 'customer_name', 'Keep the customer name under 80 characters.')
+
+    const settings = await getSettings(c.env.DB)
+    if (!settings) return fail(c, 503, 'settings', 'Settings are missing.')
+    const program = loyaltyProgram(settings)
+
+    // A cleared card field means "no card", not "leave it as it was".
+    const codeGiven = typeof body.loyaltyCode === 'string'
+    const typedCode = normalizeCard(body.loyaltyCode)
+    const detach = body.detachCard === true
+
+    let customerId: string | null = session.loyalty_customer_id
+    let change: 'kept' | 'attached' | 'detached' | 'replaced' = 'kept'
+    if (detach) {
+      customerId = null
+      change = 'detached'
+    } else if (typedCode) {
+      if (!program.enabled)
+        return fail(c, 409, 'loyalty_disabled', 'Enable the loyalty program first.')
+      const card = await loadCustomerByCode(c.env.DB, typedCode)
+      if (!card) return fail(c, 404, 'loyalty_card', 'No loyalty card matches that code.')
+      if (card.status !== 'active')
+        return fail(c, 409, 'loyalty_blocked', 'This loyalty card is blocked.')
+      change = card.id === session.loyalty_customer_id ? 'kept' : 'attached'
+      customerId = card.id
+    } else if (codeGiven) {
+      customerId = null
+      change = 'detached'
+    } else if (customerId) {
+      // Nothing named a card, so the name decides it: a card that only carried
+      // the old (mistyped) name goes with the name that was wrong. A card staff
+      // attached under another name is their choice and is left alone.
+      const held = await c.env.DB.prepare(
+        'SELECT name FROM loyalty_customers WHERE id = ?',
+      )
+        .bind(customerId)
+        .first<{ name: string }>()
+      const oldName = (session.customer_name ?? '').trim().toLowerCase()
+      const heldName = (held?.name ?? '').trim().toLowerCase()
+      if (heldName && heldName === oldName && heldName !== name.toLowerCase()) {
+        customerId = null
+        change = 'detached'
+      }
+    }
+    // The corrected name is recognised at the door too, so the card of the
+    // person staff meant is picked up in the same save when it is unambiguous.
+    if (!customerId && !detach && !codeGiven && program.enabled && name) {
+      const known = await customerByName(c.env.DB, name)
+      if (known) {
+        customerId = known.id
+        change = 'replaced'
+      }
+    }
+
+    const updated = await c.env.DB.prepare(
+      `UPDATE play_sessions SET customer_name = ?, loyalty_customer_id = ?,
+         updated_at = ? WHERE id = ? AND status = 'open'`,
+    )
+      .bind(name || null, customerId, nowIso(), session.id)
+      .run()
+    if (!updated.meta.changes)
+      return fail(c, 409, 'closed', 'This session is closed; its card is already stamped.')
+
+    const card = customerId
+      ? await c.env.DB.prepare(
+          'SELECT id, card_code, name FROM loyalty_customers WHERE id = ?',
+        )
+          .bind(customerId)
+          .first<{ id: string; card_code: string; name: string }>()
+      : null
+    await audit(
+      c,
+      'session.customer_update',
+      'play_sessions',
+      session.id,
+      {
+        customerName: session.customer_name,
+        loyaltyCustomerId: session.loyalty_customer_id,
+      },
+      { customerName: name || null, loyaltyCustomerId: customerId, change },
+    )
+    return c.json({
+      session: { id: session.id, customerName: name },
+      loyaltyCard: card
+        ? { customerId: card.id, cardCode: card.card_code, customerName: card.name }
+        : null,
+    })
+  })
+
   // A session starts from devices. A table is an optional extra: it can be
   // attached for a table fee, but the floor works with devices alone.
   app.post('/api/sessions', async (c) => {

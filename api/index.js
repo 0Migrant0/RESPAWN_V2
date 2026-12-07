@@ -4991,6 +4991,74 @@ var itemView = (row) => ({
   addedAt: row.created_at
 });
 function registerStage2(app) {
+  app.patch("/api/sessions/:id/customer", async (c) => {
+    const session = await c.env.DB.prepare(`SELECT id, status, customer_name, loyalty_customer_id
+         FROM play_sessions WHERE id = ?`).bind(c.req.param("id")).first();
+    if (!session)
+      return fail(c, 404, "session", "Session not found.");
+    if (session.status !== "open")
+      return fail(c, 409, "closed", "This session is closed; its card is already stamped.");
+    const body = await c.req.json().catch(() => null);
+    if (!body || typeof body.customerName !== "string")
+      return fail(c, 400, "customer_name", "Enter the customer name.");
+    const name = body.customerName.trim();
+    if (name.length > 80)
+      return fail(c, 400, "customer_name", "Keep the customer name under 80 characters.");
+    const settings = await getSettings(c.env.DB);
+    if (!settings)
+      return fail(c, 503, "settings", "Settings are missing.");
+    const program = loyaltyProgram(settings);
+    const codeGiven = typeof body.loyaltyCode === "string";
+    const typedCode = normalizeCard(body.loyaltyCode);
+    const detach = body.detachCard === true;
+    let customerId = session.loyalty_customer_id;
+    let change = "kept";
+    if (detach) {
+      customerId = null;
+      change = "detached";
+    } else if (typedCode) {
+      if (!program.enabled)
+        return fail(c, 409, "loyalty_disabled", "Enable the loyalty program first.");
+      const card = await loadCustomerByCode(c.env.DB, typedCode);
+      if (!card)
+        return fail(c, 404, "loyalty_card", "No loyalty card matches that code.");
+      if (card.status !== "active")
+        return fail(c, 409, "loyalty_blocked", "This loyalty card is blocked.");
+      change = card.id === session.loyalty_customer_id ? "kept" : "attached";
+      customerId = card.id;
+    } else if (codeGiven) {
+      customerId = null;
+      change = "detached";
+    } else if (customerId) {
+      const held = await c.env.DB.prepare("SELECT name FROM loyalty_customers WHERE id = ?").bind(customerId).first();
+      const oldName = (session.customer_name ?? "").trim().toLowerCase();
+      const heldName = (held?.name ?? "").trim().toLowerCase();
+      if (heldName && heldName === oldName && heldName !== name.toLowerCase()) {
+        customerId = null;
+        change = "detached";
+      }
+    }
+    if (!customerId && !detach && !codeGiven && program.enabled && name) {
+      const known = await customerByName(c.env.DB, name);
+      if (known) {
+        customerId = known.id;
+        change = "replaced";
+      }
+    }
+    const updated = await c.env.DB.prepare(`UPDATE play_sessions SET customer_name = ?, loyalty_customer_id = ?,
+         updated_at = ? WHERE id = ? AND status = 'open'`).bind(name || null, customerId, nowIso(), session.id).run();
+    if (!updated.meta.changes)
+      return fail(c, 409, "closed", "This session is closed; its card is already stamped.");
+    const card = customerId ? await c.env.DB.prepare("SELECT id, card_code, name FROM loyalty_customers WHERE id = ?").bind(customerId).first() : null;
+    await audit(c, "session.customer_update", "play_sessions", session.id, {
+      customerName: session.customer_name,
+      loyaltyCustomerId: session.loyalty_customer_id
+    }, { customerName: name || null, loyaltyCustomerId: customerId, change });
+    return c.json({
+      session: { id: session.id, customerName: name },
+      loyaltyCard: card ? { customerId: card.id, cardCode: card.card_code, customerName: card.name } : null
+    });
+  });
   app.post("/api/sessions", async (c) => {
     const staff = c.get("staff");
     const body = await c.req.json().catch(() => null);

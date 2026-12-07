@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import type { SessionAttention, SessionDetail } from '../shared/types'
 import { api, errorText, formatDateTime, METHOD_AR, money, toMinor, withOwnerApproval } from './lib'
 import { CloseDialog, PaymentDialog } from './SessionPayments'
+import { CustomerCardField } from './CustomerCardField'
 import { useOwnerApproval } from './OwnerApproval'
 
 const ATTENTION_AR: Record<SessionAttention, string> = {
@@ -42,6 +43,9 @@ export function SessionView({
   const [tableToMove, setTableToMove] = useState('')
   const [couponCode, setCouponCode] = useState('')
   const [couponBusy, setCouponBusy] = useState(false)
+  const [editingCustomer, setEditingCustomer] = useState(false)
+  const [nameDraft, setNameDraft] = useState('')
+  const [cardDraft, setCardDraft] = useState('')
   const askOwner = useOwnerApproval()
 
   const load = useCallback(async () => {
@@ -169,6 +173,55 @@ export function SessionView({
     setError('')
     try {
       await api(`/api/sessions/${sessionId}/coupon`, { method: 'DELETE' })
+      await load()
+    } catch (e) {
+      setError(errorText(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  // A name typed at the door can be wrong, and the card it found rides the
+  // visit until close. Both are corrected here, while the session is open.
+  async function saveCustomer(event: React.FormEvent) {
+    event.preventDefault()
+    if (!detail) return
+    setBusy(true)
+    setError('')
+    try {
+      const typedCard = cardDraft.trim().toUpperCase()
+      const currentCard = (detail.loyaltyCard?.cardCode ?? '').toUpperCase()
+      await api(`/api/sessions/${sessionId}/customer`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          customerName: nameDraft,
+          // An untouched card field leaves the card alone, so a corrected name
+          // can drop the card that carried the old one. Changing the field (or
+          // clearing it) says what the visit should carry from now on.
+          ...(typedCard === currentCard ? {} : { loyaltyCode: typedCard }),
+        }),
+      })
+      setEditingCustomer(false)
+      await load()
+    } catch (e) {
+      setError(errorText(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function detachCard() {
+    if (!detail) return
+    const code = detail.loyaltyCard?.cardCode ?? ''
+    if (!confirm(`فصل بطاقة ${code} عن هذه الجلسة؟ لن تُختم عند الإغلاق.`)) return
+    setBusy(true)
+    setError('')
+    try {
+      await api(`/api/sessions/${sessionId}/customer`, {
+        method: 'PATCH',
+        body: JSON.stringify({ customerName: detail.session.customerName, detachCard: true }),
+      })
+      setEditingCustomer(false)
       await load()
     } catch (e) {
       setError(errorText(e))
@@ -440,6 +493,93 @@ export function SessionView({
         </section>
 
         <aside className="stack">
+          {/* The name and the card decide which customer is stamped at close,
+              so both stay editable until then. */}
+          {isOpen && (
+            <section className="card">
+              <div className="section-head">
+                <h3>العميل والبطاقة</h3>
+                {detail.loyaltyCard ? (
+                  <span className="pill on" dir="ltr">{detail.loyaltyCard.cardCode}</span>
+                ) : (
+                  <span className="pill">بلا بطاقة</span>
+                )}
+              </div>
+              {editingCustomer ? (
+                <form className="customer-edit" onSubmit={saveCustomer}>
+                  <label>
+                    اسم العميل
+                    <input
+                      className="input"
+                      maxLength={80}
+                      placeholder="اسم العميل"
+                      value={nameDraft}
+                      onChange={(e) => setNameDraft(e.target.value)}
+                    />
+                  </label>
+                  <CustomerCardField
+                    value={cardDraft}
+                    onChange={setCardDraft}
+                    label="بطاقة الولاء"
+                    hint="اختر صاحب البطاقة أو اكتب رمزها، أو امسح الحقل لفصل البطاقة عن الجلسة."
+                  />
+                  <div className="head-actions">
+                    <button className="primary tiny-btn" disabled={busy}>حفظ</button>
+                    <button
+                      type="button"
+                      className="quiet tiny-btn"
+                      onClick={() => setEditingCustomer(false)}
+                    >
+                      إلغاء
+                    </button>
+                  </div>
+                </form>
+              ) : (
+                <>
+                  <div className="pay-summary">
+                    <div>
+                      <span>الاسم</span>
+                      <strong>{session.customerName || '—'}</strong>
+                    </div>
+                    <div>
+                      <span>البطاقة</span>
+                      <strong dir="ltr">{detail.loyaltyCard?.cardCode ?? '—'}</strong>
+                    </div>
+                    {detail.loyaltyCard && (
+                      <div>
+                        <span>صاحب البطاقة</span>
+                        <span>{detail.loyaltyCard.customerName}</span>
+                      </div>
+                    )}
+                  </div>
+                  <div className="head-actions">
+                    <button
+                      className="quiet tiny-btn"
+                      onClick={() => {
+                        setNameDraft(session.customerName)
+                        setCardDraft(detail.loyaltyCard?.cardCode ?? '')
+                        setEditingCustomer(true)
+                      }}
+                    >
+                      تعديل الاسم أو البطاقة
+                    </button>
+                    {detail.loyaltyCard && (
+                      <button
+                        className="quiet tiny-btn danger"
+                        disabled={busy}
+                        onClick={() => void detachCard()}
+                      >
+                        فصل البطاقة
+                      </button>
+                    )}
+                  </div>
+                  <p className="muted tiny">
+                    لا تُختم البطاقة إلا عند إغلاق الجلسة، فالتصحيح هنا يمنع ختم عميل آخر.
+                  </p>
+                </>
+              )}
+            </section>
+          )}
           <section className="card">
             <div className="section-head">
               <h3>المدفوعات</h3>

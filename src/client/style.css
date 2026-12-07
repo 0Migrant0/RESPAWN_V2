@@ -427,6 +427,10 @@ td[dir="ltr"], th[dir="ltr"] { text-align: end; }
 .queue-actions { display: flex; flex-direction: column; gap: 6px; }
 .card-field-create { align-self: flex-start; margin-top: 4px; }
 
+/* Stage 2: correcting a visit's customer and card before close */
+.customer-edit { display: flex; flex-direction: column; gap: 10px; }
+.customer-edit label { display: flex; flex-direction: column; gap: 7px; font-size: 13px; color: #c9d5e5; }
+
 /* Orders desk + coupons */
 .order-grid { display: grid; grid-template-columns: 300px minmax(0, 1fr); gap: 16px; align-items: start; }
 .order-grid .card { min-width: 0; }
