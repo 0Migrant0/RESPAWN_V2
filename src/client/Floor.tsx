@@ -204,10 +204,11 @@ function StartModal({
           />
         </div>
         {queue.length > 0 && (
-          <label className="start-duration">
+          <div className="start-duration">
             <span>من قائمة الانتظار (اختياري)</span>
             <select
               className="select"
+              aria-label="من قائمة الانتظار (اختياري)"
               value={queueId}
               onChange={(event) => {
                 const previous = queue.find((entry) => entry.id === queueId)
@@ -236,7 +237,7 @@ function StartModal({
                 </option>
               ))}
             </select>
-          </label>
+          </div>
         )}
         {loyaltyEnabled && (
           <CustomerCardField
