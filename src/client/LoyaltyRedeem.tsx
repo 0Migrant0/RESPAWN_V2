@@ -1,15 +1,7 @@
 import { useEffect, useState } from 'react'
 import type { LoyaltyProgram, LoyaltyQuote } from '../shared/types'
 import { CustomerCardField } from './CustomerCardField'
-import {
-  api,
-  errorText,
-  loyaltyProgressText,
-  loyaltyRewardText,
-  loyaltySessionStamp,
-  loyaltyTriggerTitle,
-  money,
-} from './lib'
+import { api, errorText, loyaltyRewardText, money, rtlJoin } from './lib'
 
 export type LoyaltySelection = {
   cardCode: string
@@ -29,6 +21,23 @@ export const emptySelection: LoyaltySelection = {
   stamps: 0,
   goal: 0,
   rewards: 0,
+}
+
+// A card is five stamps, not one circle per point: each stamp covers a fifth of
+// the goal, so a 100-point card reads 20 · 40 · 60 · 80 · مكافأة.
+const STAMP_COUNT = 5
+
+function stampSteps(stamps: number, goal: number) {
+  const step = Math.max(1, goal) / STAMP_COUNT
+  return Array.from({ length: STAMP_COUNT }, (_, index) => {
+    const from = step * index
+    const ratio = Math.min(1, Math.max(0, (stamps - from) / step))
+    return {
+      at: Math.round(step * (index + 1)),
+      full: ratio >= 1,
+      percent: Math.round(ratio * 100),
+    }
+  })
 }
 
 /**
@@ -130,6 +139,7 @@ export function LoyaltyRedeem({
   if (!program?.enabled) return null
 
   const rewardText = loyaltyRewardText(program, symbol, decimals)
+  const left = quote ? Math.max(0, quote.reward.goal - quote.reward.stamps) : 0
 
   return (
     <div className="loyalty-redeem">
@@ -137,8 +147,7 @@ export function LoyaltyRedeem({
         <div>
           <h4>بطاقة الولاء</h4>
           <p className="muted tiny">
-            كل {program.stampGoal} نقطة = خصم {rewardText} على فاتورة واحدة ·{' '}
-            {loyaltySessionStamp} الحجز يحتسب نقاطه {loyaltyTriggerTitle(program.stampTrigger)}.
+            {rtlJoin([`${program.stampGoal} نقطة`, rewardText], ' = ')}
           </p>
         </div>
         {quote && (
@@ -147,35 +156,44 @@ export function LoyaltyRedeem({
           </button>
         )}
       </div>
-      <CustomerCardField
-        value={code}
-        onChange={setCode}
-        label="بطاقة الولاء"
-        hint="اكتب الاسم أو الهاتف أو رمز البطاقة."
-      />
+      <CustomerCardField value={code} onChange={setCode} label="بطاقة العميل" />
       {loading && <p className="muted tiny">جارٍ التحقق من البطاقة…</p>}
       {error && <p role="alert" className="error">{error}</p>}
       {quote && (
         <>
           <div className="loyalty-stamp-line">
-            <span>
-              <strong>{quote.customer.name}</strong> ·{' '}
-              <span dir="ltr">{quote.reward.stamps} / {quote.reward.goal}</span> نقطة
-            </span>
+            <strong>{quote.customer.name}</strong>
             <span className={quote.reward.rewards > 0 ? 'pill on' : 'pill'}>
               {quote.reward.rewards > 0
                 ? `${quote.reward.rewards} مكافأة جاهزة`
                 : 'لا مكافأة بعد'}
             </span>
           </div>
-          <div className="stamp-row" aria-hidden="true">
-            {Array.from({ length: quote.reward.goal }, (_, index) => (
+          <div
+            className="seal-row"
+            role="img"
+            aria-label={`${quote.reward.stamps} من ${quote.reward.goal} نقطة`}
+          >
+            {stampSteps(quote.reward.stamps, quote.reward.goal).map((step, index) => (
               <span
                 key={index}
-                className={index < quote.reward.stamps ? 'stamp filled' : 'stamp'}
-              />
+                className={step.full ? 'seal full' : step.percent > 0 ? 'seal part' : 'seal'}
+                style={{
+                  background: `linear-gradient(to left, rgba(111, 227, 180, ${
+                    step.full ? 0.3 : 0.22
+                  }) ${step.percent}%, rgba(255, 255, 255, 0.02) ${step.percent}%)`,
+                }}
+              >
+                <b>{step.at}</b>
+                <i>{index === STAMP_COUNT - 1 ? 'مكافأة' : 'نقطة'}</i>
+              </span>
             ))}
-            {quote.reward.rewards > 0 && <span className="stamp reward" title="مكافأة" />}
+          </div>
+          <div className="muted tiny">
+            {rtlJoin([
+              `${quote.reward.stamps} / ${quote.reward.goal} نقطة`,
+              left === 0 ? 'البطاقة كاملة' : `باقي ${left} نقطة`,
+            ])}
           </div>
           {quote.reward.available ? (
             <label className="toggle-row">
@@ -186,20 +204,19 @@ export function LoyaltyRedeem({
               />
               <span>
                 <strong>
-                  استخدام المكافأة خصم {money(quote.reward.discountMinor, symbol, decimals)}
+                  {rtlJoin([
+                    'استخدام المكافأة',
+                    `خصم ${money(quote.reward.discountMinor, symbol, decimals)}`,
+                  ], ' — ')}
                 </strong>
                 <small className="muted tiny">
                   تُستهلك مكافأة واحدة من البطاقة مع هذه الفاتورة.
                 </small>
               </span>
             </label>
-          ) : (
-            <p className="muted tiny">
-              {quote.reward.reason === 'small_ticket'
-                ? 'إجمالي الفاتورة صغير جدًا لهذه المكافأة.'
-                : loyaltyProgressText(quote.reward.stamps, quote.reward.goal, rewardText)}
-            </p>
-          )}
+          ) : quote.reward.reason === 'small_ticket' ? (
+            <p className="muted tiny">إجمالي الفاتورة صغير جدًا لهذه المكافأة.</p>
+          ) : null}
         </>
       )}
     </div>
