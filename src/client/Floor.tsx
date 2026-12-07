@@ -8,6 +8,7 @@ import type {
   TableView,
 } from '../shared/types'
 import { CustomerCardField } from './CustomerCardField'
+import { CustomerNameField } from './CustomerNameField'
 import { api, errorText, formatTime, money, ZONE_AR } from './lib'
 
 function elapsed(fromIso: string, now: number) {
@@ -192,16 +193,16 @@ function StartModal({
             </select>
           </label>
         )}
-        <label className="start-duration">
+        <div className="start-duration">
           <span>اسم العميل</span>
-          <input
-            className="input"
+          <CustomerNameField
+            label="اسم العميل"
             value={customerName}
-            maxLength={80}
-            onChange={(event) => setCustomerName(event.target.value)}
+            onChange={setCustomerName}
+            onPick={(customer) => loyaltyEnabled && setLoyaltyCode(customer.cardCode)}
             placeholder="اسم الزبون — حتى إن لم يكن في الدور"
           />
-        </label>
+        </div>
         {queue.length > 0 && (
           <label className="start-duration">
             <span>من قائمة الانتظار (اختياري)</span>
