@@ -171,10 +171,11 @@ function CouponForm({
             />
           </label>
 
-          <label>
+          <div className="field">
             ينطبق على
             <select
               className="select"
+              aria-label="ينطبق على"
               value={form.scope}
               onChange={(e) => setForm({ ...form, scope: e.target.value as CouponScope })}
             >
@@ -186,11 +187,12 @@ function CouponForm({
               «وقت الأجهزة» و«الكل» يُستخدمان من شاشة إغلاق الجلسة، و«الطلب» و«الأصناف» من
               شاشة الطلبات.
             </small>
-          </label>
-          <label>
+          </div>
+          <div className="field">
             نوع الخصم
             <select
               className="select"
+              aria-label="نوع الخصم"
               value={form.discountType}
               onChange={(e) =>
                 setForm({ ...form, discountType: e.target.value as 'percent' | 'fixed' })
@@ -199,7 +201,7 @@ function CouponForm({
               <option value="percent">نسبة مئوية</option>
               <option value="fixed">مبلغ ثابت</option>
             </select>
-          </label>
+          </div>
 
           {form.discountType === 'percent' ? (
             <label>
@@ -277,17 +279,18 @@ function CouponForm({
               <small>٠ يعني بلا حد أدنى.</small>
             </label>
           )}
-          <label>
+          <div className="field">
             الحالة
             <select
               className="select"
+              aria-label="الحالة"
               value={form.active ? '1' : '0'}
               onChange={(e) => setForm({ ...form, active: e.target.value === '1' })}
             >
               <option value="1">سارٍ</option>
               <option value="0">موقوف</option>
             </select>
-          </label>
+          </div>
 
           <label>
             يبدأ من

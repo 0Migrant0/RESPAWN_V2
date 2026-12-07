@@ -72,6 +72,9 @@ a { color: var(--blue); }
 .stack-lg { display: flex; flex-direction: column; gap: 18px; }
 label { display: flex; flex-direction: column; gap: 7px; font-size: 13px; color: #c9d5e5; }
 label small { color: var(--muted); font-size: 11px; }
+/* A caption over a list, without a label's click-through to the control. */
+.field { display: flex; flex-direction: column; gap: 7px; font-size: 13px; color: #c9d5e5; }
+.field small { color: var(--muted); font-size: 11px; }
 input {
   background: #0a111a; border: 1px solid var(--line); color: var(--text);
   padding: 12px 13px; border-radius: 11px; font: inherit; font-size: 14px;

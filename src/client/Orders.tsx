@@ -165,10 +165,11 @@ function SettleDialog({
                     required
                   />
                 </label>
-                <label>
+                <div className="field">
                   الطريقة
                   <select
                     className="select"
+                    aria-label="الطريقة"
                     value={row.method}
                     onChange={(e) => update(index, { method: e.target.value })}
                     required
@@ -177,7 +178,7 @@ function SettleDialog({
                       <option key={value} value={value}>{label}</option>
                     ))}
                   </select>
-                </label>
+                </div>
                 <label className="wide">
                   المرجع (اختياري)
                   <input

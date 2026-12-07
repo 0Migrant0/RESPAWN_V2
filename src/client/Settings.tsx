@@ -211,14 +211,19 @@ export function SettingsView({
             رمز العرض
             <input value={symbol} maxLength={6} onChange={(e) => setSymbol(e.target.value)} required />
           </label>
-          <label>
+          <div className="field">
             المنازل العشرية
-            <select className="select" value={decimals} onChange={(e) => setDecimals(e.target.value)}>
+            <select
+              className="select"
+              aria-label="المنازل العشرية"
+              value={decimals}
+              onChange={(e) => setDecimals(e.target.value)}
+            >
               <option value="0">٠ — ليرة كاملة</option>
               <option value="1">١</option>
               <option value="2">٢ — قروش</option>
             </select>
-          </label>
+          </div>
           <label>
             المنطقة الزمنية
             <input dir="ltr" value={timezone} onChange={(e) => setTimezone(e.target.value)} required />
@@ -350,10 +355,11 @@ export function SettingsView({
               />
               <small>بعد هذا العدد من النقاط تصبح البطاقة كاملة ويأخذ العميل مكافأة.</small>
             </label>
-            <label>
+            <div className="field">
               متى يحتسب الحجز نقاطه
               <select
                 className="select"
+                aria-label="متى يحتسب الحجز نقاطه"
                 value={loyalty.trigger}
                 onChange={(event) =>
                   setLoyalty({
@@ -366,11 +372,12 @@ export function SettingsView({
                 <option value="created">{loyaltyTriggerTitle('created')}</option>
               </select>
               <small>{loyaltyTriggerHelp(loyalty.trigger)}</small>
-            </label>
-            <label>
+            </div>
+            <div className="field">
               نوع المكافأة
               <select
                 className="select"
+                aria-label="نوع المكافأة"
                 value={loyalty.kind}
                 onChange={(event) =>
                   setLoyalty({
@@ -382,7 +389,7 @@ export function SettingsView({
                 <option value="percent">نسبة من الفاتورة</option>
                 <option value="fixed">مبلغ ثابت</option>
               </select>
-            </label>
+            </div>
             <label>
               نسبة الخصم (%)
               <input

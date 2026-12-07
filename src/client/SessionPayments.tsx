@@ -101,14 +101,19 @@ export function PaymentDialog({
               autoFocus
             />
           </label>
-          <label>
+          <div className="field">
             طريقة الدفع
-            <select className="select" value={method} onChange={(e) => setMethod(e.target.value)}>
+            <select
+              className="select"
+              aria-label="طريقة الدفع"
+              value={method}
+              onChange={(e) => setMethod(e.target.value)}
+            >
               {METHODS.map((option) => (
                 <option key={option.value} value={option.value}>{option.label}</option>
               ))}
             </select>
-          </label>
+          </div>
           <label className="wide">
             المرجع (اختياري)
             <input dir="ltr" value={reference} onChange={(e) => setReference(e.target.value)} maxLength={120} />
@@ -505,14 +510,19 @@ export function CloseDialog({
                 <small>حتى {fmt(balance)} — لا يمكن تحصيل أكثر من المتبقي.</small>
               </label>
             )}
-            <label>
+            <div className="field">
               الطريقة
-              <select className="select" value={method} onChange={(e) => setMethod(e.target.value)}>
+              <select
+                className="select"
+                aria-label="الطريقة"
+                value={method}
+                onChange={(e) => setMethod(e.target.value)}
+              >
                 {METHODS.map((option) => (
                   <option key={option.value} value={option.value}>{option.label}</option>
                 ))}
               </select>
-            </label>
+            </div>
             <label className="wide">
               المرجع (اختياري)
               <input dir="ltr" value={reference} onChange={(e) => setReference(e.target.value)} maxLength={120} />

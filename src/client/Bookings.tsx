@@ -174,10 +174,11 @@ function Form({
             hint="اكتب الاسم أو الهاتف لاختيار بطاقة العميل — تُحتسب نقاطها عند تنفيذ الحجز. الاسم وحده يكفي: تُصدر البطاقة تلقائيًا إن لم تكن موجودة."
             createFrom={{ name, phone }}
           />
-          <label>
+          <div className="field">
             الطاولة
             <select
               className="select"
+              aria-label="الطاولة"
               value={tableId}
               onChange={(e) => {
                 setTableId(e.target.value)
@@ -191,7 +192,7 @@ function Form({
                 </option>
               ))}
             </select>
-          </label>
+          </div>
           <label>
             التاريخ
             <input
@@ -237,10 +238,11 @@ function Form({
               required
             />
           </label>
-          <label>
+          <div className="field">
             مصدر الحجز
             <select
               className="select"
+              aria-label="مصدر الحجز"
               value={source}
               onChange={(e) => setSource(e.target.value as Booking['source'])}
             >
@@ -248,7 +250,7 @@ function Form({
                 <option key={value} value={value}>{label}</option>
               ))}
             </select>
-          </label>
+          </div>
           <label className="wide">
             ملاحظات
             <input

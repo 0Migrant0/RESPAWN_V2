@@ -177,10 +177,11 @@ function StartModal({
             <p className="muted tiny">لا أجهزة متاحة الآن — كل الأجهزة مشغولة أو في الصيانة.</p>
           ))}
         {!tableMode && (
-          <label className="start-duration">
+          <div className="start-duration">
             <span>موعد الانتهاء (اختياري)</span>
             <select
               className="select"
+              aria-label="موعد الانتهاء (اختياري)"
               value={plannedMinutes}
               onChange={(e) => setPlannedMinutes(e.target.value)}
             >
@@ -191,7 +192,7 @@ function StartModal({
               <option value="120">ساعتان</option>
               <option value="180">٣ ساعات</option>
             </select>
-          </label>
+          </div>
         )}
         <div className="start-duration">
           <span>اسم العميل</span>
