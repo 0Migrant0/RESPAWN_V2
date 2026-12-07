@@ -134,8 +134,7 @@ export function LoyaltyView({ canManage }: { canManage: boolean }) {
 
   return (
     <div className="stack-lg">
-            <section className="hero loyalty-hero">
-
+      <section className="hero loyalty-hero">
         <div>
           <p className="eyebrow">Loyalty</p>
           <h2>بطاقات الولاء</h2>
@@ -151,8 +150,7 @@ export function LoyaltyView({ canManage }: { canManage: boolean }) {
             {program.enabled ? 'البرنامج مفعّل' : 'البرنامج متوقف'}
           </span>
           <span className="pill">{board.counts.cards} بطاقة</span>
-                    <span className="pill">{board.counts.rewardsOutstanding} مكافأة جاهزة</span>
-
+          <span className="pill">{board.counts.rewardsOutstanding} مكافأة جاهزة</span>
         </div>
       </section>
 
@@ -175,19 +173,19 @@ export function LoyaltyView({ canManage }: { canManage: boolean }) {
             <h3>البحث والإصدار</h3>
             <p className="muted tiny">ابحث بالاسم أو الهاتف أو رمز البطاقة.</p>
           </div>
-                    <span className="pill">
-            {rtlJoin([`${program.stampGoal} نقطة`, rewardText], ' = ')}
-          </span>
-        </div>
-        <label>
-          بحث
-          <input
-            value={query}
-            placeholder="اسم العميل أو رقم الهاتف أو LY-XXXX-XXXX"
-            onChange={(event) => setQuery(event.target.value)}
-          />
-        </label>
-      </section>
+          <span className="pill">
+            {rtlJoin([`${program.stampGoal} نقطة`, rewardText], ' = ')}
+          </span>
+        </div>
+        <label>
+          بحث
+          <input
+            value={query}
+            placeholder="اسم العميل أو رقم الهاتف أو LY-XXXX-XXXX"
+            onChange={(event) => setQuery(event.target.value)}
+          />
+        </label>
+      </section>
 
 
       <div className="loyalty-grid">
