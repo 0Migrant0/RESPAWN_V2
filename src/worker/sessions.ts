@@ -1023,4 +1023,78 @@ export function registerStage2(app: Hono<AppContext>) {
     })
     return c.json({ table })
   })
+
+  // A session opened on the wrong device, table or name never happened: it is
+  // cancelled instead of closed, so nothing is billed, no points land and the
+  // devices go back on the floor. Any staff member can undo it — waiting for a
+  // manager would leave the mistake running and the device locked. Money that
+  // has already changed hands is the one thing that stops it: that visit is
+  // closed like any other, not erased.
+  app.post('/api/sessions/:id/cancel', async (c) => {
+    const staff = c.get('staff')
+    const id = c.req.param('id')
+    const session = await c.env.DB.prepare(
+      `SELECT ps.id, ps.status, ps.paid_minor,
+              (SELECT COUNT(*) FROM payments p
+                WHERE p.session_id = ps.id AND p.voided_at IS NULL) AS payments
+         FROM play_sessions ps WHERE ps.id = ?`,
+    )
+      .bind(id)
+      .first<{ id: string; status: string; paid_minor: number; payments: number }>()
+    if (!session) return fail(c, 404, 'session', 'Session not found.')
+    if (session.status !== 'open')
+      return fail(c, 409, 'closed', 'This session is already closed.')
+    if (Number(session.payments) > 0 || Number(session.paid_minor) > 0)
+      return fail(c, 409, 'paid', 'This session has a payment; close it instead.')
+
+    const body = await c.req.json().catch(() => null)
+    const reason =
+      typeof body?.reason === 'string' ? body.reason.trim().slice(0, 160) : ''
+    const now = nowIso()
+    try {
+      await c.env.DB.batch([
+        c.env.DB.prepare(
+          `UPDATE play_sessions
+              SET status = 'void', ended_at = ?, closed_by = ?, close_reason = 'void',
+                  billed_minutes = 0, time_amount_minor = 0, items_amount_minor = 0,
+                  discount_minor = 0, tax_minor = 0, total_minor = 0, paid_minor = 0,
+                  balance_minor = 0, updated_at = ?
+            WHERE id = ? AND status = 'open'`,
+        ).bind(now, staff.id, now, id),
+        c.env.DB.prepare(
+          `UPDATE session_devices SET released_at = ?
+            WHERE session_id = ? AND released_at IS NULL`,
+        ).bind(now, id),
+        c.env.DB.prepare(
+          `UPDATE orders SET status = 'void', voided_at = ?, void_reason = ?, updated_at = ?
+            WHERE session_id = ? AND status = 'open'`,
+        ).bind(now, reason || 'Session cancelled', now, id),
+        c.env.DB.prepare(
+          `UPDATE order_items
+              SET status = 'void', voided_by = ?, voided_at = ?, void_reason = ?,
+                  updated_at = ?
+            WHERE order_id IN (SELECT id FROM orders WHERE session_id = ?)
+              AND status = 'active'`,
+        ).bind(staff.id, now, reason || 'Session cancelled', now, id),
+        // A guest the desk seated by this session goes back to the waiting list.
+        c.env.DB.prepare(
+          `UPDATE queue_entries
+              SET status = 'waiting', session_id = NULL, seated_at = NULL, updated_at = ?
+            WHERE session_id = ? AND status = 'seated'`,
+        ).bind(now, id),
+      ])
+    } catch (error) {
+      console.error('session cancel failed', error)
+      return fail(c, 409, 'cancel', 'Could not cancel the session. Please retry.')
+    }
+    await audit(
+      c,
+      'session.cancel',
+      'play_sessions',
+      id,
+      { status: 'open' },
+      { status: 'void', reason: reason || null },
+    )
+    return c.json({ cancelled: true })
+  })
 }

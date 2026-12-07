@@ -230,6 +230,25 @@ export function SessionView({
     }
   }
 
+  // A session opened on the wrong device, table or name never happened, so it is
+  // cancelled rather than billed: nothing to pay, no points, devices freed.
+  async function cancelSession() {
+    if (!confirm('إلغاء الجلسة بلا محاسبة؟ تعود الأجهزة متاحة ولا تُحتسب نقاط.')) return
+    const reason = prompt('سبب الإلغاء (اختياري):') || ''
+    setBusy(true)
+    setError('')
+    try {
+      await api(`/api/sessions/${sessionId}/cancel`, {
+        method: 'POST',
+        body: JSON.stringify({ reason }),
+      })
+      onBack()
+    } catch (e) {
+      setError(errorText(e))
+      setBusy(false)
+    }
+  }
+
   async function voidItem(id: string, name: string) {
     if (!confirm(`إلغاء الصنف «${name}»؟`)) return
     const reason = prompt('سبب الإلغاء (اختياري):') || ''
@@ -266,7 +285,7 @@ export function SessionView({
         <div>
           <button className="quiet tiny-btn" onClick={onBack}>→ الصالة</button>
           <p className="eyebrow" style={{ marginTop: 12 }}>
-            {isOpen ? 'جلسة جارية' : 'جلسة مغلقة'}
+            {isOpen ? 'جلسة جارية' : session.status === 'void' ? 'جلسة ملغاة' : 'جلسة مغلقة'}
           </p>
           <h2>{session.tableName}</h2>
           <p className="muted tiny">
@@ -290,6 +309,13 @@ export function SessionView({
           {isOpen ? (
             <div className="head-actions">
               <button className="primary tiny-btn" onClick={() => setClosing(true)}>إغلاق الجلسة</button>
+              <button
+                className="quiet tiny-btn danger"
+                onClick={() => void cancelSession()}
+                disabled={busy}
+              >
+                إلغاء الجلسة
+              </button>
             </div>
           ) : (
             detail.receiptId && (
