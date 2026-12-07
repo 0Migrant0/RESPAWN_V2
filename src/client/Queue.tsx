@@ -99,6 +99,7 @@ function EntryForm({
           <CustomerCardField
             value={loyaltyCode}
             onChange={setLoyaltyCode}
+            createFrom={{ name, phone }}
             hint="تُختم البطاقة مرة واحدة عند إغلاق جلسة هذا الزبون."
           />
         )}

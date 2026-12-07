@@ -130,6 +130,7 @@ type OpenSession = {
   planned_end_at: string | null
   items_amount_minor: number
   staff_name: string
+  customer_name: string | null
   devices_count: number
 }
 
@@ -139,6 +140,7 @@ const openSessionView = (row: OpenSession, settings: SettingsRow, now: Date) => 
   itemsTotalMinor: row.items_amount_minor,
   devicesCount: Number(row.devices_count),
   staffName: row.staff_name,
+  customerName: row.customer_name ?? '',
   plannedEndAt: row.planned_end_at,
   attention: sessionAttention(
     settings,
@@ -181,7 +183,7 @@ export function registerStage1(app: Hono<AppContext>) {
     const [liveSessions, deviceSessions, bookingsByTable, bookingSummary] = await Promise.all([
       c.env.DB.prepare(
         `SELECT ps.id, ps.table_id, ps.started_at, ps.planned_end_at, ps.items_amount_minor,
-                s.full_name AS staff_name,
+                ps.customer_name, s.full_name AS staff_name,
                 (SELECT COUNT(*) FROM session_devices sd
                   WHERE sd.session_id = ps.id AND sd.released_at IS NULL) AS devices_count
            FROM play_sessions ps
@@ -190,7 +192,7 @@ export function registerStage1(app: Hono<AppContext>) {
       ).all<OpenSession>(),
       c.env.DB.prepare(
         `SELECT sd.device_id, ps.id, ps.table_id, ps.started_at, ps.planned_end_at,
-                ps.items_amount_minor, s.full_name AS staff_name,
+                ps.items_amount_minor, ps.customer_name, s.full_name AS staff_name,
                 (SELECT COUNT(*) FROM session_devices sd2
                   WHERE sd2.session_id = ps.id AND sd2.released_at IS NULL) AS devices_count
            FROM session_devices sd

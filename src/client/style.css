@@ -325,6 +325,7 @@ td[dir="ltr"], th[dir="ltr"] { text-align: end; }
 .attention-banner.overdue, .attention-banner.closing { border-color: rgba(255, 107, 107, 0.45); background: rgba(255, 107, 107, 0.1); color: #ffb4b4; }
 .start-duration { display: flex; flex-direction: row; align-items: center; gap: 10px; flex-wrap: wrap; margin: 0 0 14px; font-size: 12px; color: #c4d2e4; }
 .start-duration .select { flex: 0 1 210px; }
+.start-duration .input { flex: 1 1 220px; }
 .start-btn { width: 100%; }
 .table-tile.live { border-color: rgba(70, 214, 160, 0.35); background: radial-gradient(300px 140px at 100% 0%, rgba(70, 214, 160, 0.13), transparent 70%), var(--panel-2); }
 .table-tile.live::after { background: linear-gradient(var(--green), rgba(70, 214, 160, 0.15)); }

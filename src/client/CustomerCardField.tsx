@@ -35,6 +35,7 @@ export function CustomerCardField({
   const [loading, setLoading] = useState(false)
   const [creating, setCreating] = useState(false)
   const [createError, setCreateError] = useState('')
+  const [linked, setLinked] = useState('')
   const query = value.trim()
   // A typed name with no card behind it is a customer the programme does not
   // know yet. A card code or a phone number is not a name, so those never
@@ -76,7 +77,27 @@ export function CustomerCardField({
     if (!createFrom || createName.length < 2) return
     setCreating(true)
     setCreateError('')
+    setLinked('')
     try {
+      // The same name is the same customer at the desk: when the programme
+      // already knows this name, its card is used instead of a second one, so
+      // the stamps stay on one card and nobody retypes a code.
+      const known = await api<LoyaltyBoard>(`/api/loyalty?q=${encodeURIComponent(createName)}`)
+      const existing = known.customers.find(
+        (customer) =>
+          customer.status === 'active' &&
+          customer.name.trim().toLowerCase() === createName.trim().toLowerCase(),
+      )
+      if (existing) {
+        onChange(existing.cardCode)
+        onPick?.(existing)
+        setLinked(
+          `هذا الاسم مسجّل بالبطاقة ${existing.cardCode} — استُخدمت بدل إصدار بطاقة جديدة.`,
+        )
+        setMatches([])
+        setOpen(false)
+        return
+      }
       const result = await api<{ customer: LoyaltyCustomer }>('/api/loyalty/customers', {
         method: 'POST',
         body: JSON.stringify({ name: createName, phone: createFrom.phone ?? '' }),
@@ -163,6 +184,7 @@ export function CustomerCardField({
           {creating ? 'جارٍ إصدار البطاقة…' : `إصدار بطاقة ولاء باسم «${createName}»`}
         </button>
       )}
+      {linked && <small className="muted">{linked}</small>}
       {createError && <small className="error">{createError}</small>}
     </div>
   )

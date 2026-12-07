@@ -2366,6 +2366,16 @@ schemaMigrations.push({
     ]);
   }
 });
+schemaMigrations.push({
+  version: "0010",
+  apply: async (db) => {
+    const column = await db.prepare(`SELECT COUNT(*) AS n FROM pragma_table_info('play_sessions')
+          WHERE name = 'customer_name'`).first();
+    if (Number(column?.n ?? 0) > 0)
+      return;
+    await db.prepare("ALTER TABLE play_sessions ADD COLUMN customer_name TEXT").run();
+  }
+});
 var seedVersion = "0002";
 function defaultSettingsStatement(now) {
   return `INSERT OR IGNORE INTO settings
@@ -2846,6 +2856,16 @@ function newCardCode() {
   return `LY-${chars.slice(0, 4).join("")}-${chars.slice(4).join("")}`;
 }
 var normalizeCard = (value) => typeof value === "string" ? value.trim().toUpperCase() : "";
+async function customerByName(db, name) {
+  const trimmed = name.trim();
+  if (trimmed.length < 2)
+    return null;
+  const rows = await db.prepare(`SELECT * FROM loyalty_customers
+        WHERE status = 'active' AND LOWER(TRIM(name)) = LOWER(?)
+        LIMIT 2`).bind(trimmed).all();
+  const matches = rows.results ?? [];
+  return matches.length === 1 ? matches[0] : null;
+}
 var loadCustomerByCode = (db, code) => db.prepare("SELECT * FROM loyalty_customers WHERE UPPER(card_code) = ?").bind(normalizeCard(code)).first();
 function rewardDiscount(program, eligibleMinor) {
   const eligible = Math.max(0, Math.floor(eligibleMinor));
@@ -3852,6 +3872,7 @@ var openSessionView = (row, settings, now) => ({
   itemsTotalMinor: row.items_amount_minor,
   devicesCount: Number(row.devices_count),
   staffName: row.staff_name,
+  customerName: row.customer_name ?? "",
   plannedEndAt: row.planned_end_at,
   attention: sessionAttention(settings, { started_at: row.started_at, planned_end_at: row.planned_end_at }, now)
 });
@@ -3882,14 +3903,14 @@ function registerStage1(app) {
     const todayEnd = new Date(todayStart.getTime() + 86400000);
     const [liveSessions, deviceSessions, bookingsByTable, bookingSummary] = await Promise.all([
       c.env.DB.prepare(`SELECT ps.id, ps.table_id, ps.started_at, ps.planned_end_at, ps.items_amount_minor,
-                s.full_name AS staff_name,
+                ps.customer_name, s.full_name AS staff_name,
                 (SELECT COUNT(*) FROM session_devices sd
                   WHERE sd.session_id = ps.id AND sd.released_at IS NULL) AS devices_count
            FROM play_sessions ps
            JOIN staff s ON s.id = ps.opened_by
           WHERE ps.status = 'open'`).all(),
       c.env.DB.prepare(`SELECT sd.device_id, ps.id, ps.table_id, ps.started_at, ps.planned_end_at,
-                ps.items_amount_minor, s.full_name AS staff_name,
+                ps.items_amount_minor, ps.customer_name, s.full_name AS staff_name,
                 (SELECT COUNT(*) FROM session_devices sd2
                   WHERE sd2.session_id = ps.id AND sd2.released_at IS NULL) AS devices_count
            FROM session_devices sd
@@ -4977,6 +4998,9 @@ function registerStage2(app) {
     const deviceIds = Array.isArray(body?.deviceIds) ? [
       ...new Set(body.deviceIds.filter((id) => typeof id === "string"))
     ] : [];
+    const typedName = typeof body?.customerName === "string" ? body.customerName.trim() : "";
+    if (typedName.length > 80)
+      return fail(c, 400, "customer_name", "Keep the customer name under 80 characters.");
     let table = null;
     if (tableId) {
       table = await c.env.DB.prepare(`SELECT id, name FROM cafe_tables
@@ -5017,12 +5041,14 @@ function registerStage2(app) {
     const program = loyaltyProgram(settings);
     let bookingId = null;
     let loyaltyCustomerId = null;
+    let seatedName = "";
     if (tableId) {
-      const seated = await c.env.DB.prepare(`SELECT id, loyalty_customer_id FROM bookings
+      const seated = await c.env.DB.prepare(`SELECT id, customer_name, loyalty_customer_id FROM bookings
           WHERE table_id = ? AND status = 'seated'
           ORDER BY starts_at DESC LIMIT 1`).bind(tableId).first();
       if (seated) {
         bookingId = seated.id;
+        seatedName = seated.customer_name;
         loyaltyCustomerId = seated.loyalty_customer_id;
       }
     }
@@ -5048,12 +5074,19 @@ function registerStage2(app) {
       if (!loyaltyCode && program.enabled && queued.loyalty_customer_id)
         loyaltyCustomerId = queued.loyalty_customer_id;
     }
+    const customerName = queued?.name || seatedName || typedName || null;
+    if (!loyaltyCode && program.enabled && !loyaltyCustomerId && customerName) {
+      const known = await customerByName(c.env.DB, customerName);
+      if (known)
+        loyaltyCustomerId = known.id;
+    }
     const plannedEndAt = plannedMinutes ? new Date(new Date(now).getTime() + plannedMinutes * 60000).toISOString() : null;
     const statements = [
       c.env.DB.prepare(`INSERT INTO play_sessions
            (id, booking_id, table_id, status, started_at, planned_end_at,
-            table_rate_minor, loyalty_customer_id, opened_by, created_at, updated_at)
-         VALUES (?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?)`).bind(sessionId, bookingId, tableId, now, plannedEndAt, 0, loyaltyCustomerId, staff.id, now, now),
+            table_rate_minor, loyalty_customer_id, customer_name, opened_by,
+            created_at, updated_at)
+         VALUES (?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?)`).bind(sessionId, bookingId, tableId, now, plannedEndAt, 0, loyaltyCustomerId, customerName, staff.id, now, now),
       await legacyInsert(c.env.DB, "orders", ["id", "session_id", "table_id", "kind", "status", "created_by", "created_at", "updated_at"], [orderId, sessionId, tableId, "session", "open", staff.id, now, now], {
         table_label: table?.name ?? "",
         staff_id: staff.id,
@@ -5081,6 +5114,7 @@ function registerStage2(app) {
     await audit(c, "session.start", "play_sessions", sessionId, null, {
       tableId,
       bookingId,
+      customerName,
       deviceIds,
       loyalty: loyaltyCustomerId ? { customerId: loyaltyCustomerId, cardCode: loyaltyCode || null } : null,
       queue: queued ? { id: queued.id, name: queued.name } : null
@@ -5164,6 +5198,7 @@ function registerStage2(app) {
         id: row.id,
         tableId: row.table_id,
         tableName: row.table_name ?? row.device_names ?? "جلسة",
+        customerName: row.customer_name ?? "",
         status: row.status,
         startedAt: row.started_at,
         tableRateMinor: Number(row.table_rate_minor ?? 0),

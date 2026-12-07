@@ -6,6 +6,7 @@ import { applySessionCouponToQuote } from './coupons'
 import { requireApproval } from './approval'
 import { sessionAttention } from './sessionAttention'
 import {
+  customerByName,
   loadCustomerByCode,
   loyaltyProgram,
   normalizeCard,
@@ -34,6 +35,7 @@ type SessionRow = {
   loyalty_customer_id: string | null
   loyalty_card_code: string | null
   loyalty_customer_name: string | null
+  customer_name: string | null
 }
 
 async function recompute(db: D1Database, sessionId: string, orderId: string) {
@@ -116,6 +118,13 @@ export function registerStage2(app: Hono<AppContext>) {
         ]
       : []
 
+    // The door may type the customer's name for a walk-in; it is stored on the
+    // session and is how an existing loyalty card is found by name.
+    const typedName =
+      typeof body?.customerName === 'string' ? body.customerName.trim() : ''
+    if (typedName.length > 80)
+      return fail(c, 400, 'customer_name', 'Keep the customer name under 80 characters.')
+
     let table: { id: string; name: string } | null = null
     if (tableId) {
       table = await c.env.DB.prepare(
@@ -184,16 +193,18 @@ export function registerStage2(app: Hono<AppContext>) {
     const program = loyaltyProgram(settings)
     let bookingId: string | null = null
     let loyaltyCustomerId: string | null = null
+    let seatedName = ''
     if (tableId) {
       const seated = await c.env.DB.prepare(
-        `SELECT id, loyalty_customer_id FROM bookings
+        `SELECT id, customer_name, loyalty_customer_id FROM bookings
           WHERE table_id = ? AND status = 'seated'
           ORDER BY starts_at DESC LIMIT 1`,
       )
         .bind(tableId)
-        .first<{ id: string; loyalty_customer_id: string | null }>()
+        .first<{ id: string; customer_name: string; loyalty_customer_id: string | null }>()
       if (seated) {
         bookingId = seated.id
+        seatedName = seated.customer_name
         loyaltyCustomerId = seated.loyalty_customer_id
       }
     }
@@ -235,6 +246,16 @@ export function registerStage2(app: Hono<AppContext>) {
       if (!loyaltyCode && program.enabled && queued.loyalty_customer_id)
         loyaltyCustomerId = queued.loyalty_customer_id
     }
+    // Whose visit this is: the waiting-list customer being seated, the booking
+    // the table session belongs to, or the name typed at the door.
+    const customerName = queued?.name || seatedName || typedName || null
+    // A returning customer is recognised by name at the door. When nothing named
+    // a card and exactly one active card carries that name, the visit rides it:
+    // no retyping a code, and no second card for the same person.
+    if (!loyaltyCode && program.enabled && !loyaltyCustomerId && customerName) {
+      const known = await customerByName(c.env.DB, customerName)
+      if (known) loyaltyCustomerId = known.id
+    }
     const plannedEndAt = plannedMinutes
       ? new Date(new Date(now).getTime() + plannedMinutes * 60_000).toISOString()
       : null
@@ -242,8 +263,9 @@ export function registerStage2(app: Hono<AppContext>) {
       c.env.DB.prepare(
         `INSERT INTO play_sessions
            (id, booking_id, table_id, status, started_at, planned_end_at,
-            table_rate_minor, loyalty_customer_id, opened_by, created_at, updated_at)
-         VALUES (?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?)`,
+            table_rate_minor, loyalty_customer_id, customer_name, opened_by,
+            created_at, updated_at)
+         VALUES (?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).bind(
         sessionId,
         bookingId,
@@ -253,6 +275,7 @@ export function registerStage2(app: Hono<AppContext>) {
         // A table stores order items only; time is billed per device.
         0,
         loyaltyCustomerId,
+        customerName,
         staff.id,
         now,
         now,
@@ -304,6 +327,7 @@ export function registerStage2(app: Hono<AppContext>) {
     await audit(c, 'session.start', 'play_sessions', sessionId, null, {
       tableId,
       bookingId,
+      customerName,
       deviceIds,
       loyalty: loyaltyCustomerId
         ? { customerId: loyaltyCustomerId, cardCode: loyaltyCode || null }
@@ -472,6 +496,7 @@ export function registerStage2(app: Hono<AppContext>) {
         id: row.id,
         tableId: row.table_id,
         tableName: row.table_name ?? row.device_names ?? 'جلسة',
+        customerName: row.customer_name ?? '',
         status: row.status,
         startedAt: row.started_at,
         tableRateMinor: Number(row.table_rate_minor ?? 0),

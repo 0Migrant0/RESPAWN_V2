@@ -75,6 +75,30 @@ export function newCardCode(): string {
 export const normalizeCard = (value: unknown): string =>
   typeof value === 'string' ? value.trim().toUpperCase() : ''
 
+/**
+ * The one card that carries this exact name. The door retypes names rather than
+ * card codes, so a returning customer is recognised by name. Two customers
+ * sharing a name are deliberately ambiguous: nothing is linked, and the desk
+ * picks the card itself.
+ */
+export async function customerByName(
+  db: D1Database,
+  name: string,
+): Promise<LoyaltyCustomerRow | null> {
+  const trimmed = name.trim()
+  if (trimmed.length < 2) return null
+  const rows = await db
+    .prepare(
+      `SELECT * FROM loyalty_customers
+        WHERE status = 'active' AND LOWER(TRIM(name)) = LOWER(?)
+        LIMIT 2`,
+    )
+    .bind(trimmed)
+    .all<LoyaltyCustomerRow>()
+  const matches = rows.results ?? []
+  return matches.length === 1 ? matches[0]! : null
+}
+
 export const loadCustomerByCode = (db: D1Database, code: string) =>
   db
     .prepare('SELECT * FROM loyalty_customers WHERE UPPER(card_code) = ?')

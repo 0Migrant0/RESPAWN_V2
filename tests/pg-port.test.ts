@@ -585,4 +585,86 @@ describe('portal on Postgres', () => {
     const gone = await call(`/api/queue/${firstEntry.id}`, { method: 'DELETE', token })
     expect(gone.status).toBe(404)
   }, 120_000)
+
+  test('a walk-in is named at the door and rides the card of that name', async () => {
+    const token = await ownerToken()
+
+    const program = {
+      enabled: true,
+      stampGoal: 8,
+      stampTrigger: 'honored',
+      rewardKind: 'percent',
+      rewardBp: 1000,
+      rewardMinor: 0,
+    }
+    const enabled = await call('/api/loyalty/settings', {
+      method: 'PATCH',
+      token,
+      body: JSON.stringify(program),
+    })
+    expect(enabled.status).toBe(200)
+
+    const card = await call('/api/loyalty/customers', {
+      method: 'POST',
+      token,
+      body: JSON.stringify({ name: 'ليلى الحسن', phone: '0999333444' }),
+    })
+    expect(card.status).toBe(201)
+    const cardCode = ((await card.json()) as { customer: { cardCode: string } }).customer
+      .cardCode
+
+    const catalog = await call('/api/admin/catalog', { token })
+    const setup = (await catalog.json()) as { types: { id: string }[] }
+    const makeDevice = async (label: string) => {
+      const created = await call('/api/admin/devices', {
+        method: 'POST',
+        token,
+        body: JSON.stringify({ typeId: setup.types[0]!.id, label }),
+      })
+      expect(created.status).toBe(201)
+      return ((await created.json()) as { device: { id: string } }).device.id
+    }
+
+    // No card code is typed: the name the door wrote finds the card by itself.
+    const started = await call('/api/sessions', {
+      method: 'POST',
+      token,
+      body: JSON.stringify({
+        deviceIds: [await makeDevice('جهاز الاسم')],
+        customerName: 'ليلى الحسن',
+      }),
+    })
+    expect(started.status).toBe(201)
+    const sessionId = ((await started.json()) as { session: { id: string } }).session.id
+    const named = (await (await call(`/api/sessions/${sessionId}`, { token })).json()) as {
+      session: { customerName: string }
+      loyaltyCard: { cardCode: string } | null
+    }
+    expect(named.session.customerName).toBe('ليلى الحسن')
+    expect(named.loyaltyCard?.cardCode).toBe(cardCode)
+
+    // A name nobody holds is kept on the session and borrows no card.
+    const stranger = await call('/api/sessions', {
+      method: 'POST',
+      token,
+      body: JSON.stringify({
+        deviceIds: [await makeDevice('جهاز الاسم الثاني')],
+        customerName: 'زبون بلا بطاقة',
+      }),
+    })
+    expect(stranger.status).toBe(201)
+    const strangerId = ((await stranger.json()) as { session: { id: string } }).session.id
+    const strangerDetail = (await (
+      await call(`/api/sessions/${strangerId}`, { token })
+    ).json()) as { session: { customerName: string }; loyaltyCard: unknown }
+    expect(strangerDetail.session.customerName).toBe('زبون بلا بطاقة')
+    expect(strangerDetail.loyaltyCard).toBeNull()
+
+    const disabled = await call('/api/loyalty/settings', {
+      method: 'PATCH',
+      token,
+      body: JSON.stringify({ ...program, enabled: false }),
+    })
+    expect(disabled.status).toBe(200)
+  }, 120_000)
 })

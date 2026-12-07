@@ -217,6 +217,7 @@ export function SessionView({
           </p>
           <h2>{session.tableName}</h2>
           <p className="muted tiny">
+            {session.customerName && <>العميل {session.customerName} · </>}
             بدأت {formatDateTime(session.startedAt)} · {session.openedBy}
             {session.plannedEndAt && ` · الموعد ${formatDateTime(session.plannedEndAt)}`}
             {session.endedAt && ` · أغلقت ${formatDateTime(session.endedAt)}`}

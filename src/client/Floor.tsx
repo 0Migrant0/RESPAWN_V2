@@ -81,6 +81,7 @@ function StartModal({
   const [loyaltyEnabled, setLoyaltyEnabled] = useState(false)
   const [queue, setQueue] = useState<QueueBoard['entries']>([])
   const [queueId, setQueueId] = useState('')
+  const [customerName, setCustomerName] = useState('')
   // A table session is for order items alone; devices always start their own sessions.
   const canStart = tableMode || selected.length > 0
 
@@ -120,6 +121,7 @@ function StartModal({
                 deviceIds: selected,
                 plannedMinutes: plannedMinutes ? Number(plannedMinutes) : null,
               }),
+          ...(customerName.trim() ? { customerName: customerName.trim() } : {}),
           ...(loyaltyCode.trim() ? { loyaltyCode: loyaltyCode.trim() } : {}),
           ...(queueId ? { queueId } : {}),
         }),
@@ -190,6 +192,16 @@ function StartModal({
             </select>
           </label>
         )}
+        <label className="start-duration">
+          <span>اسم العميل</span>
+          <input
+            className="input"
+            value={customerName}
+            maxLength={80}
+            onChange={(event) => setCustomerName(event.target.value)}
+            placeholder="اسم الزبون — حتى إن لم يكن في الدور"
+          />
+        </label>
         {queue.length > 0 && (
           <label className="start-duration">
             <span>من قائمة الانتظار (اختياري)</span>
@@ -200,6 +212,9 @@ function StartModal({
                 const previous = queue.find((entry) => entry.id === queueId)
                 const picked = queue.find((entry) => entry.id === event.target.value)
                 setQueueId(event.target.value)
+                // The name follows the pick: a queued customer arrives with the
+                // one the door wrote down, and «زبون جديد» starts blank.
+                setCustomerName(picked ? picked.name : '')
                 // A card typed by hand is left alone; one carried over from the
                 // previous pick is cleared before the new pick's card lands.
                 if (previous?.loyaltyCard?.cardCode && loyaltyCode === previous.loyaltyCard.cardCode)
@@ -222,6 +237,7 @@ function StartModal({
           <CustomerCardField
             value={loyaltyCode}
             onChange={setLoyaltyCode}
+            createFrom={{ name: customerName }}
             hint="تُختم البطاقة مرة واحدة عند إغلاق الجلسة."
           />
         )}
@@ -280,6 +296,7 @@ function DeviceCard({
           <span className="clock small" dir="ltr">{elapsed(live.startedAt, now)}</span>
           {live.attention && <span className="attention-text">{ATTENTION_AR[live.attention]}</span>}
           <span className="muted tiny">
+            {live.customerName && <>{live.customerName} · </>}
             {live.staffName} · {live.devicesCount} أجهزة
           </span>
           <span className="live-total" dir="ltr">
@@ -360,7 +377,10 @@ function TableCard({
           {table.session.attention && (
             <span className="attention-text">{ATTENTION_AR[table.session.attention]}</span>
           )}
-          <span className="muted tiny">{table.session.staffName}</span>
+          <span className="muted tiny">
+            {table.session.customerName && <>{table.session.customerName} · </>}
+            {table.session.staffName}
+          </span>
           <span className="live-total" dir="ltr">
             {money(table.session.itemsTotalMinor, symbol, decimals)}
           </span>

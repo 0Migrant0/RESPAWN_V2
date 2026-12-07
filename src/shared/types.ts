@@ -97,6 +97,8 @@ export type OpenSessionSummary = {
   itemsTotalMinor: number
   devicesCount: number
   staffName: string
+  /** The customer's name, when the desk typed one or the queue carried it. */
+  customerName: string
   plannedEndAt: string | null
   attention: SessionAttention | null
 }
@@ -343,6 +345,7 @@ export type SessionDetail = {
     id: string
     tableId: string | null
     tableName: string
+    customerName: string
     status: 'open' | 'closed' | 'void'
     startedAt: string
     tableRateMinor: number

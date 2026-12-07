@@ -969,6 +969,23 @@ schemaMigrations.push({
   },
 })
 
+// A session now says whose visit it is: the name typed at the door, or the
+// waiting-list customer it seats. Nullable, because the desk may start a
+// session without a name, and additive, so old sessions keep working.
+schemaMigrations.push({
+  version: '0010',
+  apply: async (db) => {
+    const column = await db
+      .prepare(
+        `SELECT COUNT(*) AS n FROM pragma_table_info('play_sessions')
+          WHERE name = 'customer_name'`,
+      )
+      .first<{ n: number }>()
+    if (Number(column?.n ?? 0) > 0) return
+    await db.prepare('ALTER TABLE play_sessions ADD COLUMN customer_name TEXT').run()
+  },
+})
+
 export const seedVersion = '0002'
 
 /** The default settings row; OR IGNORE keeps whatever an owner has saved. */
