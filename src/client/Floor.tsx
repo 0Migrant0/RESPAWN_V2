@@ -244,8 +244,7 @@ function StartModal({
           <CustomerCardField
             value={loyaltyCode}
             onChange={setLoyaltyCode}
-            createFrom={{ name: customerName }}
-            hint="تُحتسب نقاط البطاقة مرة واحدة عند إغلاق الجلسة، والاسم وحده يكفي لإصدارها تلقائيًا."
+            hint="اربط بطاقة موجودة فقط. بطاقة العميل تُصدر تلقائيًا من اسمه عند إغلاق الجلسة، والبطاقة المخصّصة تُصدر من صفحة الولاء."
           />
         )}
         {error && <p role="alert" className="error">{error}</p>}
