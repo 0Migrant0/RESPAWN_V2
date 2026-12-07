@@ -41,8 +41,6 @@ export function SessionView({
   const [closing, setClosing] = useState(false)
   const [deviceToAdd, setDeviceToAdd] = useState('')
   const [tableToMove, setTableToMove] = useState('')
-  const [couponCode, setCouponCode] = useState('')
-  const [couponBusy, setCouponBusy] = useState(false)
   const [editingCustomer, setEditingCustomer] = useState(false)
   const [nameDraft, setNameDraft] = useState('')
   const [cardDraft, setCardDraft] = useState('')
@@ -137,42 +135,6 @@ export function SessionView({
         body: JSON.stringify({ tableId: tableToMove }),
       })
       setTableToMove('')
-      await load()
-    } catch (e) {
-      setError(errorText(e))
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  // The same route and validation the close dialog uses, so a code refused
-  // there is refused here for the same reason.
-  async function applyCoupon(event: React.FormEvent) {
-    event.preventDefault()
-    const code = couponCode.trim()
-    if (!code) return
-    setCouponBusy(true)
-    setError('')
-    try {
-      await api(`/api/sessions/${sessionId}/coupon`, {
-        method: 'POST',
-        body: JSON.stringify({ code }),
-      })
-      setCouponCode('')
-      await load()
-    } catch (e) {
-      setError(errorText(e))
-    } finally {
-      setCouponBusy(false)
-    }
-  }
-
-  async function removeCoupon() {
-    if (!confirm(`إزالة كوبون «${detail?.coupon?.code ?? ''}» من الجلسة؟`)) return
-    setBusy(true)
-    setError('')
-    try {
-      await api(`/api/sessions/${sessionId}/coupon`, { method: 'DELETE' })
       await load()
     } catch (e) {
       setError(errorText(e))
@@ -333,50 +295,6 @@ export function SessionView({
         <p className={`attention-banner ${session.attention}`} role="alert">
           <strong>تنبيه:</strong> {ATTENTION_AR[session.attention]}
         </p>
-      )}
-
-      {/* Coupons live here as well as at checkout, so the desk can apply a code
-          mid-visit, see what is coming off and take it back. */}
-      {isOpen && (
-        <section className="card coupon-session">
-          <div className="section-head">
-            <div>
-              <h3>كوبون الجلسة</h3>
-              <p className="muted tiny">
-                يُعاد حساب الخصم مع وقت اللعب، وهو الخصم نفسه الذي يُحصَّل عند إغلاق الجلسة.
-              </p>
-            </div>
-            {detail.coupon && <span className="pill on">مطبّق</span>}
-          </div>
-          {detail.coupon ? (
-            <div className="coupon-applied">
-              <span className="coupon-code" dir="ltr">{detail.coupon.code}</span>
-              <span className="muted tiny">الخصم {fmt(detail.coupon.amountMinor)}</span>
-              <button
-                className="quiet tiny-btn danger"
-                disabled={busy}
-                onClick={() => void removeCoupon()}
-              >
-                إزالة الكوبون
-              </button>
-            </div>
-          ) : (
-            <form className="coupon-entry" onSubmit={(event) => void applyCoupon(event)}>
-              <input
-                className="input"
-                dir="ltr"
-                placeholder="RESPAWN10"
-                maxLength={24}
-                value={couponCode}
-                aria-label="رمز الكوبون"
-                onChange={(e) => setCouponCode(e.target.value.toUpperCase())}
-              />
-              <button className="primary tiny-btn" disabled={couponBusy || !couponCode.trim()}>
-                {couponBusy ? 'جارٍ التطبيق…' : 'تطبيق الكوبون'}
-              </button>
-            </form>
-          )}
-        </section>
       )}
 
       <div className="session-grid">
@@ -547,7 +465,7 @@ export function SessionView({
                     value={cardDraft}
                     onChange={setCardDraft}
                     label="بطاقة الولاء"
-                    hint="اختر صاحب البطاقة أو اكتب رمزها، أو امسح الحقل لفصل البطاقة عن الجلسة."
+                    hint="اختر صاحب البطاقة أو اكتب رمزها. فصل البطاقة متاح للمشرف أو المالك."
                   />
                   <div className="head-actions">
                     <button className="primary tiny-btn" disabled={busy}>حفظ</button>
@@ -589,7 +507,7 @@ export function SessionView({
                     >
                       تعديل الاسم أو البطاقة
                     </button>
-                    {detail.loyaltyCard && (
+                    {detail.loyaltyCard && detail.canManage && (
                       <button
                         className="quiet tiny-btn danger"
                         disabled={busy}

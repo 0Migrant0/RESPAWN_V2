@@ -141,6 +141,10 @@ export function registerStage2(app: Hono<AppContext>) {
     const codeGiven = typeof body.loyaltyCode === 'string'
     const typedCode = normalizeCard(body.loyaltyCode)
     const detach = body.detachCard === true
+    // Taking a card off the visit is a manager's call: the desk may correct the
+    // name or attach the right card, but undoing the link is not theirs.
+    if ((detach || (codeGiven && !typedCode)) && !canManage(c.get('staff')))
+      return fail(c, 403, 'role', 'Only an admin or the owner can detach the loyalty card.')
 
     let customerId: string | null = session.loyalty_customer_id
     let change: 'kept' | 'attached' | 'detached' | 'replaced' = 'kept'
@@ -708,6 +712,7 @@ export function registerStage2(app: Hono<AppContext>) {
       receiptId: receiptRow?.id ?? null,
       canVoid: canManage(c.get('staff')),
       canAddCustom: canManage(c.get('staff')),
+      canManage: canManage(c.get('staff')),
       availableDevices:
         row.status === 'open'
           ? (availableDevices.results ?? []).map((device) => ({

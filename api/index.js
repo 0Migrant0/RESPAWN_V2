@@ -5117,6 +5117,8 @@ function registerStage2(app) {
     const codeGiven = typeof body.loyaltyCode === "string";
     const typedCode = normalizeCard(body.loyaltyCode);
     const detach = body.detachCard === true;
+    if ((detach || codeGiven && !typedCode) && !canManage(c.get("staff")))
+      return fail(c, 403, "role", "Only an admin or the owner can detach the loyalty card.");
     let customerId = session.loyalty_customer_id;
     let change = "kept";
     if (detach) {
@@ -5450,6 +5452,7 @@ function registerStage2(app) {
       receiptId: receiptRow?.id ?? null,
       canVoid: canManage(c.get("staff")),
       canAddCustom: canManage(c.get("staff")),
+      canManage: canManage(c.get("staff")),
       availableDevices: row.status === "open" ? (availableDevices.results ?? []).map((device) => ({
         id: device.id,
         label: device.label,

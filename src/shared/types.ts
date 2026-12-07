@@ -382,6 +382,8 @@ export type SessionDetail = {
   currency: { symbol: string; decimals: number }
   canVoid: boolean
   canAddCustom: boolean
+  /** An admin or the owner: may detach the card, void items and add custom ones. */
+  canManage: boolean
   availableDevices: { id: string; label: string; typeCode: string; hourlyRateMinor: number }[]
   tables: { id: string; name: string }[]
 }
