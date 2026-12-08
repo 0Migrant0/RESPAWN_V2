@@ -559,6 +559,16 @@ export function registerStage1(app: Hono<AppContext>) {
     const id = c.req.param('id')
     const before = (await listDevices(c.env.DB)).map(deviceView).find((d) => d.id === id)
     if (!before) return fail(c, 404, 'device', 'Device not found.')
+    // A removed device is a real delete, so the undo in the audit page has to
+    // rebuild it: the entry keeps the whole row and the table it was mounted on.
+    const removedRow = await c.env.DB.prepare('SELECT * FROM devices WHERE id = ?')
+      .bind(id)
+      .first<Record<string, unknown>>()
+    const tableLink = await c.env.DB.prepare(
+      'SELECT table_id FROM cafe_table_devices WHERE device_id = ?',
+    )
+      .bind(id)
+      .first<{ table_id: string }>()
     const used = await c.env.DB.prepare(
       `SELECT
          (SELECT COUNT(*) FROM session_devices WHERE device_id = ?) +
@@ -580,7 +590,14 @@ export function registerStage1(app: Hono<AppContext>) {
       c.env.DB.prepare('DELETE FROM cafe_table_devices WHERE device_id = ?').bind(id),
       c.env.DB.prepare('DELETE FROM devices WHERE id = ?').bind(id),
     ])
-    await audit(c, 'device.remove', 'devices', id, before, null)
+    await audit(
+      c,
+      'device.remove',
+      'devices',
+      id,
+      { device: removedRow ?? before, tableId: tableLink?.table_id ?? null },
+      null,
+    )
     return c.json({ removed: true })
   })
 

@@ -2419,6 +2419,20 @@ schemaMigrations.push({
     ]));
   }
 });
+schemaMigrations.push({
+  version: "0013",
+  apply: async (db) => {
+    const columns = await db.prepare(`SELECT name FROM pragma_table_info('audit_log')`).all();
+    const present = new Set((columns.results ?? []).map((row) => row.name));
+    const additions = [
+      ["undone_at", "TEXT"],
+      ["undone_by", "TEXT"]
+    ];
+    for (const [name, type] of additions)
+      if (!present.has(name))
+        await db.prepare(`ALTER TABLE audit_log ADD COLUMN ${name} ${type}`).run();
+  }
+});
 var seedVersion = "0002";
 function defaultSettingsStatement(now) {
   return `INSERT OR IGNORE INTO settings
@@ -4284,6 +4298,8 @@ function registerStage1(app) {
     const before = (await listDevices(c.env.DB)).map(deviceView).find((d) => d.id === id);
     if (!before)
       return fail(c, 404, "device", "Device not found.");
+    const removedRow = await c.env.DB.prepare("SELECT * FROM devices WHERE id = ?").bind(id).first();
+    const tableLink = await c.env.DB.prepare("SELECT table_id FROM cafe_table_devices WHERE device_id = ?").bind(id).first();
     const used = await c.env.DB.prepare(`SELECT
          (SELECT COUNT(*) FROM session_devices WHERE device_id = ?) +
          (SELECT COUNT(*) FROM booking_devices WHERE device_id = ?) AS n`).bind(id, id).first();
@@ -4297,7 +4313,7 @@ function registerStage1(app) {
       c.env.DB.prepare("DELETE FROM cafe_table_devices WHERE device_id = ?").bind(id),
       c.env.DB.prepare("DELETE FROM devices WHERE id = ?").bind(id)
     ]);
-    await audit(c, "device.remove", "devices", id, before, null);
+    await audit(c, "device.remove", "devices", id, { device: removedRow ?? before, tableId: tableLink?.table_id ?? null }, null);
     return c.json({ removed: true });
   });
   app.post("/api/admin/tables", async (c) => {
@@ -5335,8 +5351,12 @@ function registerStage2(app) {
           ORDER BY sd.added_at`).bind(id).all(),
       c.env.DB.prepare(`SELECT p.id, p.name, p.price_minor, c.name AS category
            FROM products p JOIN product_categories c ON c.id = p.category_id
+           LEFT JOIN (SELECT product_id, SUM(qty) AS qty
+                        FROM order_items
+                       WHERE product_id IS NOT NULL AND status = 'active'
+                       GROUP BY product_id) sold ON sold.product_id = p.id
           WHERE p.available = 1 AND p.deleted_at IS NULL
-          ORDER BY c.sort_order, p.sort_order, p.name`).all(),
+          ORDER BY COALESCE(sold.qty, 0) DESC, c.sort_order, p.sort_order, p.name COLLATE NOCASE`).all(),
       getSettings(c.env.DB),
       c.env.DB.prepare(`SELECT d.id, d.label, t.code AS type_code, t.hourly_rate_minor
            FROM devices d
@@ -6132,6 +6152,90 @@ function registerStage3(app) {
   });
 }
 
+// src/worker/bookingDelete.ts
+function insertRow(db, table, row) {
+  const columns = Object.keys(row);
+  return db.prepare(`INSERT INTO ${table} (${columns.map((name) => `"${name}"`).join(", ")})
+       VALUES (${columns.map(() => "?").join(", ")})`).bind(...columns.map((name) => row[name] ?? null));
+}
+function bookingRestoreStatements(db, snapshot) {
+  const statements = [];
+  if (!snapshot?.booking?.id)
+    return statements;
+  statements.push(insertRow(db, "bookings", snapshot.booking));
+  for (const device of snapshot.devices ?? [])
+    statements.push(db.prepare(`INSERT INTO booking_devices (booking_id, device_id, hourly_rate_minor)
+           VALUES (?, ?, ?)`).bind(snapshot.booking.id, device.device_id, Number(device.hourly_rate_minor ?? 0)));
+  for (const payment of snapshot.payments ?? [])
+    statements.push(insertRow(db, "payments", payment));
+  const loyalty = snapshot.loyalty;
+  if (loyalty?.ledger)
+    statements.push(insertRow(db, "loyalty_ledger", loyalty.ledger));
+  if (loyalty?.card)
+    statements.push(db.prepare(`UPDATE loyalty_customers SET stamps = ?, lifetime_stamps = ?, updated_at = ?
+            WHERE id = ?`).bind(Number(loyalty.card.stamps ?? 0), Number(loyalty.card.lifetime_stamps ?? 0), nowIso(), loyalty.card.id));
+  return statements;
+}
+function registerBookingDelete(app) {
+  app.delete("/api/bookings/:id", async (c) => {
+    if (c.get("staff").role !== "superadmin")
+      return fail(c, 403, "role", "Only the owner can delete a booking.");
+    const id = c.req.param("id");
+    const booking = await c.env.DB.prepare("SELECT * FROM bookings WHERE id = ?").bind(id).first();
+    if (!booking)
+      return fail(c, 404, "booking", "Booking not found.");
+    const live = await c.env.DB.prepare(`SELECT id FROM play_sessions WHERE booking_id = ? AND status = 'open'`).bind(id).first();
+    if (live)
+      return fail(c, 409, "booking_live", "This booking has an open session; close it first.");
+    const body = await c.req.json().catch(() => null);
+    const reason = typeof body?.reason === "string" && body.reason.trim() ? body.reason.trim().slice(0, 200) : null;
+    const devices = await c.env.DB.prepare("SELECT device_id, hourly_rate_minor FROM booking_devices WHERE booking_id = ?").bind(id).all();
+    const payments = await c.env.DB.prepare("SELECT * FROM payments WHERE booking_id = ?").bind(id).all();
+    const ledger = await c.env.DB.prepare(`SELECT * FROM loyalty_ledger WHERE booking_id = ? AND kind = 'stamp'`).bind(id).first();
+    const card = ledger ? await c.env.DB.prepare("SELECT id, stamps, lifetime_stamps FROM loyalty_customers WHERE id = ?").bind(ledger.customer_id).first() : null;
+    const settings = await getSettings(c.env.DB);
+    const bookedMinutes = Math.max(0, Math.round((Date.parse(String(booking.ends_at)) - Date.parse(String(booking.starts_at))) / 60000));
+    const earned = ledger && settings ? planPoints(loyaltyProgram(settings), bookedMinutes, 0, 0).pointsAwarded : 0;
+    const snapshot = {
+      reason,
+      booking,
+      devices: devices.results ?? [],
+      payments: payments.results ?? [],
+      loyalty: ledger ? {
+        ledger,
+        card: card ? {
+          id: card.id,
+          stamps: Number(card.stamps ?? 0),
+          lifetime_stamps: Number(card.lifetime_stamps ?? 0)
+        } : null
+      } : null
+    };
+    const now = nowIso();
+    const statements = [
+      c.env.DB.prepare("DELETE FROM booking_devices WHERE booking_id = ?").bind(id),
+      c.env.DB.prepare("DELETE FROM payments WHERE booking_id = ?").bind(id),
+      c.env.DB.prepare("UPDATE play_sessions SET booking_id = NULL WHERE booking_id = ?").bind(id)
+    ];
+    if (ledger) {
+      statements.push(c.env.DB.prepare("DELETE FROM loyalty_ledger WHERE id = ?").bind(ledger.id));
+      if (card && earned > 0)
+        statements.push(c.env.DB.prepare(`UPDATE loyalty_customers
+                SET stamps = MAX(0, stamps - ?), lifetime_stamps = MAX(0, lifetime_stamps - ?),
+                    updated_at = ?
+              WHERE id = ?`).bind(earned, earned, now, card.id));
+    }
+    statements.push(c.env.DB.prepare("DELETE FROM bookings WHERE id = ?").bind(id));
+    try {
+      await c.env.DB.batch(statements);
+    } catch (error) {
+      console.error("booking delete failed", error);
+      return fail(c, 409, "booking", "Could not delete the booking. Please retry.");
+    }
+    await audit(c, "booking.delete", "bookings", id, snapshot, null);
+    return c.json({ removed: true, code: booking.code });
+  });
+}
+
 // src/worker/queue.ts
 var baseSelect2 = `
   SELECT q.id, q.name, q.phone, q.party_size, q.notes, q.status, q.session_id,
@@ -6754,8 +6858,12 @@ async function board(db, staff, settings) {
     db.prepare(`SELECT p.id, p.name, p.price_minor, p.category_id, c.name AS category
            FROM products p
            JOIN product_categories c ON c.id = p.category_id
+           LEFT JOIN (SELECT product_id, SUM(qty) AS qty
+                        FROM order_items
+                       WHERE product_id IS NOT NULL AND status = 'active'
+                       GROUP BY product_id) sold ON sold.product_id = p.id
           WHERE p.available = 1 AND p.deleted_at IS NULL AND c.active = 1
-          ORDER BY c.sort_order, p.sort_order, p.name COLLATE NOCASE`).all(),
+          ORDER BY c.sort_order, COALESCE(sold.qty, 0) DESC, p.sort_order, p.name COLLATE NOCASE`).all(),
     db.prepare(`SELECT id, name, zone FROM cafe_tables
           WHERE deleted_at IS NULL AND active = 1 ORDER BY sort_order, name`).all(),
     db.prepare(`SELECT COUNT(*) AS n FROM receipts WHERE kind = 'order' AND seq_date = ?`).bind(today).first()
@@ -7519,6 +7627,14 @@ function registerDeviceLog(app) {
 
 // src/worker/auditLog.ts
 var DAY_MS2 = 86400000;
+var UNDO_WINDOW_MS = 7 * DAY_MS2;
+var UNDOABLE = new Set([
+  "booking.delete",
+  "product.delete",
+  "coupon.delete",
+  "device.remove",
+  "table.remove"
+]);
 function shiftDate2(date, days) {
   const at = new Date(`${date}T12:00:00Z`);
   at.setUTCDate(at.getUTCDate() + days);
@@ -7532,6 +7648,9 @@ function parsed(raw) {
   } catch {
     return null;
   }
+}
+function withinWindow(createdAt, undoneAt) {
+  return !undoneAt && Date.now() - Date.parse(createdAt) <= UNDO_WINDOW_MS;
 }
 function registerAuditLog(app) {
   app.get("/api/admin/audit", async (c) => {
@@ -7559,7 +7678,8 @@ function registerAuditLog(app) {
       binds.push(`%${q}%`, `%${q}%`);
     }
     const rows = await c.env.DB.prepare(`SELECT a.id, a.action, a.entity_type, a.entity_id, a.before_json,
-              a.after_json, a.actor_role, a.created_at, s.full_name AS actor_name
+              a.after_json, a.actor_role, a.created_at, a.undone_at,
+              s.full_name AS actor_name
          FROM audit_log a
          LEFT JOIN staff s ON s.id = a.actor_id
         WHERE ${where.join(" AND ")}
@@ -7570,18 +7690,82 @@ function registerAuditLog(app) {
       from,
       to: today,
       timezone: settings.timezone,
-      entries: (rows.results ?? []).map((row) => ({
-        id: row.id,
-        actorName: row.actor_name,
-        actorRole: row.actor_role,
-        action: row.action,
-        entityType: row.entity_type,
-        entityId: row.entity_id,
-        before: parsed(row.before_json),
-        after: parsed(row.after_json),
-        createdAt: row.created_at
-      }))
+      entries: (rows.results ?? []).map((row) => {
+        const before = parsed(row.before_json);
+        const restorable = row.action !== "booking.delete" || Boolean(before?.booking?.id);
+        return {
+          id: row.id,
+          actorName: row.actor_name,
+          actorRole: row.actor_role,
+          action: row.action,
+          entityType: row.entity_type,
+          entityId: row.entity_id,
+          before,
+          after: parsed(row.after_json),
+          createdAt: row.created_at,
+          undoable: UNDOABLE.has(row.action) && withinWindow(row.created_at, row.undone_at) && restorable,
+          undoneAt: row.undone_at
+        };
+      })
     });
+  });
+  app.post("/api/admin/audit/:id/undo", async (c) => {
+    const staff = c.get("staff");
+    if (staff.role !== "superadmin")
+      return fail(c, 403, "role", "Only the owner can undo an action.");
+    const row = await c.env.DB.prepare(`SELECT id, action, entity_type, entity_id, before_json, created_at, undone_at
+         FROM audit_log WHERE id = ?`).bind(c.req.param("id")).first();
+    if (!row)
+      return fail(c, 404, "audit", "That audit entry was not found.");
+    if (!UNDOABLE.has(row.action))
+      return fail(c, 409, "undo_kind", "This action cannot be undone.");
+    if (row.undone_at)
+      return fail(c, 409, "undo_done", "This action was already undone.");
+    if (Date.now() - Date.parse(row.created_at) > UNDO_WINDOW_MS)
+      return fail(c, 409, "undo_expired", "Undo is only available for seven days.");
+    const before = parsed(row.before_json);
+    const now = new Date().toISOString();
+    const statements = [];
+    if (row.action === "booking.delete") {
+      const snapshot = before;
+      if (!snapshot?.booking?.id)
+        return fail(c, 409, "undo_data", "This entry has no booking to restore.");
+      const clash = await c.env.DB.prepare("SELECT 1 AS n FROM bookings WHERE id = ? OR code = ?").bind(row.entity_id, snapshot.booking.code).first();
+      if (clash)
+        return fail(c, 409, "undo_conflict", "That booking code is now used by another booking.");
+      statements.push(...bookingRestoreStatements(c.env.DB, snapshot));
+    } else if (row.action === "product.delete") {
+      statements.push(c.env.DB.prepare("UPDATE products SET deleted_at = NULL, available = 1, updated_at = ? WHERE id = ?").bind(now, row.entity_id));
+    } else if (row.action === "coupon.delete") {
+      statements.push(c.env.DB.prepare("UPDATE coupons SET deleted_at = NULL, active = 1, updated_at = ? WHERE id = ?").bind(now, row.entity_id));
+    } else if (row.action === "table.remove") {
+      statements.push(c.env.DB.prepare("UPDATE cafe_tables SET deleted_at = NULL, updated_at = ? WHERE id = ?").bind(now, row.entity_id));
+    } else if (row.action === "device.remove") {
+      const snapshot = before;
+      if (!snapshot?.device?.id)
+        return fail(c, 409, "undo_data", "This entry has no device to restore.");
+      statements.push(insertRow(c.env.DB, "devices", snapshot.device));
+      if (snapshot.tableId)
+        statements.push(c.env.DB.prepare("INSERT INTO cafe_table_devices (table_id, device_id) VALUES (?, ?)").bind(snapshot.tableId, snapshot.device.id));
+    }
+    statements.push(c.env.DB.prepare("UPDATE audit_log SET undone_at = ?, undone_by = ? WHERE id = ?").bind(now, staff.id, row.id));
+    const reversal = await auditStatement(c.env.DB, {
+      actorId: staff.id,
+      actorRole: staff.role,
+      actorName: staff.full_name,
+      action: "audit.undo",
+      entityType: row.entity_type,
+      entityId: row.entity_id,
+      after: { of: row.action, entryId: row.id }
+    });
+    statements.push(reversal.statement);
+    try {
+      await c.env.DB.batch(statements);
+    } catch (error) {
+      console.error("audit undo failed", row.action, error);
+      return fail(c, 409, "undo_conflict", "Could not undo this action.");
+    }
+    return c.json({ undone: true, action: row.action });
   });
 }
 
@@ -8097,6 +8281,7 @@ function createApp() {
   registerStage2(app);
   registerStage3(app);
   registerStage4(app);
+  registerBookingDelete(app);
   registerQueue(app);
   registerStaffAdmin(app);
   registerMenu(app);

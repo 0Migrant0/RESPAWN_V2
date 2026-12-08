@@ -307,7 +307,7 @@ function Form({
   )
 }
 
-export function BookingsView() {
+export function BookingsView({ isOwner = false }: { isOwner?: boolean }) {
   const [date, setDate] = useState(localDay())
   const [filter, setFilter] = useState('all')
   const [data, setData] = useState<BookingList | null>(null)
@@ -337,6 +337,31 @@ export function BookingsView() {
       .then(setFloor)
       .catch((e) => setError(errorText(e)))
   }, [])
+
+  // Only the owner erases a booking, and only the server can enforce that: the
+  // button is merely hidden for everyone else.
+  async function remove(booking: Booking) {
+    const reason = prompt(`سبب حذف حجز ${booking.customerName} نهائيًا؟`) || ''
+    if (!reason.trim()) return
+    if (
+      !confirm(
+        'سيُحذف الحجز وأجهزته ودفعاته ونقاط ولائه. تبقى الحركة في سجل التدقيق ويمكن التراجع عنها سبعة أيام. متابعة؟',
+      )
+    )
+      return
+    setBusy(booking.id)
+    try {
+      await api(`/api/bookings/${booking.id}`, {
+        method: 'DELETE',
+        body: JSON.stringify({ reason }),
+      })
+      await load()
+    } catch (e) {
+      setError(errorText(e))
+    } finally {
+      setBusy('')
+    }
+  }
 
   async function act(booking: Booking, action: string) {
     let reason = ''
@@ -479,6 +504,15 @@ export function BookingsView() {
                 )}
               </div>
               <div className="booking-actions">
+                {isOwner && (
+                  <button
+                    className="quiet tiny-btn danger"
+                    disabled={busy === booking.id}
+                    onClick={() => void remove(booking)}
+                  >
+                    حذف نهائي
+                  </button>
+                )}
                 {booking.status === 'pending' && (
                   <button className="quiet tiny-btn" disabled={busy === booking.id} onClick={() => void act(booking, 'confirm')}>
                     تأكيد

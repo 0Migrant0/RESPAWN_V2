@@ -1077,6 +1077,26 @@ schemaMigrations.push({
   },
 })
 
+// The audit trail gained an undo. Two nullable columns remember that an entry
+// was reversed and by whom, so a second undo is refused and the log keeps both
+// the original action and the reversal beside it.
+schemaMigrations.push({
+  version: '0013',
+  apply: async (db) => {
+    const columns = await db.prepare(`SELECT name FROM pragma_table_info('audit_log')`).all<{
+      name: string
+    }>()
+    const present = new Set((columns.results ?? []).map((row) => row.name))
+    const additions: [string, string][] = [
+      ['undone_at', 'TEXT'],
+      ['undone_by', 'TEXT'],
+    ]
+    for (const [name, type] of additions)
+      if (!present.has(name))
+        await db.prepare(`ALTER TABLE audit_log ADD COLUMN ${name} ${type}`).run()
+  },
+})
+
 export const seedVersion = '0002'
 
 /** The default settings row; OR IGNORE keeps whatever an owner has saved. */

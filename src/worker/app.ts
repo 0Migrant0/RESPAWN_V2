@@ -29,6 +29,7 @@ import { registerStage1 } from './stage1'
 import { registerStage2 } from './sessions'
 import { registerStage3 } from './stage3'
 import { registerStage4 } from './bookings'
+import { registerBookingDelete } from './bookingDelete'
 import { registerQueue } from './queue'
 import { registerStaffAdmin } from './staffAdmin'
 import { registerMenu } from './menu'
@@ -446,6 +447,7 @@ export function createApp() {
   registerStage2(app)
   registerStage3(app)
   registerStage4(app)
+  registerBookingDelete(app)
   registerQueue(app)
   registerStaffAdmin(app)
   registerMenu(app)

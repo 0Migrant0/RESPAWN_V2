@@ -520,8 +520,12 @@ export function registerStage2(app: Hono<AppContext>) {
       c.env.DB.prepare(
         `SELECT p.id, p.name, p.price_minor, c.name AS category
            FROM products p JOIN product_categories c ON c.id = p.category_id
+           LEFT JOIN (SELECT product_id, SUM(qty) AS qty
+                        FROM order_items
+                       WHERE product_id IS NOT NULL AND status = 'active'
+                       GROUP BY product_id) sold ON sold.product_id = p.id
           WHERE p.available = 1 AND p.deleted_at IS NULL
-          ORDER BY c.sort_order, p.sort_order, p.name`,
+          ORDER BY COALESCE(sold.qty, 0) DESC, c.sort_order, p.sort_order, p.name COLLATE NOCASE`,
       ).all<{ id: string; name: string; price_minor: number; category: string }>(),
       getSettings(c.env.DB),
       c.env.DB.prepare(

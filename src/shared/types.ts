@@ -580,6 +580,9 @@ export type AuditEntry = {
   entityId: string
   before: unknown
   after: unknown
+  /** The audit page may reverse this entry, for seven days after it happened. */
+  undoable: boolean
+  undoneAt: string | null
   createdAt: string
 }
 

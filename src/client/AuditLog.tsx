@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
-import type { AuditLogPage } from '../shared/types'
+import type { AuditEntry, AuditLogPage } from '../shared/types'
 import { api, errorText, formatStamp, ROLE_AR } from './lib'
 
 const DAYS = [
@@ -37,15 +37,19 @@ const ACTION_AR: Record<string, string> = {
   'device.create': 'إضافة جهاز',
   'device.update': 'تعديل جهاز',
   'device.delete': 'حذف جهاز',
+  'device.remove': 'حذف جهاز',
   'table.create': 'إضافة طاولة',
   'table.update': 'تعديل طاولة',
   'table.delete': 'حذف طاولة',
+  'table.remove': 'حذف طاولة',
   'settings.update': 'تعديل الإعدادات',
   'receipt.reprint': 'إعادة طباعة',
   'backup.restore': 'استعادة نسخة',
   'booking.create': 'إضافة حجز',
   'booking.update': 'تعديل حجز',
   'booking.status': 'تغيير حالة حجز',
+  'booking.delete': 'حذف حجز نهائيًا',
+  'audit.undo': 'تراجع عن حركة',
 }
 
 const ROLE_LABEL: Record<string, string> = {
@@ -103,6 +107,22 @@ export function AuditLogView() {
     void load(days, action, q)
   }
 
+  // The server owns the seven-day rule; this only asks before it fires.
+  async function undo(entry: AuditEntry) {
+    const label = ACTION_AR[entry.action] || entry.action
+    if (!confirm(`تراجع عن «${label}»؟ تعود البيانات كما كانت قبل الحركة.`)) return
+    setBusy(true)
+    setError('')
+    try {
+      await api(`/api/admin/audit/${entry.id}/undo`, { method: 'POST' })
+      await load(days, action, q)
+    } catch (e) {
+      setError(errorText(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
   return (
     <div className="stack-lg">
       <section className="card">
@@ -110,7 +130,8 @@ export function AuditLogView() {
           <div>
             <h3>سجل التدقيق</h3>
             <p className="muted tiny">
-              كل تغيير مالي أو إداري: من فعله، ومتى، وما تغيّر. للمالك فقط.
+              كل تغيير مالي أو إداري: من فعله، ومتى، وما تغيّر. للمالك فقط — والحذف يمكن
+              التراجع عنه سبعة أيام.
             </p>
           </div>
           <span className="pill on">{page ? `${page.entries.length} حركة` : '…'}</span>
@@ -168,6 +189,7 @@ export function AuditLogView() {
                   <th>الحركة</th>
                   <th>السجل</th>
                   <th>التفاصيل</th>
+                  <th>تراجع</th>
                 </tr>
               </thead>
               <tbody>
@@ -189,6 +211,21 @@ export function AuditLogView() {
                     </td>
                     <td className="muted tiny" dir="ltr">
                       {summary(entry.after) || summary(entry.before) || '—'}
+                    </td>
+                    <td>
+                      {entry.undoneAt ? (
+                        <span className="pill">تم التراجع</span>
+                      ) : entry.undoable ? (
+                        <button
+                          className="quiet tiny-btn"
+                          disabled={busy}
+                          onClick={() => void undo(entry)}
+                        >
+                          تراجع
+                        </button>
+                      ) : (
+                        <span className="muted tiny">—</span>
+                      )}
                     </td>
                   </tr>
                 ))}
