@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import type { LoyaltyBoard, LoyaltyCustomerDetail } from '../shared/types'
+import { StampRow } from './LoyaltyRedeem'
 import {
   api,
   errorText,
@@ -290,22 +291,12 @@ export function LoyaltyView({ canManage }: { canManage: boolean }) {
                   </span>
                 </div>
               )}
-              <div
-                className="loyalty-bar"
-                role="img"
-                aria-label={`${detail.customer.stamps} من ${detailProgram?.stampGoal ?? 0} نقطة`}
-              >
-                <span
-                  style={{
-                    width: `${Math.min(
-                      100,
-                      Math.round(
-                        (detail.customer.stamps / Math.max(1, detailProgram?.stampGoal ?? 1)) * 100,
-                      ),
-                    )}%`,
-                  }}
+              {detailProgram && (
+                <StampRow
+                  stamps={detail.customer.stamps}
+                  goal={detailProgram.stampGoal}
                 />
-              </div>
+              )}
 
               {detailProgram && (
                 <p className="loyalty-progress">

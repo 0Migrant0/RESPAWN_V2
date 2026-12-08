@@ -41,6 +41,31 @@ function stampSteps(stamps: number, goal: number) {
 }
 
 /**
+ * The card as five stamps, shared by every screen that shows a card so the same
+ * balance reads the same way wherever it appears.
+ */
+export function StampRow({ stamps, goal }: { stamps: number; goal: number }) {
+  return (
+    <div className="seal-row" role="img" aria-label={`${stamps} من ${goal} نقطة`}>
+      {stampSteps(stamps, goal).map((step, index) => (
+        <span
+          key={index}
+          className={step.full ? 'seal full' : step.percent > 0 ? 'seal part' : 'seal'}
+          style={{
+            background: `linear-gradient(to left, rgba(111, 227, 180, ${
+              step.full ? 0.3 : 0.22
+            }) ${step.percent}%, rgba(255, 255, 255, 0.02) ${step.percent}%)`,
+          }}
+        >
+          <b>{step.at}</b>
+          <i>{index === STAMP_COUNT - 1 ? 'مكافأة' : 'نقطة'}</i>
+        </span>
+      ))}
+    </div>
+  )
+}
+
+/**
  * The stamp-card block both payment dialogs share: read a card, show how far it
  * has come, and hand the reward discount back to the dialog so its totals match
  * what the server will charge. A session that already carries a card opens with
@@ -169,26 +194,7 @@ export function LoyaltyRedeem({
                 : 'لا مكافأة بعد'}
             </span>
           </div>
-          <div
-            className="seal-row"
-            role="img"
-            aria-label={`${quote.reward.stamps} من ${quote.reward.goal} نقطة`}
-          >
-            {stampSteps(quote.reward.stamps, quote.reward.goal).map((step, index) => (
-              <span
-                key={index}
-                className={step.full ? 'seal full' : step.percent > 0 ? 'seal part' : 'seal'}
-                style={{
-                  background: `linear-gradient(to left, rgba(111, 227, 180, ${
-                    step.full ? 0.3 : 0.22
-                  }) ${step.percent}%, rgba(255, 255, 255, 0.02) ${step.percent}%)`,
-                }}
-              >
-                <b>{step.at}</b>
-                <i>{index === STAMP_COUNT - 1 ? 'مكافأة' : 'نقطة'}</i>
-              </span>
-            ))}
-          </div>
+          <StampRow stamps={quote.reward.stamps} goal={quote.reward.goal} />
           <div className="muted tiny">
             {rtlJoin([
               `${quote.reward.stamps} / ${quote.reward.goal} نقطة`,
