@@ -6187,6 +6187,10 @@ function registerBookingDelete(app) {
     const live = await c.env.DB.prepare(`SELECT id FROM play_sessions WHERE booking_id = ? AND status = 'open'`).bind(id).first();
     if (live)
       return fail(c, 409, "booking_live", "This booking has an open session; close it first.");
+    const receipt = await c.env.DB.prepare(`SELECT r.id FROM receipts r JOIN play_sessions ps ON ps.id = r.session_id
+        WHERE ps.booking_id = ? LIMIT 1`).bind(id).first();
+    if (receipt)
+      return fail(c, 409, "booking_receipt", "This booking became a visit with a receipt; delete the receipt from Receipts (الفواتير).");
     const body = await c.req.json().catch(() => null);
     const reason = typeof body?.reason === "string" && body.reason.trim() ? body.reason.trim().slice(0, 200) : null;
     const devices = await c.env.DB.prepare("SELECT device_id, hourly_rate_minor FROM booking_devices WHERE booking_id = ?").bind(id).all();
@@ -6233,6 +6237,216 @@ function registerBookingDelete(app) {
     }
     await audit(c, "booking.delete", "bookings", id, snapshot, null);
     return c.json({ removed: true, code: booking.code });
+  });
+}
+
+// src/worker/receiptDelete.ts
+var marks = (count) => Array.from({ length: count }, () => "?").join(", ");
+async function rows(db, sql, ...binds) {
+  const result = await db.prepare(sql).bind(...binds).all();
+  return result.results ?? [];
+}
+function unique(list) {
+  const seen = new Set;
+  const out = [];
+  for (const row of list) {
+    const id = String(row.id ?? "");
+    if (seen.has(id))
+      continue;
+    seen.add(id);
+    out.push(row);
+  }
+  return out;
+}
+function bookingMinutes(booking) {
+  if (!booking)
+    return 0;
+  const start = Date.parse(String(booking.starts_at));
+  const end = Date.parse(String(booking.ends_at));
+  return Number.isFinite(start) && Number.isFinite(end) ? Math.max(0, Math.round((end - start) / 60000)) : 0;
+}
+function stampPoints(row, session, booking) {
+  if (session && row.session_id && row.session_id === session.id)
+    return sessionPoints(Number(session.billed_minutes ?? 0));
+  if (booking && row.booking_id && row.booking_id === booking.id)
+    return sessionPoints(bookingMinutes(booking));
+  return 0;
+}
+function receiptRestoreStatements(db, snapshot) {
+  const statements = [];
+  const insertAll = (table, list) => {
+    for (const row of list ?? [])
+      statements.push(insertRow(db, table, row));
+  };
+  if (snapshot.booking) {
+    statements.push(insertRow(db, "bookings", snapshot.booking));
+    insertAll("booking_devices", snapshot.bookingDevices);
+  }
+  if (snapshot.session) {
+    statements.push(insertRow(db, "play_sessions", snapshot.session));
+    insertAll("session_devices", snapshot.sessionDevices);
+  }
+  insertAll("orders", snapshot.orders);
+  insertAll("order_items", snapshot.orderItems);
+  insertAll("receipts", snapshot.receipts);
+  insertAll("payments", snapshot.payments);
+  insertAll("coupon_redemptions", snapshot.redemptions);
+  insertAll("loyalty_ledger", snapshot.ledger);
+  for (const entry of snapshot.queueEntries ?? [])
+    statements.push(db.prepare("UPDATE queue_entries SET session_id = ?, updated_at = ? WHERE id = ?").bind(snapshot.session?.id ?? null, nowIso(), entry.id));
+  for (const card of snapshot.cards ?? [])
+    statements.push(db.prepare(`UPDATE loyalty_customers
+              SET stamps = ?, lifetime_stamps = ?, rewards = ?,
+                  lifetime_spend_minor = ?, updated_at = ?
+            WHERE id = ?`).bind(card.stamps, card.lifetime_stamps, card.rewards, card.lifetime_spend_minor, nowIso(), card.id));
+  for (const coupon of snapshot.coupons ?? [])
+    statements.push(db.prepare("UPDATE coupons SET used_count = used_count + ?, updated_at = ? WHERE id = ?").bind(coupon.redeemed, nowIso(), coupon.id));
+  return statements;
+}
+function registerReceiptDelete(app) {
+  app.delete("/api/receipts/:id", async (c) => {
+    if (c.get("staff").role !== "superadmin")
+      return fail(c, 403, "role", "Only the owner can delete a receipt.");
+    const id = c.req.param("id");
+    const receipt = await c.env.DB.prepare("SELECT * FROM receipts WHERE id = ?").bind(id).first();
+    if (!receipt)
+      return fail(c, 404, "receipt", "Receipt not found.");
+    let sessionId = typeof receipt.session_id === "string" ? receipt.session_id : null;
+    let session = null;
+    if (sessionId)
+      session = await c.env.DB.prepare("SELECT * FROM play_sessions WHERE id = ?").bind(sessionId).first();
+    if (!session && typeof receipt.order_id === "string") {
+      const order = await c.env.DB.prepare("SELECT * FROM orders WHERE id = ?").bind(receipt.order_id).first();
+      if (order && typeof order.session_id === "string") {
+        sessionId = order.session_id;
+        session = await c.env.DB.prepare("SELECT * FROM play_sessions WHERE id = ?").bind(sessionId).first();
+      }
+    }
+    if (session?.status === "open")
+      return fail(c, 409, "session_open", "This visit is still open; close it first.");
+    const body = await c.req.json().catch(() => null);
+    const reason = typeof body?.reason === "string" && body.reason.trim() ? body.reason.trim().slice(0, 200) : null;
+    const orders = unique((sessionId ? await rows(c.env.DB, "SELECT * FROM orders WHERE session_id = ?", sessionId) : []).concat(typeof receipt.order_id === "string" ? await rows(c.env.DB, "SELECT * FROM orders WHERE id = ?", receipt.order_id) : []));
+    const orderIds = orders.map((order) => String(order.id));
+    const orderMarks = marks(orderIds.length);
+    const receipts = unique([receipt].concat(sessionId ? await rows(c.env.DB, "SELECT * FROM receipts WHERE session_id = ?", sessionId) : [], orderIds.length ? await rows(c.env.DB, `SELECT * FROM receipts WHERE order_id IN (${orderMarks})`, ...orderIds) : []));
+    const receiptIds = receipts.map((row) => String(row.id));
+    let booking = null;
+    const bookingId = session && typeof session.booking_id === "string" ? session.booking_id : null;
+    if (bookingId && sessionId) {
+      const shared = await c.env.DB.prepare("SELECT COUNT(*) AS n FROM play_sessions WHERE booking_id = ? AND id <> ?").bind(bookingId, sessionId).first();
+      if (Number(shared?.n ?? 0) === 0) {
+        booking = await c.env.DB.prepare("SELECT * FROM bookings WHERE id = ?").bind(bookingId).first();
+      }
+    }
+    const orderItems = orderIds.length ? await rows(c.env.DB, `SELECT * FROM order_items WHERE order_id IN (${orderMarks})`, ...orderIds) : [];
+    const sessionDevices = sessionId ? await rows(c.env.DB, "SELECT * FROM session_devices WHERE session_id = ?", sessionId) : [];
+    const queueEntries = sessionId ? await rows(c.env.DB, "SELECT * FROM queue_entries WHERE session_id = ?", sessionId) : [];
+    const bookingDevices = booking ? await rows(c.env.DB, "SELECT * FROM booking_devices WHERE booking_id = ?", booking.id) : [];
+    const payments = unique((sessionId ? await rows(c.env.DB, "SELECT * FROM payments WHERE session_id = ?", sessionId) : []).concat(orderIds.length ? await rows(c.env.DB, `SELECT * FROM payments WHERE order_id IN (${orderMarks})`, ...orderIds) : [], booking ? await rows(c.env.DB, "SELECT * FROM payments WHERE booking_id = ?", booking.id) : []));
+    const redemptions = unique((sessionId ? await rows(c.env.DB, "SELECT * FROM coupon_redemptions WHERE session_id = ?", sessionId) : []).concat(orderIds.length ? await rows(c.env.DB, `SELECT * FROM coupon_redemptions WHERE order_id IN (${orderMarks})`, ...orderIds) : []));
+    const ledger = unique((receiptIds.length ? await rows(c.env.DB, `SELECT * FROM loyalty_ledger WHERE receipt_id IN (${marks(receiptIds.length)})`, ...receiptIds) : []).concat(sessionId ? await rows(c.env.DB, "SELECT * FROM loyalty_ledger WHERE session_id = ?", sessionId) : [], orderIds.length ? await rows(c.env.DB, `SELECT * FROM loyalty_ledger WHERE order_id IN (${orderMarks})`, ...orderIds) : [], booking ? await rows(c.env.DB, "SELECT * FROM loyalty_ledger WHERE booking_id = ?", booking.id) : []));
+    const customerIds = new Set;
+    for (const row of ledger)
+      if (typeof row.customer_id === "string")
+        customerIds.add(row.customer_id);
+    for (const row of receipts)
+      if (typeof row.loyalty_customer_id === "string")
+        customerIds.add(row.loyalty_customer_id);
+    const customers = [...customerIds];
+    const cards = [];
+    for (const row of customers.length ? await rows(c.env.DB, `SELECT id, stamps, lifetime_stamps, rewards, lifetime_spend_minor
+             FROM loyalty_customers WHERE id IN (${marks(customers.length)})`, ...customers) : [])
+      cards.push({
+        id: String(row.id),
+        stamps: Number(row.stamps ?? 0),
+        lifetime_stamps: Number(row.lifetime_stamps ?? 0),
+        rewards: Number(row.rewards ?? 0),
+        lifetime_spend_minor: Number(row.lifetime_spend_minor ?? 0)
+      });
+    const deltas = new Map;
+    const deltaFor = (customerId) => {
+      let entry = deltas.get(customerId);
+      if (!entry) {
+        entry = { points: 0, rewards: 0, spend: 0 };
+        deltas.set(customerId, entry);
+      }
+      return entry;
+    };
+    for (const row of ledger) {
+      if (typeof row.customer_id !== "string")
+        continue;
+      const entry = deltaFor(row.customer_id);
+      if (row.kind === "stamp")
+        entry.points += stampPoints(row, session, booking);
+      else if (row.kind === "redeem")
+        entry.rewards += 1;
+    }
+    for (const row of receipts)
+      if (typeof row.loyalty_customer_id === "string")
+        deltaFor(row.loyalty_customer_id).spend += Number(row.total_minor ?? 0);
+    const couponCounts = new Map;
+    for (const row of redemptions) {
+      if (row.voided_at || typeof row.coupon_id !== "string")
+        continue;
+      couponCounts.set(row.coupon_id, (couponCounts.get(row.coupon_id) ?? 0) + 1);
+    }
+    const coupons = [...couponCounts].map(([couponId, redeemed]) => ({ id: couponId, redeemed }));
+    const snapshot = {
+      reason,
+      receipts,
+      session,
+      sessionDevices,
+      orders,
+      orderItems,
+      payments,
+      redemptions,
+      ledger,
+      booking,
+      bookingDevices,
+      queueEntries,
+      coupons,
+      cards
+    };
+    const now = nowIso();
+    const statements = [];
+    const removeByIds = (table, list) => {
+      if (!list.length)
+        return;
+      statements.push(c.env.DB.prepare(`DELETE FROM ${table} WHERE id IN (${marks(list.length)})`).bind(...list.map((row) => String(row.id))));
+    };
+    removeByIds("loyalty_ledger", ledger);
+    removeByIds("coupon_redemptions", redemptions);
+    removeByIds("payments", payments);
+    if (orderIds.length)
+      statements.push(c.env.DB.prepare(`DELETE FROM order_items WHERE order_id IN (${orderMarks})`).bind(...orderIds));
+    removeByIds("receipts", receipts);
+    if (orderIds.length)
+      statements.push(c.env.DB.prepare(`DELETE FROM orders WHERE id IN (${orderMarks})`).bind(...orderIds));
+    if (sessionId)
+      statements.push(c.env.DB.prepare("DELETE FROM session_devices WHERE session_id = ?").bind(sessionId), c.env.DB.prepare("UPDATE queue_entries SET session_id = NULL, updated_at = ? WHERE session_id = ?").bind(now, sessionId), c.env.DB.prepare("DELETE FROM play_sessions WHERE id = ?").bind(sessionId));
+    if (booking)
+      statements.push(c.env.DB.prepare("DELETE FROM booking_devices WHERE booking_id = ?").bind(booking.id), c.env.DB.prepare("DELETE FROM bookings WHERE id = ?").bind(booking.id));
+    for (const [customerId, delta] of deltas)
+      statements.push(c.env.DB.prepare(`UPDATE loyalty_customers
+              SET stamps = MAX(0, stamps - ?), lifetime_stamps = MAX(0, lifetime_stamps - ?),
+                  rewards = MAX(0, rewards + ?),
+                  lifetime_spend_minor = MAX(0, lifetime_spend_minor - ?), updated_at = ?
+            WHERE id = ?`).bind(delta.points, delta.points, delta.rewards, delta.spend, now, customerId));
+    for (const coupon of coupons)
+      statements.push(c.env.DB.prepare("UPDATE coupons SET used_count = MAX(0, used_count - ?), updated_at = ? WHERE id = ?").bind(coupon.redeemed, now, coupon.id));
+    try {
+      await c.env.DB.batch(statements);
+    } catch (error) {
+      console.error("receipt delete failed", error);
+      return fail(c, 409, "receipt_delete", "Could not delete the receipt. Please retry.");
+    }
+    await audit(c, "receipt.delete", "receipts", id, snapshot, {
+      removed: true,
+      number: receipt.number,
+      reason
+    });
+    return c.json({ removed: true, number: receipt.number });
   });
 }
 
@@ -6633,6 +6847,54 @@ function registerStaffAdmin(app) {
       sessionsRevoked: revokeSessions
     });
     return c.json({ staff: await loadStaff(c.env.DB, id, now) });
+  });
+  app.delete("/api/admin/staff/:id", async (c) => {
+    const actor = c.get("staff");
+    if (!isOwner(actor))
+      return fail(c, 403, "role", "Only the owner can remove a staff account.");
+    const id = c.req.param("id");
+    const target = await c.env.DB.prepare("SELECT * FROM staff WHERE id = ? AND deleted_at IS NULL").bind(id).first();
+    if (!target)
+      return fail(c, 404, "staff", "Staff member not found.");
+    if (target.role === "superadmin")
+      return fail(c, 409, "owner_locked", "The owner account cannot be removed.");
+    if (target.id === actor.id)
+      return fail(c, 409, "self_delete", "Your own account cannot be removed.");
+    const body = await c.req.json().catch(() => null);
+    const reason = typeof body?.reason === "string" && body.reason.trim() ? body.reason.trim().slice(0, 200) : null;
+    const snapshot = {
+      id: target.id,
+      fullName: target.full_name,
+      role: target.role,
+      loginKind: target.login_kind,
+      email: target.email,
+      username: target.username,
+      phone: target.phone,
+      status: target.status
+    };
+    const now = nowIso();
+    const retired = `deleted.${target.id}`;
+    const statements = [
+      c.env.DB.prepare(`UPDATE staff
+            SET deleted_at = ?, status = 'archived',
+                email = CASE WHEN email IS NULL THEN NULL ELSE ? END,
+                username = CASE WHEN username IS NULL THEN NULL ELSE ? END,
+                failed_attempts = 0, locked_until = NULL, updated_at = ?
+          WHERE id = ?`).bind(now, retired, retired, now, target.id),
+      c.env.DB.prepare("UPDATE staff_sessions SET revoked_at = ? WHERE staff_id = ? AND revoked_at IS NULL").bind(now, target.id)
+    ];
+    try {
+      await c.env.DB.batch(statements);
+    } catch (error) {
+      console.error("staff delete failed", error);
+      return fail(c, 409, "staff_delete", "Could not remove the account. Please retry.");
+    }
+    await audit(c, "staff.delete", "staff", target.id, snapshot, {
+      removed: true,
+      reason,
+      loginKind: target.login_kind
+    });
+    return c.json({ removed: true, id: target.id });
   });
 }
 
@@ -7630,6 +7892,8 @@ var DAY_MS2 = 86400000;
 var UNDO_WINDOW_MS = 7 * DAY_MS2;
 var UNDOABLE = new Set([
   "booking.delete",
+  "receipt.delete",
+  "staff.delete",
   "product.delete",
   "coupon.delete",
   "device.remove",
@@ -7692,7 +7956,15 @@ function registerAuditLog(app) {
       timezone: settings.timezone,
       entries: (rows.results ?? []).map((row) => {
         const before = parsed(row.before_json);
-        const restorable = row.action !== "booking.delete" || Boolean(before?.booking?.id);
+        const restorable = (() => {
+          if (row.action === "booking.delete")
+            return Boolean(before?.booking?.id);
+          if (row.action === "receipt.delete")
+            return Boolean(before?.receipts?.length);
+          if (row.action === "staff.delete")
+            return Boolean(before?.id);
+          return true;
+        })();
         return {
           id: row.id,
           actorName: row.actor_name,
@@ -7734,6 +8006,33 @@ function registerAuditLog(app) {
       if (clash)
         return fail(c, 409, "undo_conflict", "That booking code is now used by another booking.");
       statements.push(...bookingRestoreStatements(c.env.DB, snapshot));
+    } else if (row.action === "receipt.delete") {
+      const snapshot = before;
+      if (!snapshot?.receipts?.length)
+        return fail(c, 409, "undo_data", "This entry has no receipt to restore.");
+      for (const receipt of snapshot.receipts) {
+        const clash = await c.env.DB.prepare(`SELECT 1 AS n FROM receipts
+            WHERE id = ? OR number = ? OR (seq_date = ? AND seq_no = ?)`).bind(receipt.id, receipt.number, receipt.seq_date, receipt.seq_no).first();
+        if (clash)
+          return fail(c, 409, "undo_conflict", "That receipt number has been reused by a newer receipt.");
+      }
+      if (snapshot.booking) {
+        const clash = await c.env.DB.prepare("SELECT 1 AS n FROM bookings WHERE id = ? OR code = ?").bind(snapshot.booking.id, snapshot.booking.code).first();
+        if (clash)
+          return fail(c, 409, "undo_conflict", "That booking code is now used by another booking.");
+      }
+      statements.push(...receiptRestoreStatements(c.env.DB, snapshot));
+    } else if (row.action === "staff.delete") {
+      const snapshot = before;
+      if (!snapshot?.id)
+        return fail(c, 409, "undo_data", "This entry has no account to restore.");
+      const clash = await c.env.DB.prepare("SELECT 1 AS n FROM staff WHERE id <> ? AND (email = ? OR username = ?)").bind(snapshot.id, snapshot.email, snapshot.username).first();
+      if (clash)
+        return fail(c, 409, "undo_conflict", "That e-mail or username is now used by another account.");
+      statements.push(c.env.DB.prepare(`UPDATE staff
+              SET email = ?, username = ?, login_kind = ?, status = ?,
+                  deleted_at = NULL, failed_attempts = 0, locked_until = NULL, updated_at = ?
+            WHERE id = ?`).bind(snapshot.email, snapshot.username, snapshot.loginKind, snapshot.status === "suspended" ? "suspended" : "active", now, snapshot.id));
     } else if (row.action === "product.delete") {
       statements.push(c.env.DB.prepare("UPDATE products SET deleted_at = NULL, available = 1, updated_at = ? WHERE id = ?").bind(now, row.entity_id));
     } else if (row.action === "coupon.delete") {
@@ -8282,6 +8581,7 @@ function createApp() {
   registerStage3(app);
   registerStage4(app);
   registerBookingDelete(app);
+  registerReceiptDelete(app);
   registerQueue(app);
   registerStaffAdmin(app);
   registerMenu(app);

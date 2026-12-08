@@ -27,6 +27,18 @@ type StaffRecord = {
 
 type StaffRowView = StaffRecord & { live_sessions: number }
 
+/** What the audit keeps about a removed account, and what its undo puts back. */
+export type StaffDeleteSnapshot = {
+  id: string
+  fullName: string
+  role: string
+  loginKind: string
+  email: string | null
+  username: string | null
+  phone: string | null
+  status: string
+}
+
 const EMAIL_RE = /^[^@\s]+@[^@\s]+\.[^@\s]+$/
 const USERNAME_RE = /^[a-z0-9][a-z0-9._-]{2,31}$/
 const PIN_RE = /^\d{4,8}$/
@@ -350,5 +362,72 @@ export function registerStaffAdmin(app: Hono<AppContext>) {
       sessionsRevoked: revokeSessions,
     })
     return c.json({ staff: await loadStaff(c.env.DB, id, now) })
+  })
+
+  // The owner removes an account: the person stops signing in and leaves the
+  // staff list, while the receipts, payments and audit rows that name them stay
+  // as they are. The sign-in identifier moves to a retired one, so the real
+  // address or username can be used by a new account.
+  app.delete('/api/admin/staff/:id', async (c) => {
+    const actor = c.get('staff')
+    if (!isOwner(actor))
+      return fail(c, 403, 'role', 'Only the owner can remove a staff account.')
+    const id = c.req.param('id')
+    const target = await c.env.DB.prepare(
+      'SELECT * FROM staff WHERE id = ? AND deleted_at IS NULL',
+    )
+      .bind(id)
+      .first<StaffRecord>()
+    if (!target) return fail(c, 404, 'staff', 'Staff member not found.')
+    if (target.role === 'superadmin')
+      return fail(c, 409, 'owner_locked', 'The owner account cannot be removed.')
+    if (target.id === actor.id)
+      return fail(c, 409, 'self_delete', 'Your own account cannot be removed.')
+
+    const body = await c.req.json().catch(() => null)
+    const reason =
+      typeof body?.reason === 'string' && body.reason.trim()
+        ? body.reason.trim().slice(0, 200)
+        : null
+
+    const snapshot: StaffDeleteSnapshot = {
+      id: target.id,
+      fullName: target.full_name,
+      role: target.role,
+      loginKind: target.login_kind,
+      email: target.email,
+      username: target.username,
+      phone: target.phone,
+      status: target.status,
+    }
+    const now = nowIso()
+    // The row keeps an identifier because the staff CHECK needs one, but a
+    // retired one: no sign-in matches it and the real one is free again.
+    const retired = `deleted.${target.id}`
+    const statements = [
+      c.env.DB.prepare(
+        `UPDATE staff
+            SET deleted_at = ?, status = 'archived',
+                email = CASE WHEN email IS NULL THEN NULL ELSE ? END,
+                username = CASE WHEN username IS NULL THEN NULL ELSE ? END,
+                failed_attempts = 0, locked_until = NULL, updated_at = ?
+          WHERE id = ?`,
+      ).bind(now, retired, retired, now, target.id),
+      c.env.DB.prepare(
+        'UPDATE staff_sessions SET revoked_at = ? WHERE staff_id = ? AND revoked_at IS NULL',
+      ).bind(now, target.id),
+    ]
+    try {
+      await c.env.DB.batch(statements)
+    } catch (error) {
+      console.error('staff delete failed', error)
+      return fail(c, 409, 'staff_delete', 'Could not remove the account. Please retry.')
+    }
+    await audit(c, 'staff.delete', 'staff', target.id, snapshot, {
+      removed: true,
+      reason,
+      loginKind: target.login_kind,
+    })
+    return c.json({ removed: true, id: target.id })
   })
 }

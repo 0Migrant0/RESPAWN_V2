@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
-import type { ReceiptList } from '../shared/types'
+import type { ReceiptListItem, ReceiptList } from '../shared/types'
 import { api, errorText, formatStamp, money, toMinor } from './lib'
 
 type Filters = { date: string; number: string; table: string; amount: string }
@@ -8,12 +8,21 @@ const EMPTY: Filters = { date: '', number: '', table: '', amount: '' }
 
 const when = (iso: string) => formatStamp(iso)
 
-export function ReceiptsView({ onOpen }: { onOpen: (id: string) => void }) {
+export function ReceiptsView({
+  onOpen,
+  isOwner = false,
+}: {
+  onOpen: (id: string) => void
+  isOwner?: boolean
+}) {
   const [data, setData] = useState<ReceiptList | null>(null)
   const [filters, setFilters] = useState<Filters>(EMPTY)
   const [decimals, setDecimals] = useState(0)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
+  // The query the list on screen was loaded with, so a delete reloads the same
+  // view rather than jumping back to everything.
+  const [applied, setApplied] = useState('')
 
   const load = useCallback(async (query: string) => {
     setBusy(true)
@@ -22,6 +31,7 @@ export function ReceiptsView({ onOpen }: { onOpen: (id: string) => void }) {
       const result = await api<ReceiptList>(`/api/receipts${query ? `?${query}` : ''}`)
       setData(result)
       setDecimals(result.currency.decimals)
+      setApplied(query)
     } catch (e) {
       setError(errorText(e))
     } finally {
@@ -61,6 +71,32 @@ export function ReceiptsView({ onOpen }: { onOpen: (id: string) => void }) {
     void load('')
   }
 
+  // Erasing a visit is the owner's alone, and only the server can enforce that:
+  // the button is merely hidden for everyone else.
+  async function remove(receipt: ReceiptListItem) {
+    const reason = prompt(`سبب حذف الفاتورة ${receipt.number} نهائيًا؟`) || ''
+    if (!reason.trim()) return
+    if (
+      !confirm(
+        'ستُحذف الفاتورة مع كل ما يتصل بها: الجلسة وأجهزتها، الطلبات وأصنافها، الدفعات، الكوبونات، وحركة نقاط الولاء. تبقى الحركة في سجل التدقيق ويمكن التراجع عنها سبعة أيام. متابعة؟',
+      )
+    )
+      return
+    setBusy(true)
+    setError('')
+    try {
+      await api(`/api/receipts/${receipt.id}`, {
+        method: 'DELETE',
+        body: JSON.stringify({ reason }),
+      })
+      await load(applied)
+    } catch (e) {
+      setError(errorText(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
   const symbol = data?.currency.symbol ?? 'ل.س'
   const rows = data?.receipts ?? []
 
@@ -72,7 +108,8 @@ export function ReceiptsView({ onOpen }: { onOpen: (id: string) => void }) {
             <h3>الفواتير</h3>
             <p className="muted tiny">
               ابحث برقم الفاتورة أو التاريخ أو الطاولة أو المبلغ الإجمالي، ثم افتح الفاتورة
-              لطباعتها. كل طباعة إضافية تُسجَّل باسم من طبعها.
+              لطباعتها. كل طباعة إضافية تُسجَّل باسم من طبعها. المالك وحده يستطيع حذف
+              فاتورة، ويُحذف معها كل ما يتصل بها من جلسة وطلبات ودفعات ونقاط.
             </p>
           </div>
           <span className="pill">{rows.length} فاتورة</span>
@@ -171,6 +208,16 @@ export function ReceiptsView({ onOpen }: { onOpen: (id: string) => void }) {
                       ) : (
                         <button className="quiet tiny-btn" onClick={() => onOpen(receipt.id)}>
                           فتح
+                        </button>
+                      )}
+                      {' '}
+                      {isOwner && (
+                        <button
+                          className="quiet tiny-btn danger"
+                          disabled={busy}
+                          onClick={() => void remove(receipt)}
+                        >
+                          حذف
                         </button>
                       )}
                     </td>

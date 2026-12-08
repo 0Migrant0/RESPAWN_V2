@@ -27,10 +27,12 @@ const when = (iso: string | null) => (iso ? formatStamp(iso) : 'لم يدخل ب
 function PersonRow({
   person,
   canEdit,
+  canDelete,
   onSaved,
 }: {
   person: ManagedStaff
   canEdit: boolean
+  canDelete: boolean
   onSaved: () => Promise<void>
 }) {
   const initialRole: RoleOption = person.role === 'admin' ? 'admin' : 'employee'
@@ -80,6 +82,32 @@ function PersonRow({
       })
       setSecret('')
       setNotice(status === 'active' ? 'تم الحفظ' : `الحساب الآن ${STAFF_STATUS_AR[status]}`)
+      await onSaved()
+    } catch (e) {
+      setError(errorText(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  // Removing an account keeps its history: only the sign-in and the row go.
+  async function remove() {
+    if (
+      !confirm(
+        `حذف حساب ${person.fullName}؟ يتوقف عن تسجيل الدخول ويختفي من القائمة، وتبقى الفواتير والدفعات والحركات باسمه. يمكن التراجع من سجل التدقيق سبعة أيام.`,
+      )
+    )
+      return
+    const reason = prompt('سبب حذف الحساب؟') || ''
+    if (!reason.trim()) return
+    setBusy(true)
+    setError('')
+    setNotice('')
+    try {
+      await api(`/api/admin/staff/${person.id}`, {
+        method: 'DELETE',
+        body: JSON.stringify({ reason }),
+      })
       await onSaved()
     } catch (e) {
       setError(errorText(e))
@@ -148,6 +176,11 @@ function PersonRow({
         <button className="primary tiny-btn" onClick={() => void save()} disabled={busy}>
           حفظ
         </button>
+        {canDelete && (
+          <button className="quiet tiny-btn danger" onClick={() => void remove()} disabled={busy}>
+            حذف
+          </button>
+        )}
         {person.liveSessions > 0 && <span className="pill on">متصل الآن</span>}
         {person.locked && <span className="pill warn">مقفل</span>}
         <span className="muted tiny" dir="ltr">{when(person.lastLoginAt)}</span>
@@ -296,6 +329,7 @@ export function StaffView({ isOwner }: { isOwner: boolean }) {
                   key={person.id}
                   person={person}
                   canEdit={isOwner || person.role === 'employee'}
+                  canDelete={isOwner}
                   onSaved={load}
                 />
             ))

@@ -95,6 +95,23 @@ export function registerBookingDelete(app: Hono<AppContext>) {
     if (live)
       return fail(c, 409, 'booking_live', 'This booking has an open session; close it first.')
 
+    // Once the booking became a visit it owns a receipt, and deleting the
+    // booking alone would leave that receipt (and its money) behind. The whole
+    // visit has one erase, on the receipt.
+    const receipt = await c.env.DB.prepare(
+      `SELECT r.id FROM receipts r JOIN play_sessions ps ON ps.id = r.session_id
+        WHERE ps.booking_id = ? LIMIT 1`,
+    )
+      .bind(id)
+      .first<{ id: string }>()
+    if (receipt)
+      return fail(
+        c,
+        409,
+        'booking_receipt',
+        'This booking became a visit with a receipt; delete the receipt from Receipts (الفواتير).',
+      )
+
     const body = await c.req.json().catch(() => null)
     const reason =
       typeof body?.reason === 'string' && body.reason.trim()

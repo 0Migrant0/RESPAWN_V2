@@ -11,6 +11,8 @@ import {
   insertRow,
   type BookingDeleteSnapshot,
 } from './bookingDelete'
+import { receiptRestoreStatements, type ReceiptDeleteSnapshot } from './receiptDelete'
+import type { StaffDeleteSnapshot } from './staffAdmin'
 
 const DAY_MS = 86_400_000
 /** A reversal is only safe while the rows around it still line up: one week. */
@@ -19,6 +21,8 @@ const UNDO_WINDOW_MS = 7 * DAY_MS
 /** The destructive actions the audit page can put back. */
 const UNDOABLE = new Set([
   'booking.delete',
+  'receipt.delete',
+  'staff.delete',
   'product.delete',
   'coupon.delete',
   'device.remove',
@@ -103,11 +107,17 @@ export function registerAuditLog(app: Hono<AppContext>) {
       timezone: settings.timezone,
       entries: (rows.results ?? []).map((row) => {
         const before = parsed(row.before_json)
-        // A booking delete can only be reversed while its snapshot is in the
-        // entry; a missing snapshot means there is nothing to put back.
-        const restorable =
-          row.action !== 'booking.delete' ||
-          Boolean((before as BookingDeleteSnapshot | null)?.booking?.id)
+        // A delete can only be reversed while its snapshot is in the entry; a
+        // missing snapshot means there is nothing to put back.
+        const restorable = (() => {
+          if (row.action === 'booking.delete')
+            return Boolean((before as BookingDeleteSnapshot | null)?.booking?.id)
+          if (row.action === 'receipt.delete')
+            return Boolean((before as ReceiptDeleteSnapshot | null)?.receipts?.length)
+          if (row.action === 'staff.delete')
+            return Boolean((before as StaffDeleteSnapshot | null)?.id)
+          return true
+        })()
         return {
           id: row.id,
           actorName: row.actor_name,
@@ -169,6 +179,70 @@ export function registerAuditLog(app: Hono<AppContext>) {
       if (clash)
         return fail(c, 409, 'undo_conflict', 'That booking code is now used by another booking.')
       statements.push(...bookingRestoreStatements(c.env.DB, snapshot))
+    } else if (row.action === 'receipt.delete') {
+      const snapshot = before as ReceiptDeleteSnapshot | null
+      if (!snapshot?.receipts?.length)
+        return fail(c, 409, 'undo_data', 'This entry has no receipt to restore.')
+      // Receipt numbers are drawn from the day's sequence, so a number another
+      // receipt has taken since cannot come back as it was.
+      for (const receipt of snapshot.receipts) {
+        const clash = await c.env.DB.prepare(
+          `SELECT 1 AS n FROM receipts
+            WHERE id = ? OR number = ? OR (seq_date = ? AND seq_no = ?)`,
+        )
+          .bind(receipt.id, receipt.number, receipt.seq_date, receipt.seq_no)
+          .first<{ n: number }>()
+        if (clash)
+          return fail(
+            c,
+            409,
+            'undo_conflict',
+            'That receipt number has been reused by a newer receipt.',
+          )
+      }
+      if (snapshot.booking) {
+        const clash = await c.env.DB.prepare(
+          'SELECT 1 AS n FROM bookings WHERE id = ? OR code = ?',
+        )
+          .bind(snapshot.booking.id, snapshot.booking.code)
+          .first<{ n: number }>()
+        if (clash)
+          return fail(c, 409, 'undo_conflict', 'That booking code is now used by another booking.')
+      }
+      statements.push(...receiptRestoreStatements(c.env.DB, snapshot))
+    } else if (row.action === 'staff.delete') {
+      const snapshot = before as StaffDeleteSnapshot | null
+      if (!snapshot?.id)
+        return fail(c, 409, 'undo_data', 'This entry has no account to restore.')
+      // The retired identifier was freed on purpose; if a new account took it,
+      // the old one cannot come back under it.
+      const clash = await c.env.DB.prepare(
+        'SELECT 1 AS n FROM staff WHERE id <> ? AND (email = ? OR username = ?)',
+      )
+        .bind(snapshot.id, snapshot.email, snapshot.username)
+        .first<{ n: number }>()
+      if (clash)
+        return fail(
+          c,
+          409,
+          'undo_conflict',
+          'That e-mail or username is now used by another account.',
+        )
+      statements.push(
+        c.env.DB.prepare(
+          `UPDATE staff
+              SET email = ?, username = ?, login_kind = ?, status = ?,
+                  deleted_at = NULL, failed_attempts = 0, locked_until = NULL, updated_at = ?
+            WHERE id = ?`,
+        ).bind(
+          snapshot.email,
+          snapshot.username,
+          snapshot.loginKind,
+          snapshot.status === 'suspended' ? 'suspended' : 'active',
+          now,
+          snapshot.id,
+        ),
+      )
     } else if (row.action === 'product.delete') {
       statements.push(
         c.env.DB.prepare(

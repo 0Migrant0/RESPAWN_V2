@@ -1014,4 +1014,197 @@ describe('portal on Postgres', () => {
       ).status,
     ).toBe(200)
   }, 120_000)
+
+  test('the owner erases a visit from its receipt, and the audit puts it back', async () => {
+    const token = await ownerToken()
+    const program = {
+      enabled: true,
+      stampGoal: 80,
+      stampTrigger: 'honored',
+      rewardKind: 'percent',
+      rewardBp: 1000,
+      rewardMinor: 0,
+    }
+    expect(
+      (
+        await call('/api/loyalty/settings', {
+          method: 'PATCH',
+          token,
+          body: JSON.stringify(program),
+        })
+      ).status,
+    ).toBe(200)
+
+    const catalog = await call('/api/admin/catalog', { token })
+    const setup = (await catalog.json()) as { types: { id: string }[] }
+    const device = await call('/api/admin/devices', {
+      method: 'POST',
+      token,
+      body: JSON.stringify({ typeId: setup.types[0]!.id, label: 'جهاز حذف الفاتورة' }),
+    })
+    expect(device.status).toBe(201)
+    const deviceId = ((await device.json()) as { device: { id: string } }).device.id
+
+    const started = await call('/api/sessions', {
+      method: 'POST',
+      token,
+      body: JSON.stringify({ deviceIds: [deviceId], customerName: 'زبون حذف الفاتورة' }),
+    })
+    expect(started.status).toBe(201)
+    const sessionId = ((await started.json()) as { session: { id: string } }).session.id
+
+    const closed = await call(`/api/sessions/${sessionId}/close`, {
+      method: 'POST',
+      token,
+      body: JSON.stringify({ mode: 'manual', minutes: 60 }),
+    })
+    expect(closed.status).toBe(200)
+    const { receiptId, receiptNumber } = (await closed.json()) as {
+      receiptId: string
+      receiptNumber: string
+    }
+
+    const findReceipt = async () =>
+      (
+        (await (
+          await call(`/api/receipts?number=${encodeURIComponent(receiptNumber)}`, { token })
+        ).json()) as { receipts: { id: string }[] }
+      ).receipts
+    const pointsOf = async () =>
+      (
+        (await (
+          await call(`/api/loyalty?q=${encodeURIComponent('زبون حذف الفاتورة')}`, { token })
+        ).json()) as { customers: { stamps: number }[] }
+      ).customers[0]?.stamps ?? -1
+
+    expect((await findReceipt()).length).toBe(1)
+    // A sixty-minute visit is the base ten points.
+    expect(await pointsOf()).toBe(10)
+
+    const removed = await call(`/api/receipts/${receiptId}`, {
+      method: 'DELETE',
+      token,
+      body: JSON.stringify({ reason: 'فاتورة تجريبية' }),
+    })
+    expect(removed.status).toBe(200)
+
+    // The receipt and the whole visit behind it are gone, and the card lost
+    // the points the visit had given it.
+    expect(await findReceipt()).toHaveLength(0)
+    expect((await call(`/api/sessions/${sessionId}`, { token })).status).toBe(404)
+    expect(await pointsOf()).toBe(0)
+
+    const audit = (await (
+      await call('/api/admin/audit?days=1&action=receipt.delete', { token })
+    ).json()) as { entries: { id: string; action: string; undoable: boolean }[] }
+    const entry = audit.entries.find((row) => row.action === 'receipt.delete' && row.undoable)
+    expect(entry).toBeTruthy()
+
+    const undone = await call(`/api/admin/audit/${entry!.id}/undo`, { method: 'POST', token })
+    expect(undone.status).toBe(200)
+
+    expect((await findReceipt()).length).toBe(1)
+    expect((await call(`/api/sessions/${sessionId}`, { token })).status).toBe(200)
+    expect(await pointsOf()).toBe(10)
+
+    await call('/api/loyalty/settings', {
+      method: 'PATCH',
+      token,
+      body: JSON.stringify({ ...program, enabled: false }),
+    })
+  }, 120_000)
+
+  test('only the owner removes a receipt or a staff account', async () => {
+    const token = await ownerToken()
+
+    const admin = await call('/api/admin/staff', {
+      method: 'POST',
+      token,
+      body: JSON.stringify({
+        role: 'admin',
+        fullName: 'مشرف الحذف',
+        email: 'delete-admin@example.com',
+        password: 'respawn-admin-1',
+      }),
+    })
+    expect(admin.status).toBe(201)
+
+    const employee = await call('/api/admin/staff', {
+      method: 'POST',
+      token,
+      body: JSON.stringify({
+        role: 'employee',
+        fullName: 'موظف الحذف',
+        username: 'deletestaff',
+        pin: '2468',
+      }),
+    })
+    expect(employee.status).toBe(201)
+    const employeeId = ((await employee.json()) as { staff: { id: string } }).staff.id
+
+    const signIn = await call('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({
+        provider: 'admin',
+        identifier: 'delete-admin@example.com',
+        secret: 'respawn-admin-1',
+      }),
+    })
+    const adminToken = ((await signIn.json()) as { sessionToken?: string }).sessionToken
+    expect(adminToken).toBeTruthy()
+
+    // Both erases are the owner's: an admin is refused before anything is read.
+    expect(
+      (
+        await call('/api/receipts/00000000-0000-4000-8000-000000000000', {
+          method: 'DELETE',
+          token: adminToken,
+          body: JSON.stringify({ reason: 'لن ينجح' }),
+        })
+      ).status,
+    ).toBe(403)
+    expect(
+      (
+        await call(`/api/admin/staff/${employeeId}`, {
+          method: 'DELETE',
+          token: adminToken,
+          body: JSON.stringify({ reason: 'لن ينجح' }),
+        })
+      ).status,
+    ).toBe(403)
+
+    const removed = await call(`/api/admin/staff/${employeeId}`, {
+      method: 'DELETE',
+      token,
+      body: JSON.stringify({ reason: 'انتهى عمله' }),
+    })
+    expect(removed.status).toBe(200)
+
+    const list = (await (await call('/api/admin/staff', { token })).json()) as {
+      staff: { id: string }[]
+    }
+    expect(list.staff.some((person) => person.id === employeeId)).toBe(false)
+
+    const refused = await call('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ provider: 'employee', identifier: 'deletestaff', secret: '2468' }),
+    })
+    expect(refused.status).toBe(401)
+
+    const audit = (await (
+      await call('/api/admin/audit?days=1&action=staff.delete', { token })
+    ).json()) as { entries: { id: string; action: string; undoable: boolean }[] }
+    const entry = audit.entries.find((row) => row.action === 'staff.delete' && row.undoable)
+    expect(entry).toBeTruthy()
+
+    const undone = await call(`/api/admin/audit/${entry!.id}/undo`, { method: 'POST', token })
+    expect(undone.status).toBe(200)
+
+    // The account and its sign-in come back exactly as they were.
+    const back = await call('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ provider: 'employee', identifier: 'deletestaff', secret: '2468' }),
+    })
+    expect(back.status).toBe(200)
+  }, 120_000)
 })

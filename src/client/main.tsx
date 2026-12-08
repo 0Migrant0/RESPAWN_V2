@@ -371,7 +371,9 @@ function Shell({
               <BookingsView isOwner={staff.role === 'superadmin'} />
             )}
             {view === 'queue' && <QueueView />}
-            {view === 'receipts' && <ReceiptsView onOpen={openReceipt} />}
+            {view === 'receipts' && (
+              <ReceiptsView onOpen={openReceipt} isOwner={staff.role === 'superadmin'} />
+            )}
             {view === 'menu' && <MenuView />}
             {view === 'staff' && <StaffView isOwner={staff.role === 'superadmin'} />}
             {view === 'orders' && <OrdersView onReceipt={openReceipt} />}
