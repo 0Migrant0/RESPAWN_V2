@@ -19,6 +19,7 @@ import { DeviceLogView } from './DeviceLog'
 import { AuditLogView } from './AuditLog'
 import { BackupView } from './Backup'
 import { OwnerApprovalProvider } from './OwnerApproval'
+import { InstallButton } from './InstallApp'
 import { ReportsView } from './Reports'
 import {
   api,
@@ -331,6 +332,7 @@ function Shell({
             </div>
           ))}
         </nav>
+        <InstallButton />
         <button className="quiet" onClick={() => void signOut()} disabled={busy}>
           {busy ? '…' : 'تسجيل الخروج'}
         </button>
@@ -446,6 +448,7 @@ function Shell({
                 </div>
               </div>
             ))}
+            <InstallButton className="quiet full" />
             <button className="quiet full" onClick={() => void signOut()} disabled={busy}>
               {busy ? '…' : 'تسجيل الخروج'}
             </button>
@@ -544,3 +547,14 @@ createRoot(document.getElementById('root')!).render(
     <App />
   </OwnerApprovalProvider>,
 )
+
+// Installed from Android's "Install app" menu, the portal opens standalone.
+// The worker only keeps the shell and static assets; development is left
+// unregistered so `bun run dev` never serves a cached bundle.
+if (import.meta.env.PROD && 'serviceWorker' in navigator) {
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' }).catch(() => {
+      /* installability does not depend on the worker */
+    })
+  })
+}
