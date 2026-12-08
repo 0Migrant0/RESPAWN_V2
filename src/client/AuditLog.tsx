@@ -51,6 +51,7 @@ const ACTION_AR: Record<string, string> = {
   'booking.update': 'تعديل حجز',
   'booking.status': 'تغيير حالة حجز',
   'booking.delete': 'حذف حجز نهائيًا',
+  'loyalty.card_delete': 'حذف بطاقة ولاء',
   'audit.undo': 'تراجع عن حركة',
 }
 

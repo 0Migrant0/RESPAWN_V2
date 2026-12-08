@@ -12,6 +12,10 @@ import {
   type BookingDeleteSnapshot,
 } from './bookingDelete'
 import { receiptRestoreStatements, type ReceiptDeleteSnapshot } from './receiptDelete'
+import {
+  loyaltyCardRestoreStatements,
+  type LoyaltyCardDeleteSnapshot,
+} from './loyaltyDelete'
 import type { StaffDeleteSnapshot } from './staffAdmin'
 
 const DAY_MS = 86_400_000
@@ -27,6 +31,7 @@ const UNDOABLE = new Set([
   'coupon.delete',
   'device.remove',
   'table.remove',
+  'loyalty.card_delete',
 ])
 
 function shiftDate(date: string, days: number): string {
@@ -116,6 +121,8 @@ export function registerAuditLog(app: Hono<AppContext>) {
             return Boolean((before as ReceiptDeleteSnapshot | null)?.receipts?.length)
           if (row.action === 'staff.delete')
             return Boolean((before as StaffDeleteSnapshot | null)?.id)
+          if (row.action === 'loyalty.card_delete')
+            return Boolean((before as LoyaltyCardDeleteSnapshot | null)?.card?.id)
           return true
         })()
         return {
@@ -210,6 +217,20 @@ export function registerAuditLog(app: Hono<AppContext>) {
           return fail(c, 409, 'undo_conflict', 'That booking code is now used by another booking.')
       }
       statements.push(...receiptRestoreStatements(c.env.DB, snapshot))
+    } else if (row.action === 'loyalty.card_delete') {
+      const snapshot = before as LoyaltyCardDeleteSnapshot | null
+      if (!snapshot?.card?.id)
+        return fail(c, 409, 'undo_data', 'This entry has no card to restore.')
+      // A card comes back under its own code; another card that took it since
+      // means this one cannot return as it was.
+      const clash = await c.env.DB.prepare(
+        'SELECT 1 AS n FROM loyalty_customers WHERE id = ? OR card_code = ?',
+      )
+        .bind(snapshot.card.id, snapshot.card.card_code)
+        .first<{ n: number }>()
+      if (clash)
+        return fail(c, 409, 'undo_conflict', 'That card code is now used by another card.')
+      statements.push(...loyaltyCardRestoreStatements(c.env.DB, snapshot))
     } else if (row.action === 'staff.delete') {
       const snapshot = before as StaffDeleteSnapshot | null
       if (!snapshot?.id)

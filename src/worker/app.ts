@@ -37,6 +37,7 @@ import { registerMenu } from './menu'
 import { registerOrders } from './orders'
 import { registerCoupons } from './coupons'
 import { registerLoyalty } from './loyalty'
+import { registerLoyaltyDelete } from './loyaltyDelete'
 import { registerReports } from './reports'
 import { registerDeviceLog } from './deviceLog'
 import { registerAuditLog } from './auditLog'
@@ -456,6 +457,7 @@ export function createApp() {
   registerOrders(app)
   registerCoupons(app)
   registerLoyalty(app)
+  registerLoyaltyDelete(app)
   registerReports(app)
   registerDeviceLog(app)
   registerAuditLog(app)

@@ -21,7 +21,7 @@ const KIND_AR: Record<string, string> = {
   adjust: 'تعديل يدوي',
 }
 
-export function LoyaltyView({ canManage }: { canManage: boolean }) {
+export function LoyaltyView({ canManage, isOwner }: { canManage: boolean; isOwner: boolean }) {
   const [board, setBoard] = useState<LoyaltyBoard | null>(null)
   const [query, setQuery] = useState('')
   const [detail, setDetail] = useState<LoyaltyCustomerDetail | null>(null)
@@ -119,6 +119,38 @@ export function LoyaltyView({ canManage }: { canManage: boolean }) {
         }),
       })
       await open(detail.customer.id)
+      await load(query)
+    } catch (e) {
+      setError(errorText(e))
+    } finally {
+      setBusy('')
+    }
+  }
+
+  // Erasing a card takes the person out of the programme for good: their
+  // ledger and their unspent rewards go with it. Only the owner may do it, and
+  // the audit page can put the card back for seven days.
+  async function removeCard() {
+    if (!detail) return
+    const name = detail.customer.name
+    const reason = prompt(`سبب حذف بطاقة ${name} نهائيًا؟`) || ''
+    if (!reason.trim()) return
+    if (
+      !confirm(
+        'ستُحذف البطاقة وكل حركات نقاطها ومكافآتها، وتُفصل عن حجوزاتها وجلساتها وفواتيرها. يبقى الحذف في سجل التدقيق ويمكن التراجع عنه سبعة أيام. متابعة؟',
+      )
+    )
+      return
+    setBusy('delete')
+    setError('')
+    setNotice('')
+    try {
+      await api(`/api/loyalty/customers/${detail.customer.id}`, {
+        method: 'DELETE',
+        body: JSON.stringify({ reason }),
+      })
+      setDetail(null)
+      setNotice(`حُذفت بطاقة ${name}. يبقى الحذف في سجل التدقيق للتراجع عنه سبعة أيام.`)
       await load(query)
     } catch (e) {
       setError(errorText(e))
@@ -346,6 +378,16 @@ export function LoyaltyView({ canManage }: { canManage: boolean }) {
                   >
                     {detail.customer.status === 'active' ? 'إيقاف البطاقة' : 'تفعيل البطاقة'}
                   </button>
+                  {isOwner && (
+                    <button
+                      className="quiet tiny-btn danger"
+                      type="button"
+                      onClick={() => void removeCard()}
+                      disabled={busy === 'delete'}
+                    >
+                      {busy === 'delete' ? 'جارٍ الحذف…' : 'حذف البطاقة نهائيًا'}
+                    </button>
+                  )}
                 </div>
               )}
 

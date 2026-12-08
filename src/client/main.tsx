@@ -380,7 +380,12 @@ function Shell({
             {view === 'staff' && <StaffView isOwner={staff.role === 'superadmin'} />}
             {view === 'orders' && <OrdersView onReceipt={openReceipt} />}
             {view === 'coupons' && <CouponsView />}
-            {view === 'loyalty' && <LoyaltyView canManage={staff.role !== 'employee'} />}
+            {view === 'loyalty' && (
+              <LoyaltyView
+                canManage={staff.role !== 'employee'}
+                isOwner={staff.role === 'superadmin'}
+              />
+            )}
             {view === 'reports' && <ReportsView />}
             {view === 'login-log' && <DeviceLogView />}
             {view === 'audit' && <AuditLogView />}
