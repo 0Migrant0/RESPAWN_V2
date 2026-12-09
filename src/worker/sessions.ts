@@ -1066,11 +1066,11 @@ export function registerStage2(app: Hono<AppContext>) {
     const body = await c.req.json().catch(() => null)
     const reason =
       typeof body?.reason === 'string' ? body.reason.trim().slice(0, 160) : ''
-    // Handing the money back is a refund like any other: above the owner's
-    // threshold it needs the owner password, exactly as a close refund does.
+    // Any staff member may cancel, paid or not: a session started by mistake
+    // cannot wait for a manager. The money already taken is recorded as a
+    // refund of the net paid amount, so the drawer and the reports show that the
+    // guest got it back, and the audit names the staff member who did it.
     const refundMinor = Math.max(0, Number(session.net_paid) || 0)
-    const approval = await requireApproval(c, refundMinor, body?.approvalSecret)
-    if (!approval.ok) return approval.response
     const method = isPaymentMethod(body?.method)
       ? body.method
       : isPaymentMethod(session.last_method)
@@ -1134,7 +1134,7 @@ export function registerStage2(app: Hono<AppContext>) {
             method,
             reason || 'Session cancelled',
             staff.id,
-            approval.approvedBy,
+            null,
             now,
           ),
         )

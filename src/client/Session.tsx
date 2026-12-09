@@ -201,6 +201,7 @@ export function SessionView({
   // A session opened on the wrong device, table or name never happened, so it is
   // cancelled rather than billed: nothing to pay, no points, devices freed. A
   // payment already taken is recorded as a refund, so the desk hands it back.
+  // Every staff member may cancel, paid or not, with no owner password.
   async function cancelSession() {
     const paid = detail?.totals.paidMinor ?? 0
     const paidText = detail ? money(paid, detail.currency.symbol, detail.currency.decimals) : ''
@@ -214,12 +215,10 @@ export function SessionView({
     setError('')
     try {
       await loader.run('جارٍ إلغاء الجلسة…', async () => {
-        await withOwnerApproval(askOwner, (approvalSecret) =>
-          api(`/api/sessions/${sessionId}/cancel`, {
-            method: 'POST',
-            body: JSON.stringify({ reason, approvalSecret }),
-          }),
-        )
+        await api(`/api/sessions/${sessionId}/cancel`, {
+          method: 'POST',
+          body: JSON.stringify({ reason }),
+        })
         onBack()
       }, { note: 'تعود الأجهزة متاحة ولا تُحتسب نقاط.' })
     } catch (e) {
