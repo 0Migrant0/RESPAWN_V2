@@ -325,6 +325,59 @@ td[dir="ltr"], th[dir="ltr"] { text-align: end; }
 .drag-handle:active { cursor: grabbing; }
 .admin-row.dragging { opacity: 0.55; background: var(--panel-2); }
 
+/* Saving a new menu order: a soft screen stops the list while the server
+   takes the sequence, and the bars move to show that work is going on. */
+.order-loader {
+  position: fixed; inset: 0; z-index: 70;
+  display: grid; place-items: center; padding: 20px;
+  background:
+    radial-gradient(520px 300px at 50% 45%, rgba(53, 182, 255, 0.12), transparent 70%),
+    rgba(4, 7, 12, 0.78);
+  backdrop-filter: blur(6px);
+  animation: order-fade 180ms ease-out both;
+}
+.order-loader-card {
+  position: relative; overflow: hidden;
+  width: min(300px, 100%);
+  display: flex; flex-direction: column; align-items: center; gap: 10px;
+  padding: 26px 22px 22px; text-align: center;
+  background: linear-gradient(180deg, rgba(19, 28, 41, 0.96), rgba(10, 15, 23, 0.98));
+  border: 1px solid var(--line); border-radius: 20px;
+  box-shadow: 0 26px 70px rgba(0, 0, 0, 0.55);
+  animation: order-pop 280ms cubic-bezier(0.22, 1.2, 0.36, 1) both;
+}
+.order-loader-card strong { font-size: 15px; }
+.order-loader-stack { display: flex; flex-direction: column; gap: 5px; width: 64px; margin-bottom: 4px; }
+.order-loader-stack span {
+  height: 6px; border-radius: 4px;
+  background: linear-gradient(90deg, rgba(53, 182, 255, 0.2), var(--blue));
+  transform-origin: 0 50%;
+  animation: order-bar 1.15s ease-in-out infinite;
+}
+.order-loader-stack span:nth-child(2) { margin-inline-start: 10px; }
+.order-loader-stack span:nth-child(3) { margin-inline-start: 20px; }
+.order-loader-stack span:nth-child(4) { margin-inline-start: 8px; }
+/* A thin light crosses the card, so the wait reads as motion, not a freeze. */
+.order-loader-card::after {
+  content: ''; position: absolute; inset: 0; pointer-events: none;
+  background: linear-gradient(100deg, transparent 25%, rgba(53, 182, 255, 0.16) 50%, transparent 75%);
+  transform: translateX(-100%);
+  animation: order-sheen 1.4s ease-in-out infinite;
+}
+@keyframes order-fade { from { opacity: 0; } to { opacity: 1; } }
+@keyframes order-pop {
+  from { opacity: 0; transform: translateY(10px) scale(0.96); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes order-bar {
+  0%, 100% { transform: scaleX(0.45); opacity: 0.4; }
+  45% { transform: scaleX(1); opacity: 1; }
+}
+@keyframes order-sheen { from { transform: translateX(-100%); } to { transform: translateX(100%); } }
+@media (prefers-reduced-motion: reduce) {
+  .order-loader, .order-loader-card, .order-loader-stack span, .order-loader-card::after { animation: none; }
+}
+
 /* One row for every admin list: a name and a few small facts at the start
    edge, then its buttons. The fields live in an edit popup, so a row stays on
    one line on a phone. A long name is cut with an ellipsis, never wrapped. */

@@ -185,6 +185,11 @@ function ProductRow({
   )
 }
 
+// A fast save must not blink the loader: it waits a moment before it shows,
+// and then stays long enough to read as motion.
+const ORDER_LOADER_DELAY_MS = 180
+const ORDER_LOADER_MIN_MS = 520
+
 export function MenuView() {
   const [catalog, setCatalog] = useState<MenuCatalog | null>(null)
   const [error, setError] = useState('')
@@ -196,7 +201,12 @@ export function MenuView() {
   // finger before it is saved.
   const [dragId, setDragId] = useState('')
   const [preview, setPreview] = useState<string[]>([])
+  // True from the drop until the server order comes back, so the loader
+  // covers the list instead of leaving the old order on screen.
+  const [savingOrder, setSavingOrder] = useState(false)
   const listRef = useRef<HTMLDivElement | null>(null)
+  const loaderTimer = useRef<number | null>(null)
+  const loaderShownAt = useRef(0)
 
   const load = useCallback(async () => {
     const result = await api<MenuCatalog>('/api/admin/menu')
@@ -210,6 +220,10 @@ export function MenuView() {
   useEffect(() => {
     load().catch((e) => setError(errorText(e)))
   }, [load])
+
+  useEffect(() => () => {
+    if (loaderTimer.current !== null) window.clearTimeout(loaderTimer.current)
+  }, [])
 
   async function add(event: React.FormEvent) {
     event.preventDefault()
@@ -274,15 +288,55 @@ export function MenuView() {
     setPreview(next)
   }
 
+  function startOrderLoader() {
+    loaderTimer.current = window.setTimeout(() => {
+      loaderTimer.current = null
+      loaderShownAt.current = Date.now()
+      setSavingOrder(true)
+    }, ORDER_LOADER_DELAY_MS)
+  }
+
+  function finishOrderLoader() {
+    // Drop the drag preview and the loader in the same step, so the rows move
+    // to the saved order behind the screen that is leaving.
+    const hide = () => {
+      setPreview([])
+      setSavingOrder(false)
+    }
+    const timer = loaderTimer.current
+    if (timer !== null) {
+      // The save was fast, so the loader never showed: no blink at all.
+      window.clearTimeout(timer)
+      loaderTimer.current = null
+      hide()
+      return
+    }
+    const left = ORDER_LOADER_MIN_MS - (Date.now() - loaderShownAt.current)
+    if (left <= 0) {
+      hide()
+      return
+    }
+    window.setTimeout(hide, left)
+  }
+
   async function endDrag() {
     const held = dragId
     const next = preview
     setDragId('')
-    setPreview([])
-    if (!held || !next.length) return
+    if (!held || !next.length) {
+      setPreview([])
+      return
+    }
     const saved = products.map((product) => product.id)
-    if (next.every((id, index) => id === saved[index])) return
-    setBusy(true)
+    if (next.every((id, index) => id === saved[index])) {
+      setPreview([])
+      return
+    }
+    // Keep the preview until the new order is loaded, so the rows never jump
+    // back to the old order for a moment under the loader.
+    startOrderLoader()
+    setError('')
+    setNotice('')
     try {
       await api('/api/admin/menu/order', {
         method: 'PATCH',
@@ -294,7 +348,7 @@ export function MenuView() {
       setError(errorText(e))
       await load()
     } finally {
-      setBusy(false)
+      finishOrderLoader()
     }
   }
 
@@ -370,7 +424,7 @@ export function MenuView() {
           <h3>ترتيب الأصناف</h3>
           <span className="pill">{shown.length} صنف</span>
         </div>
-        <div className="menu-list" ref={listRef}>
+        <div className="menu-list" ref={listRef} aria-busy={savingOrder}>
           {shown.length ? (
             shown.map((product) => (
               <ProductRow
@@ -392,6 +446,20 @@ export function MenuView() {
           )}
         </div>
       </section>
+
+      {savingOrder && (
+        <div className="order-loader" role="status" aria-live="polite">
+          <div className="order-loader-card">
+            <div className="order-loader-stack" aria-hidden="true">
+              {[0, 1, 2, 3].map((index) => (
+                <span key={index} style={{ animationDelay: `${index * 0.12}s` }} />
+              ))}
+            </div>
+            <strong>جارٍ حفظ ترتيب الأصناف…</strong>
+            <p className="muted tiny">نثبّت الترتيب الجديد في الطلبات والجلسات.</p>
+          </div>
+        </div>
+      )}
 
       {editing && (
         <EditProductDialog
