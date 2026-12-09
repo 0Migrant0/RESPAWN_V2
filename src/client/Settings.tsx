@@ -274,6 +274,7 @@ export function SettingsView({
           <label className="wide">
             عنوان المحفظة
             <input
+              className="ph-ar"
               dir="ltr"
               maxLength={120}
               value={walletAddress}

@@ -156,6 +156,79 @@ tbody tr:last-child td { border-bottom: 0; }
 .chips { display: flex; flex-wrap: wrap; gap: 8px; }
 .chip { border: 1px solid var(--line); background: rgba(255, 255, 255, 0.03); border-radius: 9px; padding: 7px 10px; font-size: 12px; color: #c4d2e4; }
 
+/* Audit: a colour-coded timeline. The edge and the tag name the kind of
+   action before the eye reads the words, and each change is a small chip. */
+/* The title, the day chips and the filters sit on one centred axis, so the
+   top of the page reads as one block instead of three ragged edges. */
+.audit-head {
+  display: flex; flex-direction: column; align-items: center; gap: 6px;
+  text-align: center; margin-bottom: 16px;
+}
+.audit-head h3 { margin: 0; }
+.audit-head p { margin: 0; max-width: 62ch; }
+.audit-days { justify-content: center; margin-bottom: 10px; }
+.audit-range {
+  display: flex; align-items: center; justify-content: center; flex-wrap: wrap;
+  gap: 8px; margin: 0 0 14px; color: var(--muted); font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.audit-legend {
+  display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+.audit-tag {
+  display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px;
+  border-radius: 999px; border: 1px solid var(--line); color: #c4d2e4;
+  font-size: 10.5px; line-height: 1.6; white-space: nowrap;
+}
+.audit-tag::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.audit-tag.tone-money { color: #a8f0d2; border-color: rgba(70, 214, 160, 0.4); background: rgba(70, 214, 160, 0.1); }
+.audit-tag.tone-danger { color: #ffb4b4; border-color: rgba(255, 107, 107, 0.4); background: rgba(255, 107, 107, 0.1); }
+.audit-tag.tone-session { color: #bfe6ff; border-color: rgba(53, 182, 255, 0.4); background: rgba(53, 182, 255, 0.1); }
+.audit-tag.tone-people { color: #ffd2ae; border-color: rgba(255, 138, 61, 0.4); background: rgba(255, 138, 61, 0.1); }
+.audit-tag.tone-booking { color: #dcc9ff; border-color: rgba(183, 140, 255, 0.4); background: rgba(183, 140, 255, 0.1); }
+.audit-tag.tone-system { color: #c4d2e4; border-color: rgba(139, 155, 178, 0.4); background: rgba(139, 155, 178, 0.1); }
+
+.audit-list { display: flex; flex-direction: column; gap: 10px; }
+.audit-entry {
+  display: grid; grid-template-columns: 128px minmax(0, 1fr) auto; gap: 16px;
+  align-items: start; padding: 14px 16px; border: 1px solid var(--line);
+  border-inline-start: 4px solid var(--line); border-radius: 14px;
+  background: var(--panel);
+}
+.audit-entry.tone-money { border-inline-start-color: var(--green); background: linear-gradient(180deg, rgba(70, 214, 160, 0.05), var(--panel) 65%); }
+.audit-entry.tone-danger { border-inline-start-color: var(--danger); background: linear-gradient(180deg, rgba(255, 107, 107, 0.05), var(--panel) 65%); }
+.audit-entry.tone-session { border-inline-start-color: var(--blue); background: linear-gradient(180deg, rgba(53, 182, 255, 0.05), var(--panel) 65%); }
+.audit-entry.tone-people { border-inline-start-color: var(--orange); background: linear-gradient(180deg, rgba(255, 138, 61, 0.05), var(--panel) 65%); }
+.audit-entry.tone-booking { border-inline-start-color: #b78cff; background: linear-gradient(180deg, rgba(183, 140, 255, 0.05), var(--panel) 65%); }
+.audit-rail {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 6px;
+  padding-inline-end: 14px; border-inline-end: 1px solid var(--line);
+}
+.audit-time { color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.audit-main { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.audit-title { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
+.audit-title strong { font-size: 14px; }
+.audit-code {
+  font-family: ui-monospace, "SFMono-Regular", Menlo, monospace; font-size: 10.5px;
+  color: var(--muted); background: rgba(255, 255, 255, 0.04); border: 1px solid var(--line);
+  border-radius: 6px; padding: 1px 6px; direction: ltr;
+}
+.audit-meta { display: flex; flex-wrap: wrap; gap: 4px 10px; color: var(--muted); font-size: 12px; }
+.audit-actor { color: #d9e2ee; font-weight: 600; }
+.audit-role { color: #a9b8cc; }
+.audit-dot { color: #55657a; }
+.audit-changes { list-style: none; display: flex; flex-wrap: wrap; gap: 6px; margin: 2px 0 0; padding: 0; }
+.audit-changes li {
+  display: inline-flex; align-items: baseline; gap: 5px; padding: 3px 8px;
+  border: 1px solid var(--line); border-radius: 8px; background: #0a111a;
+  font-size: 11px; max-width: 100%;
+}
+.audit-changes span { color: var(--muted); white-space: nowrap; }
+.audit-changes b { font-weight: 600; color: #d9e2ee; overflow-wrap: anywhere; }
+.audit-side { display: flex; align-items: flex-start; justify-content: flex-end; }
+.audit-side .tiny-btn { min-width: 64px; }
+
 .empty { text-align: center; padding: 46px 24px; display: flex; flex-direction: column; align-items: center; gap: 8px; }
 .stage { font-size: 11px; letter-spacing: 2px; color: var(--orange); border: 1px solid rgba(255, 138, 61, 0.3); background: rgba(255, 138, 61, 0.1); padding: 4px 9px; border-radius: 999px; }
 
@@ -167,6 +240,10 @@ tbody tr:last-child td { border-bottom: 0; }
 .input:focus, .select:focus { outline: none; border-color: rgba(53, 182, 255, 0.6); box-shadow: 0 0 0 3px rgba(53, 182, 255, 0.12); }
 .input.compact, .select.compact { padding: 8px 10px; font-size: 12px; width: auto; min-width: 120px; }
 .input.seats { max-width: 84px; }
+/* Arabic hint text reads from the right, also in a field set to Latin.
+   Use .ph-ar only on text fields whose hint is Arabic, never on a field
+   that holds a code or a number. The rule stops when typing starts. */
+input.ph-ar:placeholder-shown { direction: rtl; text-align: right; }
 .select { appearance: none; background-image: linear-gradient(45deg, transparent 50%, var(--muted) 50%), linear-gradient(135deg, var(--muted) 50%, transparent 50%); background-position: calc(100% - 16px) 50%, calc(100% - 11px) 50%; background-size: 5px 5px; background-repeat: no-repeat; padding-inline-end: 30px; }
 .select.compact { padding-inline-end: 26px; }
 [dir="rtl"] .select { background-position: 11px 50%, 16px 50%; }
@@ -220,12 +297,47 @@ td[dir="ltr"], th[dir="ltr"] { text-align: end; }
 .inline-form .input { flex: 1 1 200px; }
 .inline-form .select { flex: 0 1 170px; }
 .inline-form .primary { flex: none; }
+/* Audit filters: one centred row under the day chips. */
+.inline-form.audit-filters { justify-content: center; align-items: center; margin-bottom: 14px; }
+.inline-form.audit-filters .select { flex: 0 1 220px; }
+.inline-form.audit-filters .input { flex: 0 1 260px; }
 .admin-list { display: flex; flex-direction: column; }
 .admin-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 10px 0; border-top: 1px solid var(--line); }
 .admin-row:first-child { border-top: 0; }
 .admin-main { display: flex; align-items: center; gap: 8px; flex: 1 1 340px; min-width: 0; }
 .admin-controls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .admin-row .error { flex-basis: 100%; margin: 0; }
+
+/* Menu order: hold the grip and drag the row; the arrows are gone. */
+.drag-handle {
+  flex: none;
+  border: 1px solid var(--line);
+  background: var(--panel-2);
+  color: var(--muted);
+  border-radius: 8px;
+  padding: 5px 8px;
+  font-size: 14px;
+  line-height: 1;
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+}
+.drag-handle:active { cursor: grabbing; }
+.admin-row.dragging { opacity: 0.55; background: var(--panel-2); }
+
+/* One row for every admin list: a name and a few small facts at the start
+   edge, then its buttons. The fields live in an edit popup, so a row stays on
+   one line on a phone. A long name is cut with an ellipsis, never wrapped. */
+.menu-list, .admin-list { display: flex; flex-direction: column; }
+.row-line { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 10px 0; border-top: 1px solid var(--line); }
+.row-line:first-child { border-top: 0; }
+.row-line-main { display: flex; flex-direction: column; gap: 4px; flex: 1 1 auto; min-width: 0; }
+.row-line-name { font-size: 14px; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.row-line-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.row-line-actions { display: flex; align-items: center; gap: 6px; flex: none; }
+.row-line .error { flex-basis: 100%; margin: 0; }
+.row-line.dragging { opacity: 0.55; background: var(--panel-2); border-radius: 8px; }
+.menu-add .input { flex: 1 1 190px; }
 .staff-row .admin-main { flex-wrap: wrap; }
 .staff-name { max-width: 170px; }
 .staff-id { max-width: 200px; }
@@ -445,12 +557,30 @@ td[dir="ltr"], th[dir="ltr"] { text-align: end; }
 /* Orders desk + coupons */
 .order-grid { display: grid; grid-template-columns: 300px minmax(0, 1fr); gap: 16px; align-items: start; }
 .order-grid .card { min-width: 0; }
+/* One bar at the top: the counts, one short note, and the only button the
+   desk needs to start work. No heading, because the top bar already names
+   the screen. */
+.orders-bar { display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; }
+.orders-bar-info { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.orders-bar .orders-new { flex: none; white-space: nowrap; }
 .order-list { display: flex; flex-direction: column; gap: 8px; }
-.order-pick { display: flex; flex-direction: column; gap: 4px; text-align: start; background: #0a111a; border: 1px solid var(--line); border-radius: 12px; padding: 11px 12px; color: #c4d2e4; font-family: inherit; }
+/* One line per open order: time, what is in it, then the total. */
+.order-pick { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 10px; text-align: start; background: #0a111a; border: 1px solid var(--line); border-radius: 12px; padding: 11px 12px; color: #c4d2e4; font-family: inherit; }
 .order-pick:hover { border-color: #2c3d53; }
 .order-pick.active { border-color: rgba(53, 182, 255, 0.5); background: var(--blue-soft); }
-.order-pick strong { color: var(--text); font-size: 13px; }
-.order-pick-meta { display: flex; justify-content: space-between; gap: 8px; font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.order-pick-time { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.order-pick-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
+.order-pick-total { font-size: 13px; font-weight: 700; color: #dff4ff; font-variant-numeric: tabular-nums; }
+/* A closed block for the parts of the page most orders never touch. */
+.orders-fold { border: 1px dashed var(--line); border-radius: 12px; padding: 10px 12px; }
+.orders-fold > summary { display: flex; align-items: center; justify-content: space-between; gap: 8px; cursor: pointer; list-style: none; font-size: 12px; color: #c4d2e4; }
+.orders-fold > summary::-webkit-details-marker { display: none; }
+.orders-fold > summary::after { content: "+"; color: var(--muted); font-size: 15px; line-height: 1; }
+.orders-fold[open] > summary::after { content: "−"; }
+.orders-fold > * + * { margin-top: 10px; }
+.orders-fold .custom-item { margin: 0; padding: 0; border: 0; }
+.receipts-fold { border-style: solid; }
+.order-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 14px; }
 .coupon-form { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 12px; border-top: 1px dashed var(--line); padding-top: 10px; }
 .coupon-form .input { flex: 1 1 150px; max-width: 210px; text-transform: uppercase; }
 .coupon-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 290px), 1fr)); gap: 12px; }
@@ -664,12 +794,47 @@ td[dir="ltr"], th[dir="ltr"] { text-align: end; }
   .form-actions { flex-direction: column; gap: 8px; }
   .form-actions > * { width: 100%; }
   .section-head { flex-wrap: wrap; }
+  /* One line per row on a phone: secondary facts leave the row (they stay in
+     the edit popup), the buttons and the pill lose their padding, and the
+     meta line clips instead of pushing the row wider. */
+  .row-line { gap: 7px; padding: 10px 0; }
+  .row-line-main { gap: 3px; }
+  .row-line-meta { gap: 4px; flex-wrap: nowrap; overflow: hidden; }
+  .row-line-actions { gap: 4px; }
+  .row-line-actions .tiny-btn { padding: 4px 7px; font-size: 11px; }
+  .row-line .pill { font-size: 10px; padding: 2px 6px; }
+  .row-line-id, .row-line-when, .row-line-live { display: none; }
+  .menu-add .input, .menu-add .select, .menu-add .product-price, .menu-add .primary { flex: 1 1 100%; }
   .day-nav { width: 100%; }
   .day-nav input[type="date"] { flex: 1 1 140px; min-width: 0; max-width: 100%; }
   .check-grid label { min-height: 40px; align-items: center; }
   .check-grid, .loyalty-list, .card-field-list, .sidebar nav { overscroll-behavior: contain; }
   .coupon-apply { display: flex; flex-direction: column; align-items: stretch; gap: 10px; }
   .coupon-apply .coupon-entry .input { max-width: none; }
+  /* The coupon code and its button stay on one row. The column layout above
+     would turn the field's 150px flex basis into a 150px height. */
+  .coupon-form { flex-direction: row; align-items: center; flex-wrap: nowrap; gap: 8px; }
+  .coupon-form .input { flex: 1 1 auto; width: auto; max-width: none; min-width: 0; min-height: 44px; }
+  .coupon-form .tag, .coupon-form .muted { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .coupon-form button { flex: none; white-space: nowrap; }
+  /* Orders on a phone: one line per open order, no sideways table, and the
+     settle button stays at the bottom of the card, near the thumb. */
+  .order-pick { padding: 10px 11px; min-height: 48px; gap: 8px; }
+  .order-pick-name { font-size: 12.5px; }
+  .orders-bar { align-items: stretch; }
+  .orders-bar-info { gap: 6px; }
+  .orders-bar .orders-new { width: 100%; }
+  .order-actions {
+    position: sticky; bottom: calc(66px + env(safe-area-inset-bottom)); z-index: 15;
+    flex-direction: column-reverse; padding: 8px; border: 1px solid var(--line);
+    border-radius: 12px; background: linear-gradient(180deg, rgba(14, 21, 32, 0.94), var(--panel));
+    box-shadow: 0 -10px 24px rgba(0, 0, 0, 0.35);
+  }
+  .order-actions > * { width: 100%; min-height: 48px; margin: 0; }
+  .items-table th.items-seq, .items-table td.items-seq,
+  .items-table th.items-unit, .items-table td.items-unit { display: none; }
+  .items-table td { padding: 10px 6px; }
+  .items-table td strong { font-size: 12.5px; }
   .rate-row { gap: 10px 12px; }
 
   .modal-backdrop { align-items: end; padding: 0; }
@@ -733,6 +898,24 @@ td[dir="ltr"], th[dir="ltr"] { text-align: end; }
     background: #0a111a; border: 1px solid var(--line); border-radius: 10px; color: #c4d2e4;
   }
   .sheet-item.active { border-color: rgba(53, 182, 255, 0.5); background: var(--blue-soft); color: #dff1ff; }
+}
+
+@media (max-width: 560px) {
+  /* One column: the tag and time make a header line, the undo button sits at
+     the end of the entry, and the raw action code leaves the phone. */
+  .audit-entry { grid-template-columns: minmax(0, 1fr) auto; gap: 10px; padding: 12px; }
+  .audit-rail {
+    grid-column: 1 / -1; flex-direction: row; align-items: center; justify-content: space-between;
+    gap: 8px; padding: 0 0 8px; border-inline-end: 0; border-bottom: 1px solid var(--line);
+  }
+  .audit-main { grid-column: 1; }
+  .audit-side { grid-column: 2; grid-row: 2; align-self: end; }
+  .audit-title strong { font-size: 13.5px; }
+  .audit-code { display: none; }
+  .audit-changes li { font-size: 10.5px; }
+  .audit-head p { max-width: none; }
+  .inline-form.audit-filters .input,
+  .inline-form.audit-filters .select { flex: 1 1 100%; }
 }
 
 /* Narrow phones: the gate and the price book stop keeping two columns. */

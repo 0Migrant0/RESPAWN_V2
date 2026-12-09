@@ -504,7 +504,7 @@ export function CloseDialog({
                   max={balance / 10 ** decimals}
                   step={decimals ? '0.01' : '1'}
                   value={amount}
-                  placeholder="اتركه فارغًا للإغلاق دون دفعة"
+                  placeholder="بلا دفعة"
                   onChange={(e) => setAmount(e.target.value)}
                 />
                 <small>حتى {fmt(balance)} — لا يمكن تحصيل أكثر من المتبقي.</small>

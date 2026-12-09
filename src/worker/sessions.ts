@@ -1,7 +1,7 @@
 import type { Hono } from 'hono'
 import { canManage, fail, nowIso, audit, type AppContext } from './context'
 import { getSettings, legacyInsert } from './db'
-import { quoteSession, type Quote } from './billing'
+import { isPaymentMethod, quoteSession, type Quote } from './billing'
 import { applySessionCouponToQuote } from './coupons'
 import { requireApproval } from './approval'
 import { sessionAttention } from './sessionAttention'
@@ -518,14 +518,11 @@ export function registerStage2(app: Hono<AppContext>) {
           type_code: string
         }>(),
       c.env.DB.prepare(
+        // Same order as the menu page: one list for the whole menu.
         `SELECT p.id, p.name, p.price_minor, c.name AS category
            FROM products p JOIN product_categories c ON c.id = p.category_id
-           LEFT JOIN (SELECT product_id, SUM(qty) AS qty
-                        FROM order_items
-                       WHERE product_id IS NOT NULL AND status = 'active'
-                       GROUP BY product_id) sold ON sold.product_id = p.id
           WHERE p.available = 1 AND p.deleted_at IS NULL
-          ORDER BY COALESCE(sold.qty, 0) DESC, c.sort_order, p.sort_order, p.name COLLATE NOCASE`,
+          ORDER BY p.sort_order, p.name COLLATE NOCASE`,
       ).all<{ id: string; name: string; price_minor: number; category: string }>(),
       getSettings(c.env.DB),
       c.env.DB.prepare(
@@ -1037,31 +1034,51 @@ export function registerStage2(app: Hono<AppContext>) {
   // cancelled instead of closed, so nothing is billed, no points land and the
   // devices go back on the floor. Any staff member can undo it — waiting for a
   // manager would leave the mistake running and the device locked. Money that
-  // has already changed hands is the one thing that stops it: that visit is
-  // closed like any other, not erased.
+  // has already changed hands is not erased: a payment taken on the visit is
+  // recorded as a refund of the same amount, so the drawer and the reports show
+  // that the guest got the money back.
   app.post('/api/sessions/:id/cancel', async (c) => {
     const staff = c.get('staff')
     const id = c.req.param('id')
     const session = await c.env.DB.prepare(
       `SELECT ps.id, ps.status, ps.paid_minor,
-              (SELECT COUNT(*) FROM payments p
-                WHERE p.session_id = ps.id AND p.voided_at IS NULL) AS payments
+              (SELECT COALESCE(SUM(CASE WHEN p.direction = 1
+                                        THEN p.amount_minor ELSE -p.amount_minor END), 0)
+                 FROM payments p
+                WHERE p.session_id = ps.id AND p.voided_at IS NULL) AS net_paid,
+              (SELECT p.method FROM payments p
+                WHERE p.session_id = ps.id AND p.voided_at IS NULL
+                ORDER BY p.created_at DESC LIMIT 1) AS last_method
          FROM play_sessions ps WHERE ps.id = ?`,
     )
       .bind(id)
-      .first<{ id: string; status: string; paid_minor: number; payments: number }>()
+      .first<{
+        id: string
+        status: string
+        paid_minor: number
+        net_paid: number
+        last_method: string | null
+      }>()
     if (!session) return fail(c, 404, 'session', 'Session not found.')
     if (session.status !== 'open')
       return fail(c, 409, 'closed', 'This session is already closed.')
-    if (Number(session.payments) > 0 || Number(session.paid_minor) > 0)
-      return fail(c, 409, 'paid', 'This session has a payment; close it instead.')
 
     const body = await c.req.json().catch(() => null)
     const reason =
       typeof body?.reason === 'string' ? body.reason.trim().slice(0, 160) : ''
+    // Handing the money back is a refund like any other: above the owner's
+    // threshold it needs the owner password, exactly as a close refund does.
+    const refundMinor = Math.max(0, Number(session.net_paid) || 0)
+    const approval = await requireApproval(c, refundMinor, body?.approvalSecret)
+    if (!approval.ok) return approval.response
+    const method = isPaymentMethod(body?.method)
+      ? body.method
+      : isPaymentMethod(session.last_method)
+        ? session.last_method
+        : 'cash'
     const now = nowIso()
     try {
-      await c.env.DB.batch([
+      const statements: D1PreparedStatement[] = [
         c.env.DB.prepare(
           `UPDATE play_sessions
               SET status = 'void', ended_at = ?, closed_by = ?, close_reason = 'void',
@@ -1091,7 +1108,37 @@ export function registerStage2(app: Hono<AppContext>) {
               SET status = 'waiting', session_id = NULL, seated_at = NULL, updated_at = ?
             WHERE session_id = ? AND status = 'seated'`,
         ).bind(now, id),
-      ])
+        // A coupon spent on the erased visit goes back to the customer.
+        c.env.DB.prepare(
+          `UPDATE coupons SET used_count = CASE WHEN used_count > 0 THEN used_count - 1 ELSE 0 END,
+             updated_at = ?
+            WHERE id IN (SELECT coupon_id FROM coupon_redemptions
+                          WHERE session_id = ? AND voided_at IS NULL)`,
+        ).bind(now, id),
+        c.env.DB.prepare(
+          `UPDATE coupon_redemptions SET voided_at = ?
+            WHERE session_id = ? AND voided_at IS NULL`,
+        ).bind(now, id),
+      ]
+      if (refundMinor > 0)
+        statements.push(
+          c.env.DB.prepare(
+            `INSERT INTO payments
+               (id, session_id, amount_minor, direction, kind, method, note,
+                taken_by, approved_by, created_at)
+             VALUES (?, ?, ?, -1, 'refund', ?, ?, ?, ?, ?)`,
+          ).bind(
+            crypto.randomUUID(),
+            id,
+            refundMinor,
+            method,
+            reason || 'Session cancelled',
+            staff.id,
+            approval.approvedBy,
+            now,
+          ),
+        )
+      await c.env.DB.batch(statements)
     } catch (error) {
       console.error('session cancel failed', error)
       return fail(c, 409, 'cancel', 'Could not cancel the session. Please retry.')
@@ -1102,8 +1149,8 @@ export function registerStage2(app: Hono<AppContext>) {
       'play_sessions',
       id,
       { status: 'open' },
-      { status: 'void', reason: reason || null },
+      { status: 'void', reason: reason || null, refundMinor, method },
     )
-    return c.json({ cancelled: true })
+    return c.json({ cancelled: true, refundMinor })
   })
 }

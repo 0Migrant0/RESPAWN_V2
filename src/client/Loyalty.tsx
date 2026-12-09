@@ -214,7 +214,7 @@ export function LoyaltyView({ canManage, isOwner }: { canManage: boolean; isOwne
           بحث
           <input
             value={query}
-            placeholder="اسم العميل أو رقم الهاتف أو LY-XXXX-XXXX"
+            placeholder="اسم أو هاتف أو رمز البطاقة"
             onChange={(event) => setQuery(event.target.value)}
           />
         </label>
@@ -276,10 +276,11 @@ export function LoyaltyView({ canManage, isOwner }: { canManage: boolean; isOwne
               <label>
                 الهاتف
                 <input
+                  className="ph-ar"
                   dir="ltr"
                   value={form.phone}
                   maxLength={24}
-                  placeholder="اختياري"
+                  placeholder="الهاتف (اختياري)"
                   onChange={(event) => setForm({ ...form, phone: event.target.value })}
                 />
               </label>

@@ -222,6 +222,7 @@ export type MenuProductRow = {
   priceMinor: number
   available: boolean
   categoryId: string
+  category: string
 }
 
 export type MenuCategory = {
@@ -230,11 +231,13 @@ export type MenuCategory = {
   nameEn: string | null
   kind: string
   active: boolean
-  products: MenuProductRow[]
+  count: number
 }
 
 export type MenuCatalog = {
   categories: MenuCategory[]
+  // One flat list in the owner's order, across every category.
+  products: MenuProductRow[]
   currency: { symbol: string; decimals: number }
 }
 
@@ -591,6 +594,7 @@ export type AuditLogPage = {
   from: string
   to: string
   timezone: string
+  currency: { symbol: string; decimals: number }
   entries: AuditEntry[]
 }
 

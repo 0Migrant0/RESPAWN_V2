@@ -92,7 +92,7 @@ function EntryForm({
             value={notes}
             maxLength={300}
             onChange={(e) => setNotes(e.target.value)}
-            placeholder="قريب من الشاشة، عيد ميلاد…"
+            placeholder="مثال: قرب الشاشة، عيد ميلاد"
           />
         </label>
         {loyaltyEnabled && (

@@ -1,10 +1,8 @@
 import { useCallback, useEffect, useState } from 'react'
-import type { CounterOrder, OrderBoard, OrderKind, OrderMenuItem } from '../shared/types'
+import type { CounterOrder, OrderBoard } from '../shared/types'
 import { api, errorText, formatTime, METHOD_AR, money, rtlJoin, toMajor, toMinor, withOwnerApproval } from './lib'
 import { useOwnerApproval } from './OwnerApproval'
 import { emptySelection, LoyaltyRedeem, type LoyaltySelection } from './LoyaltyRedeem'
-
-const KIND_AR: Record<OrderKind, string> = { counter: 'كاشير', takeaway: 'سفري' }
 
 const timeShort = (iso: string) => formatTime(iso)
 
@@ -113,8 +111,7 @@ function SettleDialog({
           <div>
             <h3>تحصيل الطلب</h3>
             <p className="muted tiny">
-              {KIND_AR[order.kind]} · {order.tableName || 'بدون طاولة'} ·{' '}
-              {order.itemsCount} صنف
+              {timeShort(order.createdAt)} · {order.itemsCount} صنف
             </p>
           </div>
           <button type="button" className="quiet tiny-btn" onClick={onClose} disabled={busy}>
@@ -182,10 +179,11 @@ function SettleDialog({
                 <label className="wide">
                   المرجع (اختياري)
                   <input
+                    className="ph-ar"
                     dir="ltr"
                     value={row.reference}
                     onChange={(e) => update(index, { reference: e.target.value })}
-                    placeholder="رقم الحوالة أو آخر أرقام البطاقة"
+                    placeholder="رقم الحوالة أو البطاقة"
                   />
                 </label>
                 {rows.length > 1 && (
@@ -236,8 +234,6 @@ export function OrdersView({ onReceipt }: { onReceipt: (id: string) => void }) {
   const [selectedId, setSelectedId] = useState('')
   const [error, setError] = useState('')
   const [busy, setBusy] = useState('')
-  const [newKind, setNewKind] = useState<OrderKind>('counter')
-  const [newTableId, setNewTableId] = useState('')
   const [productId, setProductId] = useState('')
   const [qty, setQty] = useState('1')
   const [custom, setCustom] = useState({ name: '', qty: '1', price: '' })
@@ -271,14 +267,11 @@ export function OrdersView({ onReceipt }: { onReceipt: (id: string) => void }) {
     await run('create', async () => {
       const result = await api<{ id: string; board: OrderBoard }>('/api/orders', {
         method: 'POST',
-        body: JSON.stringify({
-          kind: newKind,
-          tableId: newKind === 'counter' ? newTableId || null : null,
-        }),
+        // Orders never hold a table: tables belong to the Floor screen.
+        body: JSON.stringify({ kind: 'counter' }),
       })
       setBoard(result.board)
       setSelectedId(result.id)
-      setNewTableId('')
     })
   }
 
@@ -352,7 +345,7 @@ export function OrdersView({ onReceipt }: { onReceipt: (id: string) => void }) {
   }
 
   async function voidOrder(order: CounterOrder) {
-    const reason = prompt(`سبب إلغاء طلب ${KIND_AR[order.kind]}؟`)
+    const reason = prompt('سبب إلغاء الطلب؟')
     if (!reason || !reason.trim()) return
     if (!confirm('إلغاء الطلب بالكامل؟ لا يمكن التراجع.')) return
     await run('void-order', async () => {
@@ -374,70 +367,23 @@ export function OrdersView({ onReceipt }: { onReceipt: (id: string) => void }) {
   const selected =
     board.orders.find((order) => order.id === selectedId) ?? board.orders[0] ?? null
 
-  const groups = new Map<string, OrderMenuItem[]>()
-  for (const item of board.menu) {
-    const list = groups.get(item.category) ?? []
-    list.push(item)
-    groups.set(item.category, list)
-  }
-
   return (
     <div className="stack-lg">
-      <section className="hero">
-        <div>
-          <p className="eyebrow">Counter &amp; takeaway · Orders</p>
-          <h2>الطلبات</h2>
-          <p className="muted">
-            طلبات الكاشير والسفري بدون جلسة لعب: أصناف، كوبون خصم، تحصيل وفاتورة مطبوعة.
-          </p>
-        </div>
-        <div className="hero-badges">
+      <section className="card orders-bar">
+        <div className="orders-bar-info">
           <span className="pill on">{board.counts.open} طلب مفتوح</span>
           <span className="pill">{board.counts.settledToday} فاتورة اليوم</span>
+          <span className="muted tiny">
+            كل طلب يُفتح بدون طاولة. الطاولات تُدار من صفحة «الصالة».
+          </span>
         </div>
-      </section>
-
-      <section className="card">
-        <div className="section-head">
-          <div>
-            <h3>طلب جديد</h3>
-            <p className="muted tiny">
-              السفري لا يحتاج طاولة. طلب الكاشير يمكن ربطه بطاولة حرّة لتمييز مكانه.
-            </p>
-          </div>
-        </div>
-        <div className="inline-form" style={{ marginBottom: 0 }}>
-          <div className="segmented" role="tablist" aria-label="نوع الطلب">
-            {(Object.keys(KIND_AR) as OrderKind[]).map((kind) => (
-              <button
-                key={kind}
-                type="button"
-                role="tab"
-                aria-selected={newKind === kind}
-                className={newKind === kind ? 'active' : ''}
-                onClick={() => setNewKind(kind)}
-              >
-                {KIND_AR[kind]}
-              </button>
-            ))}
-          </div>
-          {newKind === 'counter' && (
-            <select
-              className="select"
-              aria-label="الطاولة"
-              value={newTableId}
-              onChange={(e) => setNewTableId(e.target.value)}
-            >
-              <option value="">بدون طاولة</option>
-              {board.tables.map((table) => (
-                <option key={table.id} value={table.id}>{table.name}</option>
-              ))}
-            </select>
-          )}
-          <button className="primary" onClick={() => void createOrder()} disabled={busy !== ''}>
-            {busy === 'create' ? '…' : 'فتح طلب'}
-          </button>
-        </div>
+        <button
+          className="primary orders-new"
+          onClick={() => void createOrder()}
+          disabled={busy !== ''}
+        >
+          {busy === 'create' ? '…' : '+ فتح طلب'}
+        </button>
       </section>
 
       {error && <p role="alert" className="error">{error}</p>}
@@ -461,15 +407,11 @@ export function OrdersView({ onReceipt }: { onReceipt: (id: string) => void }) {
                   className={selected?.id === order.id ? 'order-pick active' : 'order-pick'}
                   onClick={() => setSelectedId(order.id)}
                 >
-                  <span className="order-pick-meta">
-                    <span>{KIND_AR[order.kind]}</span>
-                    <span dir="ltr">{timeShort(order.createdAt)}</span>
+                  <span className="order-pick-time" dir="ltr">{timeShort(order.createdAt)}</span>
+                  <span className="order-pick-name">
+                    {order.itemsCount} صنف · {order.createdBy}
                   </span>
-                  <strong>{order.tableName || (order.kind === 'takeaway' ? 'سفري' : 'كاشير')}</strong>
-                  <span className="order-pick-meta">
-                    <span>{order.itemsCount} صنف · {order.createdBy}</span>
-                    <span dir="ltr">{fmt(order.totalMinor)}</span>
-                  </span>
+                  <span className="order-pick-total" dir="ltr">{fmt(order.totalMinor)}</span>
                 </button>
               ))}
             </div>
@@ -479,12 +421,9 @@ export function OrdersView({ onReceipt }: { onReceipt: (id: string) => void }) {
             <section className="card">
               <div className="section-head">
                 <div>
-                  <h3>
-                    {KIND_AR[selected.kind]} ·{' '}
-                    {selected.tableName || (selected.kind === 'takeaway' ? 'سفري' : 'كاشير')}
-                  </h3>
+                  <h3>طلب {timeShort(selected.createdAt)}</h3>
                   <p className="muted tiny">
-                    فُتح {timeShort(selected.createdAt)} بواسطة {selected.createdBy}
+                    {selected.itemsCount} صنف · فُتح بواسطة {selected.createdBy}
                   </p>
                 </div>
                 <span className="pill" dir="ltr">{fmt(selected.totalMinor)}</span>
@@ -499,14 +438,11 @@ export function OrdersView({ onReceipt }: { onReceipt: (id: string) => void }) {
                       aria-label="الصنف"
                       onChange={(e) => setProductId(e.target.value)}
                     >
-                      {[...groups.entries()].map(([category, items]) => (
-                        <optgroup key={category} label={category}>
-                          {items.map((item) => (
-                            <option key={item.id} value={item.id}>
-                              {rtlJoin([item.name, fmt(item.priceMinor)], ' — ')}
-                            </option>
-                          ))}
-                        </optgroup>
+                      {/* One list in the owner's order, across every category. */}
+                      {board.menu.map((item) => (
+                        <option key={item.id} value={item.id}>
+                          {rtlJoin([item.name, item.category, fmt(item.priceMinor)], ' — ')}
+                        </option>
                       ))}
                     </select>
                     <input
@@ -530,8 +466,9 @@ export function OrdersView({ onReceipt }: { onReceipt: (id: string) => void }) {
               </form>
 
               {board.canManage && (
-                <form className="custom-item" onSubmit={addCustom}>
-                  <span className="tag">صنف مخصص</span>
+                <details className="orders-fold">
+                  <summary>صنف مخصص · لطلب خارج المنيو</summary>
+                  <form className="custom-item" onSubmit={addCustom}>
                   <input
                     className="input"
                     placeholder="اسم الصنف"
@@ -560,19 +497,20 @@ export function OrdersView({ onReceipt }: { onReceipt: (id: string) => void }) {
                     required
                   />
                   <button className="quiet" disabled={busy !== ''}>إضافة</button>
-                </form>
+                  </form>
+                </details>
               )}
 
               <div className="table-wrap items-table">
                 <table>
                   <thead>
-                    <tr><th>#</th><th>الصنف</th><th>الكمية</th><th>السعر</th><th>الإجمالي</th><th /></tr>
+                    <tr><th className="items-seq">#</th><th>الصنف</th><th>الكمية</th><th className="items-unit">السعر</th><th>الإجمالي</th><th /></tr>
                   </thead>
                   <tbody>
                     {selected.items.length ? (
                       selected.items.map((item) => (
                         <tr key={item.id} className={item.status === 'void' ? 'void-row' : ''}>
-                          <td className="muted tiny">{item.seq}</td>
+                          <td className="muted tiny items-seq">{item.seq}</td>
                           <td>
                             <strong>{item.name}</strong>
                             {item.status === 'void' && (
@@ -582,7 +520,7 @@ export function OrdersView({ onReceipt }: { onReceipt: (id: string) => void }) {
                             )}
                           </td>
                           <td>{item.qty}</td>
-                          <td dir="ltr">{fmt(item.unitPriceMinor)}</td>
+                          <td className="items-unit" dir="ltr">{fmt(item.unitPriceMinor)}</td>
                           <td dir="ltr">{fmt(item.lineTotalMinor)}</td>
                           <td>
                             {item.status === 'active' && board.canManage && (
@@ -624,7 +562,7 @@ export function OrdersView({ onReceipt }: { onReceipt: (id: string) => void }) {
                 ) : (
                   <>
                     <input
-                      className="input"
+                      className="input ph-ar"
                       dir="ltr"
                       placeholder="رمز الكوبون"
                       aria-label="رمز الكوبون"
@@ -645,7 +583,7 @@ export function OrdersView({ onReceipt }: { onReceipt: (id: string) => void }) {
                 <div className="grand"><span>الإجمالي</span><strong dir="ltr">{fmt(selected.totalMinor)}</strong></div>
               </div>
 
-              <div className="head-actions">
+              <div className="order-actions">
                 <button
                   className="primary"
                   disabled={busy !== '' || !selected.itemsCount}
@@ -669,13 +607,9 @@ export function OrdersView({ onReceipt }: { onReceipt: (id: string) => void }) {
       )}
 
       <section className="card">
-        <div className="section-head">
-          <div>
-            <h3>فواتير الطلبات اليوم</h3>
-            <p className="muted tiny">آخر فواتير الكاشير والسفري لهذا اليوم.</p>
-          </div>
-          <span className="pill">{board.recent.length}</span>
-        </div>
+        <details className="orders-fold receipts-fold">
+          <summary>فواتير الطلبات اليوم · {board.recent.length}</summary>
+          <p className="muted tiny">آخر فواتير الطلبات لهذا اليوم.</p>
         {board.recent.length ? (
           <div className="table-wrap">
             <table>
@@ -688,7 +622,7 @@ export function OrdersView({ onReceipt }: { onReceipt: (id: string) => void }) {
                     <td dir="ltr">{receipt.number}</td>
                     <td>
                       {receipt.tableName ||
-                        (receipt.kind === 'takeaway' ? 'سفري' : 'كاشير')}
+                        (receipt.kind === 'takeaway' ? 'سفري' : 'مباشر')}
                       {receipt.voidedAt && <span className="muted tiny"> · ملغاة</span>}
                     </td>
                     <td dir="ltr">{timeShort(receipt.issuedAt)}</td>
@@ -710,6 +644,7 @@ export function OrdersView({ onReceipt }: { onReceipt: (id: string) => void }) {
         ) : (
           <p className="muted tiny">لا فواتير طلبات بعد اليوم.</p>
         )}
+        </details>
       </section>
 
       {settling && (

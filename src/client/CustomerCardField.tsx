@@ -140,7 +140,7 @@ export function CustomerCardField({
         autoComplete="off"
         value={value}
         maxLength={60}
-        placeholder="الاسم أو الهاتف أو LY-XXXX-XXXX"
+        placeholder="الاسم أو الهاتف أو الرمز"
         onFocus={() => setOpen(true)}
         onBlur={() => setOpen(false)}
         onKeyDown={(event) => {

@@ -77,8 +77,9 @@ export function registerAuditLog(app: Hono<AppContext>) {
       binds.push(`%${action}%`)
     }
     if (q) {
-      where.push('(a.entity_id LIKE ? OR a.action LIKE ?)')
-      binds.push(`%${q}%`, `%${q}%`)
+      // The desk searches by the person who did it or by the record number.
+      where.push('(a.entity_id LIKE ? OR a.action LIKE ? OR s.full_name LIKE ?)')
+      binds.push(`%${q}%`, `%${q}%`, `%${q}%`)
     }
 
     const rows = await c.env.DB.prepare(
@@ -110,6 +111,7 @@ export function registerAuditLog(app: Hono<AppContext>) {
       from,
       to: today,
       timezone: settings.timezone,
+      currency: { symbol: settings.currency_symbol, decimals: settings.currency_decimals },
       entries: (rows.results ?? []).map((row) => {
         const before = parsed(row.before_json)
         // A delete can only be reversed while its snapshot is in the entry; a

@@ -257,7 +257,7 @@ function Form({
               value={notes}
               maxLength={300}
               onChange={(e) => setNotes(e.target.value)}
-              placeholder="طلب قريب من الشاشة، عيد ميلاد، حاجة خاصة…"
+              placeholder="مثال: قرب الشاشة، عيد ميلاد"
             />
           </label>
         </div>

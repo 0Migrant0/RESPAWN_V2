@@ -42,6 +42,7 @@ function PersonRow({
   const [identifier, setIdentifier] = useState(person.email ?? person.username ?? '')
   const [status, setStatus] = useState<StaffStatus>(person.status)
   const [secret, setSecret] = useState('')
+  const [editing, setEditing] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
@@ -49,14 +50,16 @@ function PersonRow({
   // An admin sees the row but cannot change a manager's account.
   if (!canEdit)
     return (
-      <div className="admin-row">
-        <div className="admin-main">
-          <span className="tag">{ROLE_AR[person.role]}</span>
-          <strong>{person.fullName}</strong>
-          <span className="muted tiny" dir="ltr">{person.email ?? person.username}</span>
-          <span className="tag">{STAFF_STATUS_AR[person.status]}</span>
-          {person.liveSessions > 0 && <span className="pill on">متصل الآن</span>}
-          <span className="muted tiny" dir="ltr">{when(person.lastLoginAt)}</span>
+      <div className="row-line">
+        <div className="row-line-main">
+          <strong className="row-line-name" title={person.fullName}>{person.fullName}</strong>
+          <span className="row-line-meta">
+            <span className="tag">{ROLE_AR[person.role]}</span>
+            <span className="muted tiny row-line-id" dir="ltr">{person.email ?? person.username}</span>
+            <span className="tag">{STAFF_STATUS_AR[person.status]}</span>
+            {person.liveSessions > 0 && <span className="pill on">متصل الآن</span>}
+            <span className="muted tiny row-line-when" dir="ltr">{when(person.lastLoginAt)}</span>
+          </span>
         </div>
       </div>
     )
@@ -83,6 +86,7 @@ function PersonRow({
       setSecret('')
       setNotice(status === 'active' ? 'تم الحفظ' : `الحساب الآن ${STAFF_STATUS_AR[status]}`)
       await onSaved()
+      setEditing(false)
     } catch (e) {
       setError(errorText(e))
     } finally {
@@ -117,83 +121,150 @@ function PersonRow({
   }
 
   return (
-    <div className="admin-row staff-row">
-      <div className="admin-main">
-        <span className="tag">{ROLE_AR[person.role]}</span>
-        <input
-          className="input compact staff-name"
-          value={name}
-          aria-label="اسم الموظف"
-          onChange={(e) => setName(e.target.value)}
-        />
-        <select
-          className="select compact"
-          value={role}
-          aria-label="الدور"
-          onChange={(e) => setRole(e.target.value as RoleOption)}
-        >
-          <option value="employee">موظف</option>
-          <option value="admin">مشرف</option>
-        </select>
-        <input
-          className="input compact staff-id"
-          dir="ltr"
-          value={identifier}
-          aria-label={IDENTIFIER_AR[role]}
-          placeholder={IDENTIFIER_AR[role]}
-          onChange={(e) => setIdentifier(e.target.value)}
-        />
-        <input
-          className="input compact"
-          dir="ltr"
-          value={phone}
-          aria-label="الهاتف"
-          placeholder="الهاتف (اختياري)"
-          onChange={(e) => setPhone(e.target.value)}
-        />
-        <select
-          className="select compact"
-          value={status}
-          aria-label="حالة الحساب"
-          onChange={(e) => setStatus(e.target.value as StaffStatus)}
-        >
-          {STATUSES.map((key) => (
-            <option key={key} value={key}>
-              {STAFF_STATUS_AR[key]}
-            </option>
-          ))}
-        </select>
-        <input
-          className="input compact staff-secret"
-          dir="ltr"
-          type="password"
-          autoComplete="new-password"
-          value={secret}
-          aria-label={SECRET_AR(role, true)}
-          placeholder={SECRET_AR(role, true)}
-          onChange={(e) => setSecret(e.target.value)}
-        />
-        <button className="primary tiny-btn" onClick={() => void save()} disabled={busy}>
-          حفظ
-        </button>
-        {canDelete && (
-          <button className="quiet tiny-btn danger" onClick={() => void remove()} disabled={busy}>
-            حذف
+    <>
+      <div className="row-line">
+        <div className="row-line-main">
+          <strong className="row-line-name" title={person.fullName}>{person.fullName}</strong>
+          <span className="row-line-meta">
+            <span className="tag">{ROLE_AR[person.role]}</span>
+            <span className="muted tiny row-line-id" dir="ltr">{person.email ?? person.username}</span>
+            <span className="tag">{STAFF_STATUS_AR[person.status]}</span>
+            {person.liveSessions > 0 && <span className="pill on row-line-live">متصل الآن</span>}
+            {person.locked && <span className="pill warn row-line-live">مقفل</span>}
+            <span className="muted tiny row-line-when" dir="ltr">{when(person.lastLoginAt)}</span>
+          </span>
+        </div>
+        <div className="row-line-actions">
+          <button
+            className="quiet tiny-btn"
+            type="button"
+            onClick={() => setEditing(true)}
+            disabled={busy}
+          >
+            تعديل
           </button>
-        )}
-        {person.liveSessions > 0 && <span className="pill on">متصل الآن</span>}
-        {person.locked && <span className="pill warn">مقفل</span>}
-        <span className="muted tiny" dir="ltr">{when(person.lastLoginAt)}</span>
+          {canDelete && (
+            <button
+              className="quiet tiny-btn danger"
+              type="button"
+              onClick={() => void remove()}
+              disabled={busy}
+            >
+              {busy ? '…' : 'حذف'}
+            </button>
+          )}
+        </div>
       </div>
-      <p className="muted tiny staff-hint">
-        {roleChanged
-          ? `تغيير الدور يحتاج ${SECRET_AR(role, true)} — اكتبها في الحقل الفارغ ثم احفظ.`
-          : `لتصفير ${SECRET_AR(role)}: اكتب ${SECRET_AR(role, true)} في الحقل الفارغ ثم احفظ · ${SECRET_HINT(role)}`}
-        {' '}تصفير البيانات أو تغيير الدور أو إيقاف الحساب يخرجه من كل أجهزته.
-      </p>
-      {notice && <p className="muted tiny">{notice}</p>}
-      {error && <p role="alert" className="error tiny">{error}</p>}
-    </div>
+      {notice && !editing && <p className="muted tiny">{notice}</p>}
+      {error && !editing && <p role="alert" className="error tiny">{error}</p>}
+      {editing && (
+        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label={`تعديل حساب ${person.fullName}`}>
+          <form
+            className="modal"
+            onSubmit={(event) => {
+              event.preventDefault()
+              void save()
+            }}
+          >
+            <div className="section-head">
+              <div>
+                <h3>تعديل الحساب</h3>
+                <p className="muted tiny">{person.fullName}</p>
+              </div>
+              <button
+                type="button"
+                className="quiet tiny-btn"
+                onClick={() => setEditing(false)}
+                disabled={busy}
+              >
+                إغلاق
+              </button>
+            </div>
+            <div className="form-grid">
+              <label className="wide">
+                الاسم
+                <input
+                  className="input"
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  required
+                />
+              </label>
+              <label>
+                الدور
+                <select
+                  className="select"
+                  value={role}
+                  onChange={(e) => setRole(e.target.value as RoleOption)}
+                >
+                  <option value="employee">موظف</option>
+                  <option value="admin">مشرف</option>
+                </select>
+              </label>
+              <label>
+                {IDENTIFIER_AR[role]}
+                <input
+                  className="input ph-ar"
+                  dir="ltr"
+                  value={identifier}
+                  placeholder={IDENTIFIER_AR[role]}
+                  onChange={(e) => setIdentifier(e.target.value)}
+                  required
+                />
+              </label>
+              <label>
+                الهاتف (اختياري)
+                <input
+                  className="input"
+                  dir="ltr"
+                  value={phone}
+                  onChange={(e) => setPhone(e.target.value)}
+                />
+              </label>
+              <label>
+                الحالة
+                <select
+                  className="select"
+                  value={status}
+                  onChange={(e) => setStatus(e.target.value as StaffStatus)}
+                >
+                  {STATUSES.map((key) => (
+                    <option key={key} value={key}>{STAFF_STATUS_AR[key]}</option>
+                  ))}
+                </select>
+              </label>
+              <label className="wide">
+                {SECRET_AR(role, true)}
+                <input
+                  className="input ph-ar"
+                  dir="ltr"
+                  type="password"
+                  autoComplete="new-password"
+                  value={secret}
+                  placeholder={SECRET_HINT(role)}
+                  onChange={(e) => setSecret(e.target.value)}
+                />
+                <small>
+                  {roleChanged
+                    ? `تغيير الدور يحتاج ${SECRET_AR(role, true)} — اكتبها ثم احفظ.`
+                    : `اتركه فارغًا ليبقى ${SECRET_AR(role)} كما هو، واكتب ${SECRET_AR(role, true)} لتغييره · ${SECRET_HINT(role)}`}
+                  {' '}تغيير الدور أو إيقاف الحساب يخرجه من كل أجهزته.
+                </small>
+              </label>
+            </div>
+            {error && <p role="alert" className="error" style={{ marginTop: 12 }}>{error}</p>}
+            <div className="form-actions">
+              <button type="button" className="quiet" onClick={() => setEditing(false)} disabled={busy}>
+                إلغاء
+              </button>
+              <button className="primary" disabled={busy}>
+                {busy ? 'جارٍ الحفظ…' : 'حفظ التعديل'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+    </>
   )
 }
 
@@ -282,7 +353,7 @@ export function StaffView({ isOwner }: { isOwner: boolean }) {
             required
           />
           <input
-            className="input"
+            className="input ph-ar"
             dir="ltr"
             placeholder={IDENTIFIER_AR[form.role]}
             value={form.identifier}
@@ -290,7 +361,7 @@ export function StaffView({ isOwner }: { isOwner: boolean }) {
             required
           />
           <input
-            className="input"
+            className="input ph-ar"
             dir="ltr"
             type="password"
             autoComplete="new-password"
@@ -300,7 +371,7 @@ export function StaffView({ isOwner }: { isOwner: boolean }) {
             required
           />
           <input
-            className="input"
+            className="input ph-ar"
             dir="ltr"
             placeholder="الهاتف (اختياري)"
             value={form.phone}

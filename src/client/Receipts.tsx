@@ -124,9 +124,9 @@ export function ReceiptsView({
             onChange={(e) => setFilters({ ...filters, date: e.target.value })}
           />
           <input
-            className="input"
+            className="input ph-ar"
             dir="ltr"
-            placeholder="رقم الفاتورة، مثال RSP-20261128"
+            placeholder="رقم الفاتورة"
             aria-label="رقم الفاتورة"
             value={filters.number}
             onChange={(e) => setFilters({ ...filters, number: e.target.value })}
@@ -144,7 +144,7 @@ export function ReceiptsView({
             min={0}
             step={decimals ? 0.01 : 1}
             dir="ltr"
-            placeholder={`الإجمالي (${symbol})`}
+            placeholder={`المبلغ (${symbol})`}
             aria-label="الإجمالي"
             value={filters.amount}
             onChange={(e) => setFilters({ ...filters, amount: e.target.value })}

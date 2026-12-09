@@ -20,11 +20,13 @@ function DeviceRow({
   const [label, setLabel] = useState(device.label)
   const [status, setStatus] = useState(device.status)
   const [typeId, setTypeId] = useState(device.typeId)
+  const [editing, setEditing] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   // The price shown is the one the device will have once saved.
-  const rateMinor =
-    types.find((type) => type.id === typeId)?.hourlyRateMinor ?? device.hourlyRateMinor
+  const type = types.find((entry) => entry.id === typeId)
+  const rateMinor = type?.hourlyRateMinor ?? device.hourlyRateMinor
+  const typeName = type?.name ?? ''
 
   async function save() {
     setBusy(true)
@@ -36,6 +38,7 @@ function DeviceRow({
         body: JSON.stringify({ label, status, typeId, tableId: null }),
       })
       await onSaved()
+      setEditing(false)
     } catch (e) {
       setError(errorText(e))
     } finally {
@@ -58,50 +61,109 @@ function DeviceRow({
   }
 
   return (
-    <div className="admin-row">
-      <div className="admin-main">
-        <input
-          className="input compact"
-          value={label}
-          aria-label="اسم الجهاز"
-          onChange={(e) => setLabel(e.target.value)}
-        />
-        <select
-          className="select compact"
-          value={typeId}
-          aria-label="نوع الجهاز"
-          onChange={(e) => setTypeId(e.target.value)}
-        >
-          {types.map((type) => (
-            <option key={type.id} value={type.id}>
-              {type.name}
-            </option>
-          ))}
-        </select>
-        <span className="muted tiny" dir="ltr">
-          {money(rateMinor, symbol, decimals)}/h
-        </span>
+    <>
+      <div className="row-line">
+        <div className="row-line-main">
+          <strong className="row-line-name" title={device.label}>{label}</strong>
+          <span className="row-line-meta">
+            <span className="tag">{typeName}</span>
+            <span className="muted tiny" dir="ltr">{money(rateMinor, symbol, decimals)}/h</span>
+            <span className={device.status === 'available' ? 'pill on' : 'pill'}>
+              {STATUS_AR[device.status]}
+            </span>
+          </span>
+        </div>
+        <div className="row-line-actions">
+          <button
+            className="quiet tiny-btn"
+            type="button"
+            onClick={() => setEditing(true)}
+            disabled={busy}
+          >
+            تعديل
+          </button>
+          <button
+            className="quiet tiny-btn danger"
+            type="button"
+            onClick={() => void remove()}
+            disabled={busy}
+          >
+            {busy ? '…' : 'حذف'}
+          </button>
+        </div>
       </div>
-      <div className="admin-controls">
-        <select
-          className="select compact"
-          value={status}
-          aria-label="حالة الجهاز"
-          onChange={(e) => setStatus(e.target.value as DeviceView['status'])}
-        >
-          <option value="available">{STATUS_AR.available}</option>
-          <option value="maintenance">{STATUS_AR.maintenance}</option>
-          <option value="retired">{STATUS_AR.retired}</option>
-        </select>
-        <button className="primary tiny-btn" onClick={() => void save()} disabled={busy}>
-          حفظ
-        </button>
-        <button className="quiet tiny-btn danger" onClick={() => void remove()} disabled={busy}>
-          حذف
-        </button>
-      </div>
-      {error && <p role="alert" className="error tiny">{error}</p>}
-    </div>
+      {editing && (
+        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label={`تعديل ${device.label}`}>
+          <form
+            className="modal"
+            onSubmit={(event) => {
+              event.preventDefault()
+              void save()
+            }}
+          >
+            <div className="section-head">
+              <div>
+                <h3>تعديل الجهاز</h3>
+                <p className="muted tiny">{device.label}</p>
+              </div>
+              <button
+                type="button"
+                className="quiet tiny-btn"
+                onClick={() => setEditing(false)}
+                disabled={busy}
+              >
+                إغلاق
+              </button>
+            </div>
+            <div className="form-grid">
+              <label className="wide">
+                اسم الجهاز
+                <input
+                  className="input"
+                  value={label}
+                  onChange={(e) => setLabel(e.target.value)}
+                  required
+                />
+              </label>
+              <label>
+                النوع
+                <select
+                  className="select"
+                  value={typeId}
+                  onChange={(e) => setTypeId(e.target.value)}
+                >
+                  {types.map((entry) => (
+                    <option key={entry.id} value={entry.id}>{entry.name}</option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                الحالة
+                <select
+                  className="select"
+                  value={status}
+                  onChange={(e) => setStatus(e.target.value as DeviceView['status'])}
+                >
+                  <option value="available">{STATUS_AR.available}</option>
+                  <option value="maintenance">{STATUS_AR.maintenance}</option>
+                  <option value="retired">{STATUS_AR.retired}</option>
+                </select>
+              </label>
+            </div>
+            {error && <p role="alert" className="error" style={{ marginTop: 12 }}>{error}</p>}
+            <div className="form-actions">
+              <button type="button" className="quiet" onClick={() => setEditing(false)} disabled={busy}>
+                إلغاء
+              </button>
+              <button className="primary" disabled={busy}>
+                {busy ? 'جارٍ الحفظ…' : 'حفظ التعديل'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+      {!editing && error && <p role="alert" className="error tiny">{error}</p>}
+    </>
   )
 }
 
@@ -115,6 +177,7 @@ function TableRow({
   const [name, setName] = useState(table.name)
   const [zone, setZone] = useState(table.zone)
   const [seats, setSeats] = useState(String(table.seats))
+  const [editing, setEditing] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
 
@@ -128,6 +191,7 @@ function TableRow({
         body: JSON.stringify({ name, zone, seats: Number(seats), hourlyRateMinor: null }),
       })
       await onSaved()
+      setEditing(false)
     } catch (e) {
       setError(errorText(e))
     } finally {
@@ -150,40 +214,107 @@ function TableRow({
   }
 
   return (
-    <div className="admin-row">
-      <div className="admin-main">
-        <input
-          className="input compact"
-          value={name}
-          aria-label="اسم الطاولة"
-          onChange={(e) => setName(e.target.value)}
-        />
-        <select className="select compact" value={zone} onChange={(e) => setZone(e.target.value)}>
-          {ZONES.map((key) => (
-            <option key={key} value={key}>{ZONE_AR[key]}</option>
-          ))}
-        </select>
-        <input
-          className="input compact seats"
-          type="number"
-          min={1}
-          max={30}
-          value={seats}
-          aria-label="المقاعد"
-          onChange={(e) => setSeats(e.target.value)}
-        />
-        <span className="muted tiny">أصناف فقط</span>
+    <>
+      <div className="row-line">
+        <div className="row-line-main">
+          <strong className="row-line-name" title={table.name}>{name}</strong>
+          <span className="row-line-meta">
+            <span className="tag">{ZONE_AR[table.zone] ?? table.zone}</span>
+            <span className="muted tiny">{table.seats} مقعد</span>
+            <span className="muted tiny row-line-when">أصناف فقط</span>
+          </span>
+        </div>
+        <div className="row-line-actions">
+          <button
+            className="quiet tiny-btn"
+            type="button"
+            onClick={() => setEditing(true)}
+            disabled={busy}
+          >
+            تعديل
+          </button>
+          <button
+            className="quiet tiny-btn danger"
+            type="button"
+            onClick={() => void remove()}
+            disabled={busy}
+          >
+            {busy ? '…' : 'حذف'}
+          </button>
+        </div>
       </div>
-      <div className="admin-controls">
-        <button className="primary tiny-btn" onClick={() => void save()} disabled={busy}>
-          حفظ
-        </button>
-        <button className="quiet tiny-btn danger" onClick={() => void remove()} disabled={busy}>
-          حذف
-        </button>
-      </div>
-      {error && <p role="alert" className="error tiny">{error}</p>}
-    </div>
+      {editing && (
+        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label={`تعديل ${table.name}`}>
+          <form
+            className="modal"
+            onSubmit={(event) => {
+              event.preventDefault()
+              void save()
+            }}
+          >
+            <div className="section-head">
+              <div>
+                <h3>تعديل الطاولة</h3>
+                <p className="muted tiny">{table.name}</p>
+              </div>
+              <button
+                type="button"
+                className="quiet tiny-btn"
+                onClick={() => setEditing(false)}
+                disabled={busy}
+              >
+                إغلاق
+              </button>
+            </div>
+            <div className="form-grid">
+              <label className="wide">
+                اسم الطاولة
+                <input
+                  className="input"
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  required
+                />
+              </label>
+              <label>
+                المنطقة
+                <select
+                  className="select"
+                  value={zone}
+                  onChange={(e) => setZone(e.target.value)}
+                >
+                  {ZONES.map((key) => (
+                    <option key={key} value={key}>{ZONE_AR[key]}</option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                المقاعد
+                <input
+                  className="input"
+                  type="number"
+                  min={1}
+                  max={30}
+                  value={seats}
+                  onChange={(e) => setSeats(e.target.value)}
+                  required
+                />
+              </label>
+            </div>
+            {error && <p role="alert" className="error" style={{ marginTop: 12 }}>{error}</p>}
+            <div className="form-actions">
+              <button type="button" className="quiet" onClick={() => setEditing(false)} disabled={busy}>
+                إلغاء
+              </button>
+              <button className="primary" disabled={busy}>
+                {busy ? 'جارٍ الحفظ…' : 'حفظ التعديل'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+      {!editing && error && <p role="alert" className="error tiny">{error}</p>}
+    </>
   )
 }
 
@@ -448,7 +579,7 @@ export function AdminView() {
               min={0}
               step={settings.currencyDecimals === 0 ? '1' : '0.01'}
               dir="ltr"
-              placeholder={`سعر الساعة (${settings.currencySymbol})`}
+              placeholder={`السعر (${settings.currencySymbol})`}
               aria-label="سعر الساعة"
               value={typeDraft.rate}
               onChange={(e) => setTypeDraft({ ...typeDraft, rate: e.target.value })}
@@ -460,7 +591,7 @@ export function AdminView() {
               max={240}
               step={5}
               dir="ltr"
-              placeholder="أدنى مدة (دقيقة)"
+              placeholder="دقائق"
               aria-label="أدنى مدة"
               value={typeDraft.minutes}
               onChange={(e) => setTypeDraft({ ...typeDraft, minutes: e.target.value })}
