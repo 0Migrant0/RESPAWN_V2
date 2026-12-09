@@ -13,6 +13,7 @@ import {
   rtlJoin,
 
 } from './lib'
+import { useActionLoader } from './ActionLoader'
 
 const KIND_AR: Record<string, string> = {
   stamp: 'نقاط زيارة',
@@ -28,6 +29,7 @@ export function LoyaltyView({ canManage, isOwner }: { canManage: boolean; isOwne
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [busy, setBusy] = useState('')
+  const loader = useActionLoader()
   const [form, setForm] = useState({ name: '', phone: '' })
   const [adjust, setAdjust] = useState({ stamps: '', rewards: '', note: '' })
 
@@ -66,14 +68,16 @@ export function LoyaltyView({ canManage, isOwner }: { canManage: boolean; isOwne
     setError('')
     setNotice('')
     try {
-      await api('/api/loyalty/customers', {
-        method: 'POST',
-        body: JSON.stringify({ name: form.name, phone: form.phone }),
-      })
-      setForm({ name: '', phone: '' })
-      const refreshed = await load(query)
+      await loader.run('جارٍ إصدار البطاقة…', async () => {
+        await api('/api/loyalty/customers', {
+          method: 'POST',
+          body: JSON.stringify({ name: form.name, phone: form.phone }),
+        })
+        setForm({ name: '', phone: '' })
+        const refreshed = await load(query)
+        if (refreshed.customers[0]) await open(refreshed.customers[0].id)
+      }, { note: `نصدر بطاقة باسم ${form.name}.` })
       setNotice('أُصدرت البطاقة. اربطها بحجز أو بجلسة العميل ليبدأ جمع النقاط.')
-      if (refreshed.customers[0]) await open(refreshed.customers[0].id)
     } catch (e) {
       setError(errorText(e))
     } finally {
@@ -88,18 +92,20 @@ export function LoyaltyView({ canManage, isOwner }: { canManage: boolean; isOwne
     setError('')
     setNotice('')
     try {
-      await api(`/api/loyalty/customers/${detail.customer.id}/adjust`, {
-        method: 'POST',
-        body: JSON.stringify({
-          stamps: Number(adjust.stamps || 0),
-          rewards: Number(adjust.rewards || 0),
-          note: adjust.note,
-        }),
-      })
-      setAdjust({ stamps: '', rewards: '', note: '' })
+      await loader.run('جارٍ تسجيل التعديل…', async () => {
+        await api(`/api/loyalty/customers/${detail.customer.id}/adjust`, {
+          method: 'POST',
+          body: JSON.stringify({
+            stamps: Number(adjust.stamps || 0),
+            rewards: Number(adjust.rewards || 0),
+            note: adjust.note,
+          }),
+        })
+        setAdjust({ stamps: '', rewards: '', note: '' })
+        await open(detail.customer.id)
+        await load(query)
+      }, { note: 'نضيف التعديل إلى كشف البطاقة.' })
       setNotice('سُجّل التعديل في كشف البطاقة.')
-      await open(detail.customer.id)
-      await load(query)
     } catch (e) {
       setError(errorText(e))
     } finally {
@@ -112,14 +118,16 @@ export function LoyaltyView({ canManage, isOwner }: { canManage: boolean; isOwne
     setBusy('status')
     setError('')
     try {
-      await api(`/api/loyalty/customers/${detail.customer.id}`, {
-        method: 'PATCH',
-        body: JSON.stringify({
-          status: detail.customer.status === 'active' ? 'blocked' : 'active',
-        }),
-      })
-      await open(detail.customer.id)
-      await load(query)
+      await loader.run('جارٍ تحديث حالة البطاقة…', async () => {
+        await api(`/api/loyalty/customers/${detail.customer.id}`, {
+          method: 'PATCH',
+          body: JSON.stringify({
+            status: detail.customer.status === 'active' ? 'blocked' : 'active',
+          }),
+        })
+        await open(detail.customer.id)
+        await load(query)
+      }, { note: detail.customer.name })
     } catch (e) {
       setError(errorText(e))
     } finally {
@@ -145,13 +153,15 @@ export function LoyaltyView({ canManage, isOwner }: { canManage: boolean; isOwne
     setError('')
     setNotice('')
     try {
-      await api(`/api/loyalty/customers/${detail.customer.id}`, {
-        method: 'DELETE',
-        body: JSON.stringify({ reason }),
-      })
-      setDetail(null)
+      await loader.run('جارٍ حذف البطاقة…', async () => {
+        await api(`/api/loyalty/customers/${detail.customer.id}`, {
+          method: 'DELETE',
+          body: JSON.stringify({ reason }),
+        })
+        setDetail(null)
+        await load(query)
+      }, { note: `نزيل بطاقة ${name}.` })
       setNotice(`حُذفت بطاقة ${name}. يبقى الحذف في سجل التدقيق للتراجع عنه سبعة أيام.`)
-      await load(query)
     } catch (e) {
       setError(errorText(e))
     } finally {
@@ -485,6 +495,8 @@ export function LoyaltyView({ canManage, isOwner }: { canManage: boolean; isOwne
           )}
         </section>
       </div>
+
+      {loader.screen}
     </div>
   )
 }

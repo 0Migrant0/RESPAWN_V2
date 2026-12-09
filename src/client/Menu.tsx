@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { MenuCatalog, MenuProductRow } from '../shared/types'
 import { api, errorText, money, toMajor, toMinor } from './lib'
+import { useActionLoader } from './ActionLoader'
 
 function EditProductDialog({
   product,
@@ -20,6 +21,7 @@ function EditProductDialog({
   const [available, setAvailable] = useState(product.available ? '1' : '0')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const loader = useActionLoader()
 
   async function save(event: React.FormEvent) {
     event.preventDefault()
@@ -28,11 +30,13 @@ function EditProductDialog({
     try {
       const priceMinor = toMinor(price, decimals)
       if (priceMinor < 0) throw new Error('أدخل سعرًا صحيحًا.')
-      await api(`/api/admin/products/${product.id}`, {
-        method: 'PATCH',
-        body: JSON.stringify({ name, priceMinor, available: available === '1' }),
-      })
-      await onSaved()
+      await loader.run('جارٍ حفظ التعديل…', async () => {
+        await api(`/api/admin/products/${product.id}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ name, priceMinor, available: available === '1' }),
+        })
+        await onSaved()
+      }, { note: `نحفظ «${name}» في المنيو.` })
       onClose()
     } catch (e) {
       setError(errorText(e))
@@ -99,6 +103,7 @@ function EditProductDialog({
             {busy ? 'جارٍ الحفظ…' : 'حفظ التعديل'}
           </button>
         </div>
+        {loader.screen}
       </form>
     </div>
   )
@@ -129,14 +134,17 @@ function ProductRow({
 }) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const loader = useActionLoader()
 
   async function remove() {
     if (!confirm(`حذف «${product.name}» من المنيو؟ الفواتير القديمة تحتفظ باسمه وسعره.`)) return
     setBusy(true)
     setError('')
     try {
-      await api(`/api/admin/products/${product.id}`, { method: 'DELETE' })
-      await onSaved()
+      await loader.run('جارٍ حذف الصنف…', async () => {
+        await api(`/api/admin/products/${product.id}`, { method: 'DELETE' })
+        await onSaved()
+      }, { note: `نزيل «${product.name}» من المنيو.` })
     } catch (e) {
       setError(errorText(e))
     } finally {
@@ -145,6 +153,7 @@ function ProductRow({
   }
 
   return (
+    <>
     <div className={dragging ? "row-line dragging" : "row-line"} data-id={product.id}>
       <button
         className="drag-handle"
@@ -182,13 +191,13 @@ function ProductRow({
       </div>
       {error && <p role="alert" className="error tiny">{error}</p>}
     </div>
+    {loader.screen}
+    </>
   )
 }
 
-// A fast save must not blink the loader: it waits a moment before it shows,
-// and then stays long enough to read as motion.
-const ORDER_LOADER_DELAY_MS = 180
-const ORDER_LOADER_MIN_MS = 520
+// A fast save must not blink the loader: the shared screen waits a moment
+// before it shows, and then stays long enough to read as motion.
 
 export function MenuView() {
   const [catalog, setCatalog] = useState<MenuCatalog | null>(null)
@@ -201,12 +210,10 @@ export function MenuView() {
   // finger before it is saved.
   const [dragId, setDragId] = useState('')
   const [preview, setPreview] = useState<string[]>([])
-  // True from the drop until the server order comes back, so the loader
-  // covers the list instead of leaving the old order on screen.
-  const [savingOrder, setSavingOrder] = useState(false)
+  // Keep the preview until the new order is loaded, so the rows never jump
+  // back to the old order for a moment under the loader.
   const listRef = useRef<HTMLDivElement | null>(null)
-  const loaderTimer = useRef<number | null>(null)
-  const loaderShownAt = useRef(0)
+  const loader = useActionLoader()
 
   const load = useCallback(async () => {
     const result = await api<MenuCatalog>('/api/admin/menu')
@@ -220,10 +227,6 @@ export function MenuView() {
   useEffect(() => {
     load().catch((e) => setError(errorText(e)))
   }, [load])
-
-  useEffect(() => () => {
-    if (loaderTimer.current !== null) window.clearTimeout(loaderTimer.current)
-  }, [])
 
   async function add(event: React.FormEvent) {
     event.preventDefault()
@@ -288,37 +291,6 @@ export function MenuView() {
     setPreview(next)
   }
 
-  function startOrderLoader() {
-    loaderTimer.current = window.setTimeout(() => {
-      loaderTimer.current = null
-      loaderShownAt.current = Date.now()
-      setSavingOrder(true)
-    }, ORDER_LOADER_DELAY_MS)
-  }
-
-  function finishOrderLoader() {
-    // Drop the drag preview and the loader in the same step, so the rows move
-    // to the saved order behind the screen that is leaving.
-    const hide = () => {
-      setPreview([])
-      setSavingOrder(false)
-    }
-    const timer = loaderTimer.current
-    if (timer !== null) {
-      // The save was fast, so the loader never showed: no blink at all.
-      window.clearTimeout(timer)
-      loaderTimer.current = null
-      hide()
-      return
-    }
-    const left = ORDER_LOADER_MIN_MS - (Date.now() - loaderShownAt.current)
-    if (left <= 0) {
-      hide()
-      return
-    }
-    window.setTimeout(hide, left)
-  }
-
   async function endDrag() {
     const held = dragId
     const next = preview
@@ -334,21 +306,24 @@ export function MenuView() {
     }
     // Keep the preview until the new order is loaded, so the rows never jump
     // back to the old order for a moment under the loader.
-    startOrderLoader()
     setError('')
     setNotice('')
     try {
-      await api('/api/admin/menu/order', {
-        method: 'PATCH',
-        body: JSON.stringify({ ids: next }),
-      })
-      await load()
-      setNotice('حُفظ ترتيب الأصناف. هذا هو الترتيب الذي يراه الموظف في الطلبات والجلسات.')
+      await loader.run(
+        'جارٍ حفظ ترتيب الأصناف…',
+        async () => {
+          await api('/api/admin/menu/order', {
+            method: 'PATCH',
+            body: JSON.stringify({ ids: next }),
+          })
+          await load()
+          setNotice('حُفظ ترتيب الأصناف. هذا هو الترتيب الذي يراه الموظف في الطلبات والجلسات.')
+        },
+        { note: 'نثبّت الترتيب الجديد في الطلبات والجلسات.', onDone: () => setPreview([]) },
+      )
     } catch (e) {
       setError(errorText(e))
       await load()
-    } finally {
-      finishOrderLoader()
     }
   }
 
@@ -424,7 +399,7 @@ export function MenuView() {
           <h3>ترتيب الأصناف</h3>
           <span className="pill">{shown.length} صنف</span>
         </div>
-        <div className="menu-list" ref={listRef} aria-busy={savingOrder}>
+        <div className="menu-list" ref={listRef} aria-busy={loader.busy}>
           {shown.length ? (
             shown.map((product) => (
               <ProductRow
@@ -447,19 +422,7 @@ export function MenuView() {
         </div>
       </section>
 
-      {savingOrder && (
-        <div className="order-loader" role="status" aria-live="polite">
-          <div className="order-loader-card">
-            <div className="order-loader-stack" aria-hidden="true">
-              {[0, 1, 2, 3].map((index) => (
-                <span key={index} style={{ animationDelay: `${index * 0.12}s` }} />
-              ))}
-            </div>
-            <strong>جارٍ حفظ ترتيب الأصناف…</strong>
-            <p className="muted tiny">نثبّت الترتيب الجديد في الطلبات والجلسات.</p>
-          </div>
-        </div>
-      )}
+      {loader.screen}
 
       {editing && (
         <EditProductDialog

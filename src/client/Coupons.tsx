@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import type { Coupon, CouponCatalog, CouponScope, CouponStatus } from '../shared/types'
 import { api, errorText, money, toMajor, toMinor } from './lib'
+import { useActionLoader } from './ActionLoader'
 
 const SCOPE_AR: Record<CouponScope, string> = {
   order: 'الطلب كاملًا',
@@ -79,6 +80,7 @@ function CouponForm({
   )
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const loader = useActionLoader()
 
   function toggleTarget(key: string) {
     setTargets((current) =>
@@ -117,13 +119,19 @@ function CouponForm({
           return { type, id }
         }),
       }
-      if (initial)
-        await api(`/api/coupons/${initial.id}`, {
-          method: 'PATCH',
-          body: JSON.stringify(body),
-        })
-      else await api('/api/coupons', { method: 'POST', body: JSON.stringify(body) })
-      await onSaved()
+      await loader.run(
+        initial ? 'جارٍ حفظ الكوبون…' : 'جارٍ إنشاء الكوبون…',
+        async () => {
+          if (initial)
+            await api(`/api/coupons/${initial.id}`, {
+              method: 'PATCH',
+              body: JSON.stringify(body),
+            })
+          else await api('/api/coupons', { method: 'POST', body: JSON.stringify(body) })
+          await onSaved()
+        },
+        { note: `الرمز ${form.code}.` },
+      )
       onClose()
     } catch (e) {
       setError(errorText(e))
@@ -363,6 +371,7 @@ function CouponForm({
             {busy ? 'جارٍ الحفظ…' : initial ? 'حفظ التعديل' : 'إنشاء الكوبون'}
           </button>
         </div>
+        {loader.screen}
       </form>
     </div>
   )
@@ -374,6 +383,7 @@ export function CouponsView() {
   const [busy, setBusy] = useState('')
   const [creating, setCreating] = useState(false)
   const [editing, setEditing] = useState<Coupon | null>(null)
+  const loader = useActionLoader()
 
   const load = useCallback(async () => {
     const result = await api<CouponCatalog>('/api/coupons')
@@ -388,11 +398,13 @@ export function CouponsView() {
     setBusy(coupon.id)
     setError('')
     try {
-      await api(`/api/coupons/${coupon.id}`, {
-        method: 'PATCH',
-        body: JSON.stringify(payloadOf(coupon, { active: !coupon.active })),
-      })
-      await load()
+      await loader.run(coupon.active ? 'جارٍ إيقاف الكوبون…' : 'جارٍ تفعيل الكوبون…', async () => {
+        await api(`/api/coupons/${coupon.id}`, {
+          method: 'PATCH',
+          body: JSON.stringify(payloadOf(coupon, { active: !coupon.active })),
+        })
+        await load()
+      }, { note: `الرمز ${coupon.code}.` })
     } catch (e) {
       setError(errorText(e))
     } finally {
@@ -405,8 +417,10 @@ export function CouponsView() {
     setBusy(coupon.id)
     setError('')
     try {
-      await api(`/api/coupons/${coupon.id}`, { method: 'DELETE' })
-      await load()
+      await loader.run('جارٍ حذف الكوبون…', async () => {
+        await api(`/api/coupons/${coupon.id}`, { method: 'DELETE' })
+        await load()
+      }, { note: `نزيل الرمز ${coupon.code}.` })
     } catch (e) {
       setError(errorText(e))
     } finally {
@@ -549,6 +563,8 @@ export function CouponsView() {
           onSaved={load}
         />
       )}
+
+      {loader.screen}
     </div>
   )
 }

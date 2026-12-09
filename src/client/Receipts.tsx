@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import type { ReceiptListItem, ReceiptList } from '../shared/types'
 import { api, errorText, formatStamp, money, toMinor } from './lib'
+import { useActionLoader } from './ActionLoader'
 
 type Filters = { date: string; number: string; table: string; amount: string }
 
@@ -20,6 +21,7 @@ export function ReceiptsView({
   const [decimals, setDecimals] = useState(0)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
+  const loader = useActionLoader()
   // The query the list on screen was loaded with, so a delete reloads the same
   // view rather than jumping back to everything.
   const [applied, setApplied] = useState('')
@@ -85,11 +87,13 @@ export function ReceiptsView({
     setBusy(true)
     setError('')
     try {
-      await api(`/api/receipts/${receipt.id}`, {
-        method: 'DELETE',
-        body: JSON.stringify({ reason }),
-      })
-      await load(applied)
+      await loader.run('جارٍ حذف الفاتورة…', async () => {
+        await api(`/api/receipts/${receipt.id}`, {
+          method: 'DELETE',
+          body: JSON.stringify({ reason }),
+        })
+        await load(applied)
+      }, { note: `نزيل الفاتورة ${receipt.number} وما يتصل بها.` })
     } catch (e) {
       setError(errorText(e))
     } finally {
@@ -235,6 +239,8 @@ export function ReceiptsView({
           </div>
         )}
       </section>
+
+      {loader.screen}
     </div>
   )
 }

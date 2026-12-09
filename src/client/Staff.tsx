@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import type { ManagedStaff, StaffStatus } from '../shared/types'
 import { api, errorText, formatStamp, ROLE_AR, STAFF_STATUS_AR } from './lib'
+import { useActionLoader } from './ActionLoader'
 
 type RoleOption = 'admin' | 'employee'
 
@@ -46,6 +47,7 @@ function PersonRow({
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
+  const loader = useActionLoader()
 
   // An admin sees the row but cannot change a manager's account.
   if (!canEdit)
@@ -79,13 +81,15 @@ function PersonRow({
         [role === 'admin' ? 'email' : 'username']: identifier,
       }
       if (secret) payload[role === 'admin' ? 'password' : 'pin'] = secret
-      await api(`/api/admin/staff/${person.id}`, {
-        method: 'PATCH',
-        body: JSON.stringify(payload),
-      })
+      await loader.run('جارٍ حفظ الحساب…', async () => {
+        await api(`/api/admin/staff/${person.id}`, {
+          method: 'PATCH',
+          body: JSON.stringify(payload),
+        })
+        await onSaved()
+      }, { note: `نحفظ بيانات ${name}.` })
       setSecret('')
       setNotice(status === 'active' ? 'تم الحفظ' : `الحساب الآن ${STAFF_STATUS_AR[status]}`)
-      await onSaved()
       setEditing(false)
     } catch (e) {
       setError(errorText(e))
@@ -108,11 +112,13 @@ function PersonRow({
     setError('')
     setNotice('')
     try {
-      await api(`/api/admin/staff/${person.id}`, {
-        method: 'DELETE',
-        body: JSON.stringify({ reason }),
-      })
-      await onSaved()
+      await loader.run('جارٍ حذف الحساب…', async () => {
+        await api(`/api/admin/staff/${person.id}`, {
+          method: 'DELETE',
+          body: JSON.stringify({ reason }),
+        })
+        await onSaved()
+      }, { note: `نزيل حساب ${person.fullName}.` })
     } catch (e) {
       setError(errorText(e))
     } finally {
@@ -264,6 +270,7 @@ function PersonRow({
           </form>
         </div>
       )}
+      {loader.screen}
     </>
   )
 }

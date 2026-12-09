@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import type { Catalog, DeviceTypeView, DeviceView, TableView } from '../shared/types'
 import { api, errorText, money, rtlJoin, STATUS_AR, toMajor, toMinor, ZONE_AR } from './lib'
+import { useActionLoader } from './ActionLoader'
 
 const ZONES = ['main', 'vip', 'outdoor', 'counter']
 
@@ -23,6 +24,7 @@ function DeviceRow({
   const [editing, setEditing] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const loader = useActionLoader()
   // The price shown is the one the device will have once saved.
   const type = types.find((entry) => entry.id === typeId)
   const rateMinor = type?.hourlyRateMinor ?? device.hourlyRateMinor
@@ -32,12 +34,14 @@ function DeviceRow({
     setBusy(true)
     setError('')
     try {
-      await api(`/api/admin/devices/${device.id}`, {
-        method: 'PATCH',
-        // Devices are independent; a table is only used for order items.
-        body: JSON.stringify({ label, status, typeId, tableId: null }),
-      })
-      await onSaved()
+      await loader.run('جارٍ حفظ الجهاز…', async () => {
+        await api(`/api/admin/devices/${device.id}`, {
+          method: 'PATCH',
+          // Devices are independent; a table is only used for order items.
+          body: JSON.stringify({ label, status, typeId, tableId: null }),
+        })
+        await onSaved()
+      }, { note: `نحفظ «${label}».` })
       setEditing(false)
     } catch (e) {
       setError(errorText(e))
@@ -51,8 +55,10 @@ function DeviceRow({
     setBusy(true)
     setError('')
     try {
-      await api(`/api/admin/devices/${device.id}`, { method: 'DELETE' })
-      await onSaved()
+      await loader.run('جارٍ حذف الجهاز…', async () => {
+        await api(`/api/admin/devices/${device.id}`, { method: 'DELETE' })
+        await onSaved()
+      }, { note: `نزيل «${device.label}».` })
     } catch (e) {
       setError(errorText(e))
     } finally {
@@ -163,6 +169,7 @@ function DeviceRow({
         </div>
       )}
       {!editing && error && <p role="alert" className="error tiny">{error}</p>}
+      {loader.screen}
     </>
   )
 }
@@ -180,17 +187,20 @@ function TableRow({
   const [editing, setEditing] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const loader = useActionLoader()
 
   async function save() {
     setBusy(true)
     setError('')
     try {
-      await api(`/api/admin/tables/${table.id}`, {
-        method: 'PATCH',
-        // Tables are item holders; any old time rate is cleared.
-        body: JSON.stringify({ name, zone, seats: Number(seats), hourlyRateMinor: null }),
-      })
-      await onSaved()
+      await loader.run('جارٍ حفظ الطاولة…', async () => {
+        await api(`/api/admin/tables/${table.id}`, {
+          method: 'PATCH',
+          // Tables are item holders; any old time rate is cleared.
+          body: JSON.stringify({ name, zone, seats: Number(seats), hourlyRateMinor: null }),
+        })
+        await onSaved()
+      }, { note: `نحفظ «${name}».` })
       setEditing(false)
     } catch (e) {
       setError(errorText(e))
@@ -204,8 +214,10 @@ function TableRow({
     setBusy(true)
     setError('')
     try {
-      await api(`/api/admin/tables/${table.id}`, { method: 'DELETE' })
-      await onSaved()
+      await loader.run('جارٍ حذف الطاولة…', async () => {
+        await api(`/api/admin/tables/${table.id}`, { method: 'DELETE' })
+        await onSaved()
+      }, { note: `نزيل «${table.name}».` })
     } catch (e) {
       setError(errorText(e))
     } finally {
@@ -314,6 +326,7 @@ function TableRow({
         </div>
       )}
       {!editing && error && <p role="alert" className="error tiny">{error}</p>}
+      {loader.screen}
     </>
   )
 }
@@ -327,6 +340,7 @@ export function AdminView() {
   const [newLabel, setNewLabel] = useState('')
   const [newTable, setNewTable] = useState({ name: '', zone: 'main', seats: '2' })
   const [saved, setSaved] = useState('')
+  const loader = useActionLoader()
   const [rates, setRates] = useState<
     Record<string, { name: string; rate: string; minutes: string }>
   >({})
@@ -400,11 +414,13 @@ export function AdminView() {
           !Number.isFinite(rate.minMinutes),
       )
       if (invalid) throw new Error('أدخل اسمًا من حرفين إلى ٤٠ حرفًا وسعرًا صالحًا من ٠ أو أكثر.')
-      await api('/api/admin/types', {
-        method: 'POST',
-        body: JSON.stringify({ rates: payload }),
-      })
-      await load()
+      await loader.run('جارٍ حفظ الأسعار…', async () => {
+        await api('/api/admin/types', {
+          method: 'POST',
+          body: JSON.stringify({ rates: payload }),
+        })
+        await load()
+      }, { note: 'نحفظ أسماء الأنواع وأسعار الساعة.' })
       setSaved('تم حفظ الأنواع والأسعار.')
     } catch (e) {
       setError(errorText(e))
@@ -711,6 +727,8 @@ export function AdminView() {
           )}
         </div>
       </section>
+
+      {loader.screen}
     </div>
   )
 }

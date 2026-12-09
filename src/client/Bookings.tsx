@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import type { Booking, BookingList, BookingStatus, Floor } from '../shared/types'
 import { CustomerCardField } from './CustomerCardField'
 import { api, errorText, formatDay, formatTime, rtlJoin, ZONE_AR } from './lib'
+import { useActionLoader } from './ActionLoader'
 
 const STATUS_AR: Record<BookingStatus, string> = {
   pending: 'بانتظار التأكيد',
@@ -100,6 +101,8 @@ function Form({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
+  const loader = useActionLoader()
+
   async function submit(event: React.FormEvent) {
     event.preventDefault()
     setBusy(true)
@@ -119,14 +122,20 @@ function Form({
         notes,
         deviceIds,
       }
-      if (initial)
-        await api(`/api/bookings/${initial.id}`, {
-          method: 'PATCH',
-          body: JSON.stringify(payload),
-        })
-      else
-        await api('/api/bookings', { method: 'POST', body: JSON.stringify(payload) })
-      onSaved()
+      await loader.run(
+        initial ? 'جارٍ حفظ الحجز…' : 'جارٍ إنشاء الحجز…',
+        async () => {
+          if (initial)
+            await api(`/api/bookings/${initial.id}`, {
+              method: 'PATCH',
+              body: JSON.stringify(payload),
+            })
+          else
+            await api('/api/bookings', { method: 'POST', body: JSON.stringify(payload) })
+          onSaved()
+        },
+        { note: `الحجز باسم ${name}.` },
+      )
       onClose()
     } catch (e) {
       setError(errorText(e))
@@ -302,6 +311,7 @@ function Form({
             {busy ? 'جارٍ الحفظ…' : initial ? 'حفظ التعديل' : 'حفظ الحجز'}
           </button>
         </div>
+        {loader.screen}
       </form>
     </div>
   )
@@ -316,6 +326,7 @@ export function BookingsView({ isOwner = false }: { isOwner?: boolean }) {
   const [busy, setBusy] = useState('')
   const [editing, setEditing] = useState<Booking | null>(null)
   const [creating, setCreating] = useState(false)
+  const loader = useActionLoader()
 
   async function load(day = date) {
     try {
@@ -351,11 +362,13 @@ export function BookingsView({ isOwner = false }: { isOwner?: boolean }) {
       return
     setBusy(booking.id)
     try {
-      await api(`/api/bookings/${booking.id}`, {
-        method: 'DELETE',
-        body: JSON.stringify({ reason }),
-      })
-      await load()
+      await loader.run('جارٍ حذف الحجز…', async () => {
+        await api(`/api/bookings/${booking.id}`, {
+          method: 'DELETE',
+          body: JSON.stringify({ reason }),
+        })
+        await load()
+      }, { note: `نزيل حجز ${booking.customerName}.` })
     } catch (e) {
       setError(errorText(e))
     } finally {
@@ -565,6 +578,8 @@ export function BookingsView({ isOwner = false }: { isOwner?: boolean }) {
           onSaved={() => void load()}
         />
       )}
+
+      {loader.screen}
     </div>
   )
 }

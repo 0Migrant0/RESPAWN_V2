@@ -1,12 +1,14 @@
 import { useState } from 'react'
 import type { BackupFile } from '../shared/types'
 import { api, errorText, formatStamp } from './lib'
+import { useActionLoader } from './ActionLoader'
 
 export function BackupView() {
   const [info, setInfo] = useState<{ at: string; rows: number } | null>(null)
   const [file, setFile] = useState<{ name: string; backup: BackupFile } | null>(null)
   const [confirmText, setConfirmText] = useState('')
   const [busy, setBusy] = useState(false)
+  const loader = useActionLoader()
   const [notice, setNotice] = useState('')
   const [error, setError] = useState('')
 
@@ -74,10 +76,13 @@ export function BackupView() {
     setError('')
     setNotice('')
     try {
-      const result = await api<{ rows: number }>('/api/admin/restore', {
-        method: 'POST',
-        body: JSON.stringify({ confirm: 'RESTORE', data: file.backup }),
-      })
+      const result = await loader.run('جارٍ استعادة البيانات…', () =>
+        api<{ rows: number }>('/api/admin/restore', {
+          method: 'POST',
+          body: JSON.stringify({ confirm: 'RESTORE', data: file.backup }),
+        }),
+        { note: 'نستبدل البيانات كاملة، أو لا يتغيّر شيء.' },
+      )
       setNotice(`تمت الاستعادة (${result.rows} سجلًا). أعد تحميل الصفحة لرؤية البيانات.`)
       setFile(null)
       setConfirmText('')
@@ -163,6 +168,8 @@ export function BackupView() {
         {notice && <p className="muted tiny" style={{ marginTop: 10 }}>{notice}</p>}
         {error && <p role="alert" className="error" style={{ marginTop: 10 }}>{error}</p>}
       </section>
+
+      {loader.screen}
     </div>
   )
 }

@@ -4,6 +4,7 @@ import { api, errorText, formatDateTime, METHOD_AR, money, rtlJoin, toMinor, wit
 import { CloseDialog, PaymentDialog } from './SessionPayments'
 import { CustomerCardField } from './CustomerCardField'
 import { useOwnerApproval } from './OwnerApproval'
+import { useActionLoader } from './ActionLoader'
 
 const ATTENTION_AR: Record<SessionAttention, string> = {
   due: 'الموعد المتوقع ينتهي خلال ١٥ دقيقة. راجع العميل.',
@@ -33,6 +34,7 @@ export function SessionView({
   const [detail, setDetail] = useState<SessionDetail | null>(null)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
+  const loader = useActionLoader()
   const [, setTick] = useState(0)
   const [productId, setProductId] = useState('')
   const [qty, setQty] = useState('1')
@@ -153,18 +155,20 @@ export function SessionView({
     try {
       const typedCard = cardDraft.trim().toUpperCase()
       const currentCard = (detail.loyaltyCard?.cardCode ?? '').toUpperCase()
-      await api(`/api/sessions/${sessionId}/customer`, {
-        method: 'PATCH',
-        body: JSON.stringify({
-          customerName: nameDraft,
-          // An untouched card field leaves the card alone, so a corrected name
-          // can drop the card that carried the old one. Changing the field (or
-          // clearing it) says what the visit should carry from now on.
-          ...(typedCard === currentCard ? {} : { loyaltyCode: typedCard }),
-        }),
-      })
-      setEditingCustomer(false)
-      await load()
+      await loader.run('جارٍ حفظ بيانات العميل…', async () => {
+        await api(`/api/sessions/${sessionId}/customer`, {
+          method: 'PATCH',
+          body: JSON.stringify({
+            customerName: nameDraft,
+            // An untouched card field leaves the card alone, so a corrected name
+            // can drop the card that carried the old one. Changing the field (or
+            // clearing it) says what the visit should carry from now on.
+            ...(typedCard === currentCard ? {} : { loyaltyCode: typedCard }),
+          }),
+        })
+        setEditingCustomer(false)
+        await load()
+      }, { note: 'نحفظ اسم العميل وبطاقته.' })
     } catch (e) {
       setError(errorText(e))
     } finally {
@@ -179,12 +183,14 @@ export function SessionView({
     setBusy(true)
     setError('')
     try {
-      await api(`/api/sessions/${sessionId}/customer`, {
-        method: 'PATCH',
-        body: JSON.stringify({ customerName: detail.session.customerName, detachCard: true }),
-      })
-      setEditingCustomer(false)
-      await load()
+      await loader.run('جارٍ فصل البطاقة…', async () => {
+        await api(`/api/sessions/${sessionId}/customer`, {
+          method: 'PATCH',
+          body: JSON.stringify({ customerName: detail.session.customerName, detachCard: true }),
+        })
+        setEditingCustomer(false)
+        await load()
+      }, { note: `نفصل البطاقة ${code} عن الجلسة.` })
     } catch (e) {
       setError(errorText(e))
     } finally {
@@ -207,13 +213,15 @@ export function SessionView({
     setBusy(true)
     setError('')
     try {
-      await withOwnerApproval(askOwner, (approvalSecret) =>
-        api(`/api/sessions/${sessionId}/cancel`, {
-          method: 'POST',
-          body: JSON.stringify({ reason, approvalSecret }),
-        }),
-      )
-      onBack()
+      await loader.run('جارٍ إلغاء الجلسة…', async () => {
+        await withOwnerApproval(askOwner, (approvalSecret) =>
+          api(`/api/sessions/${sessionId}/cancel`, {
+            method: 'POST',
+            body: JSON.stringify({ reason, approvalSecret }),
+          }),
+        )
+        onBack()
+      }, { note: 'تعود الأجهزة متاحة ولا تُحتسب نقاط.' })
     } catch (e) {
       setError(errorText(e))
       setBusy(false)
@@ -226,13 +234,15 @@ export function SessionView({
     setBusy(true)
     setError('')
     try {
-      await withOwnerApproval(askOwner, (approvalSecret) =>
-        api(`/api/order-items/${id}/void`, {
-          method: 'POST',
-          body: JSON.stringify({ reason, approvalSecret }),
-        }),
-      )
-      await load()
+      await loader.run('جارٍ إلغاء الصنف…', async () => {
+        await withOwnerApproval(askOwner, (approvalSecret) =>
+          api(`/api/order-items/${id}/void`, {
+            method: 'POST',
+            body: JSON.stringify({ reason, approvalSecret }),
+          }),
+        )
+        await load()
+      }, { note: `نلغي «${name}» من الفاتورة.` })
     } catch (e) {
       setError(errorText(e))
     } finally {
@@ -663,6 +673,8 @@ export function SessionView({
           }}
         />
       )}
+
+      {loader.screen}
     </div>
   )
 }

@@ -3,6 +3,7 @@ import type { CounterOrder, OrderBoard } from '../shared/types'
 import { api, errorText, formatTime, METHOD_AR, money, rtlJoin, toMajor, toMinor, withOwnerApproval } from './lib'
 import { useOwnerApproval } from './OwnerApproval'
 import { emptySelection, LoyaltyRedeem, type LoyaltySelection } from './LoyaltyRedeem'
+import { useActionLoader } from './ActionLoader'
 
 const timeShort = (iso: string) => formatTime(iso)
 
@@ -29,6 +30,7 @@ function SettleDialog({
   const [loyalty, setLoyalty] = useState<LoyaltySelection>(emptySelection)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const loader = useActionLoader()
   // The card reward is applied by the server after the coupon; the desk sees
   // the same discounted total so the rows add up to what will be collected.
   const discountedTotal = Math.max(0, order.totalMinor - loyalty.discountMinor)
@@ -92,11 +94,13 @@ function SettleDialog({
         // reward is spent here or kept for next time.
         payload.loyaltyReward = loyalty.rewardUsed === 1
       }
-      const result = await api<{ receiptId: string; board: OrderBoard }>(
-        `/api/orders/${order.id}/settle`,
-        { method: 'POST', body: JSON.stringify(payload) },
-      )
-      onSettled(result.receiptId, result.board)
+      await loader.run('جارٍ تحصيل الطلب…', async () => {
+        const result = await api<{ receiptId: string; board: OrderBoard }>(
+          `/api/orders/${order.id}/settle`,
+          { method: 'POST', body: JSON.stringify(payload) },
+        )
+        onSettled(result.receiptId, result.board)
+      }, { note: 'نسجّل الدفعات ونصدر الفاتورة.' })
     } catch (e) {
       setError(errorText(e))
     } finally {
@@ -106,6 +110,7 @@ function SettleDialog({
 
   return (
     <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="تحصيل الطلب">
+      {loader.screen}
       <form className="modal" onSubmit={submit}>
         <div className="section-head">
           <div>
@@ -239,6 +244,7 @@ export function OrdersView({ onReceipt }: { onReceipt: (id: string) => void }) {
   const [custom, setCustom] = useState({ name: '', qty: '1', price: '' })
   const [couponCode, setCouponCode] = useState('')
   const [settling, setSettling] = useState<CounterOrder | null>(null)
+  const loader = useActionLoader()
 
   const load = useCallback(async () => {
     const result = await api<OrderBoard>('/api/orders')
@@ -251,11 +257,22 @@ export function OrdersView({ onReceipt }: { onReceipt: (id: string) => void }) {
     load().catch((e) => setError(errorText(e)))
   }, [load])
 
+  // One label per write, so the screen shows what is happening.
+  function runTitle(label: string) {
+    if (label === 'create') return 'جارٍ فتح الطلب…'
+    if (label === 'coupon') return 'جارٍ تطبيق الكوبون…'
+    if (label === 'coupon-remove') return 'جارٍ إزالة الكوبون…'
+    if (label === 'void-order') return 'جارٍ إلغاء الطلب…'
+    if (label.startsWith('void-')) return 'جارٍ إلغاء الصنف…'
+    if (label.startsWith('add-')) return 'جارٍ إضافة الصنف…'
+    return 'جارٍ حفظ الطلب…'
+  }
+
   async function run(label: string, action: () => Promise<void>) {
     setBusy(label)
     setError('')
     try {
-      await action()
+      await loader.run(runTitle(label), action)
     } catch (e) {
       setError(errorText(e))
     } finally {
@@ -661,6 +678,8 @@ export function OrdersView({ onReceipt }: { onReceipt: (id: string) => void }) {
           }}
         />
       )}
+
+      {loader.screen}
     </div>
   )
 }

@@ -8,6 +8,7 @@ import {
   toMajor,
   toMinor,
 } from './lib'
+import { useActionLoader } from './ActionLoader'
 
 export function SettingsView({
   onSessionChanged,
@@ -20,6 +21,7 @@ export function SettingsView({
   const [error, setError] = useState('')
   const [saved, setSaved] = useState('')
   const [busy, setBusy] = useState(false)
+  const loader = useActionLoader()
 
   const [cafeName, setCafeName] = useState('')
   const [currency, setCurrency] = useState('')
@@ -85,20 +87,22 @@ export function SettingsView({
       const approvalThresholdMinor = toMinor(approval, Number(decimals))
       if (isOwner && approvalThresholdMinor < 0)
         throw new Error('أدخل حد موافقة صالحًا، أو ٠ لتعطيل الشرط.')
-      await api('/api/settings', {
-        method: 'PATCH',
-        body: JSON.stringify({
-          cafeName,
-          currency,
-          currencySymbol: symbol,
-          currencyDecimals: Number(decimals),
-          timezone,
-          ewalletName: walletName,
-          ewalletAddress: walletAddress,
-          ...(isOwner ? { approvalThresholdMinor } : {}),
-        }),
-      })
-      await onSessionChanged()
+      await loader.run('جارٍ حفظ الإعدادات…', async () => {
+        await api('/api/settings', {
+          method: 'PATCH',
+          body: JSON.stringify({
+            cafeName,
+            currency,
+            currencySymbol: symbol,
+            currencyDecimals: Number(decimals),
+            timezone,
+            ewalletName: walletName,
+            ewalletAddress: walletAddress,
+            ...(isOwner ? { approvalThresholdMinor } : {}),
+          }),
+        })
+        await onSessionChanged()
+      }, { note: 'نحفظ هوية النشاط والعملة والمحفظة.' })
       setSaved('تم حفظ الإعدادات.')
     } catch (e) {
       setError(errorText(e))
@@ -122,17 +126,19 @@ export function SettingsView({
         throw new Error('أدخل نسبة خصم بين ١٪ و ١٠٠٪.')
       if (loyalty.kind === 'fixed' && rewardMinor < 1)
         throw new Error('أدخل قيمة خصم أكبر من صفر.')
-      await api('/api/loyalty/settings', {
-        method: 'PATCH',
-        body: JSON.stringify({
-          enabled: loyalty.enabled,
-          stampGoal,
-          stampTrigger: loyalty.trigger,
-          rewardKind: loyalty.kind,
-          rewardBp,
-          rewardMinor,
-        }),
-      })
+      await loader.run('جارٍ حفظ إعدادات الولاء…', async () => {
+        await api('/api/loyalty/settings', {
+          method: 'PATCH',
+          body: JSON.stringify({
+            enabled: loyalty.enabled,
+            stampGoal,
+            stampTrigger: loyalty.trigger,
+            rewardKind: loyalty.kind,
+            rewardBp,
+            rewardMinor,
+          }),
+        })
+      }, { note: 'نحفظ نقاط البطاقة ونوع المكافأة.' })
       setSaved('تم حفظ إعدادات الولاء.')
     } catch (e) {
       setError(errorText(e))
@@ -167,7 +173,9 @@ export function SettingsView({
     setBusy(true)
     setError('')
     try {
-      await api('/api/settings/ewallet-qr', { method: 'DELETE' })
+      await loader.run('جارٍ إزالة رمز QR…', async () => {
+        await api('/api/settings/ewallet-qr', { method: 'DELETE' })
+      }, { note: 'نمسح صورة رمز المحفظة.' })
       setHasQr(false)
       setQrVersion((value) => value + 1)
       setSaved('تمت إزالة رمز QR.')
@@ -436,6 +444,8 @@ export function SettingsView({
           </div>
         </section>
       )}
+
+      {loader.screen}
     </div>
   )
 }

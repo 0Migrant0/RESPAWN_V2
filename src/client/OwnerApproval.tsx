@@ -37,7 +37,7 @@ export function OwnerApprovalProvider({ children }: { children: React.ReactNode 
       {children}
       {pending && (
         <div
-          className="modal-backdrop"
+          className="modal-backdrop approval-backdrop"
           role="dialog"
           aria-modal="true"
           aria-label="موافقة المالك"
