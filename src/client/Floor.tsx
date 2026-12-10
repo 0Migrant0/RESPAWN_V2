@@ -9,7 +9,7 @@ import type {
 } from '../shared/types'
 import { CustomerCardField } from './CustomerCardField'
 import { CustomerNameField } from './CustomerNameField'
-import { api, errorText, formatTime, money, rtlJoin, ZONE_AR } from './lib'
+import { api, bookedLeft, errorText, formatTime, money, rtlJoin, spanText, ZONE_AR } from './lib'
 
 function elapsed(fromIso: string, now: number) {
   const total = Math.max(0, Math.floor((now - new Date(fromIso).getTime()) / 1000))
@@ -41,6 +41,19 @@ const ATTENTION_AR: Record<SessionAttention, string> = {
 }
 
 const timeShort = (iso: string) => formatTime(iso)
+
+/** The booked slot beside a running clock, the same chips as the session page. */
+function BookedChips({ booked, left }: { booked: number; left: number }) {
+  const late = left < 0
+  return (
+    <span className="clock-chips">
+      <span className="clock-chip">محجوز <b>{spanText(booked)}</b></span>
+      <span className={late ? 'clock-chip late' : 'clock-chip left'}>
+        {late ? 'تجاوز' : 'الباقي'} <b>{spanText(Math.abs(left))}</b>
+      </span>
+    </span>
+  )
+}
 
 /** How long a queued customer has been waiting, in the door's shorthand. */
 function waited(fromIso: string): string {
@@ -224,6 +237,11 @@ function StartModal({
                   setLoyaltyCode('')
                 if (picked?.loyaltyCard && loyaltyEnabled)
                   setLoyaltyCode(picked.loyaltyCard.cardCode)
+                // A guest who asked for a named device is seated on it when it
+                // is free; otherwise the desk picks another, as before.
+                const wanted = picked?.device?.id
+                if (wanted && available.some((device) => device.id === wanted))
+                  setSelected([wanted])
               }}
             >
               <option value="">زبون جديد — ليس في الدور</option>
@@ -233,6 +251,7 @@ function StartModal({
                     entry.ticket,
                     entry.name,
                     `${entry.partySize} أشخاص`,
+                    entry.device ? `جهاز ${entry.device.label}` : '',
                     `ينتظر ${waited(entry.createdAt)}`,
                   ])}
                 </option>
@@ -276,6 +295,7 @@ function DeviceCard({
 }) {
   const live = device.session
   const available = device.status === 'available'
+  const slot = live ? bookedLeft(live, now) : null
   return (
     <article
       className={[
@@ -299,15 +319,11 @@ function DeviceCard({
 
       {live ? (
         <div className="live-body">
-          <span className="clock small" dir="ltr">{elapsed(live.startedAt, now)}</span>
+          <span className="clock-line">
+            <span className="clock small" dir="ltr">{elapsed(live.startedAt, now)}</span>
+            {slot && <BookedChips booked={slot.booked} left={slot.left} />}
+          </span>
           {live.attention && <span className="attention-text">{ATTENTION_AR[live.attention]}</span>}
-          <span className="muted tiny">
-            {live.customerName && <>{live.customerName} · </>}
-            {live.staffName} · {live.devicesCount} أجهزة
-          </span>
-          <span className="live-total" dir="ltr">
-            {money(live.itemsTotalMinor, symbol, decimals)}
-          </span>
           <button className="primary tiny-btn" onClick={() => onOpenSession(live.id)}>
             فتح الجلسة
           </button>
@@ -345,6 +361,7 @@ function TableCard({
   onStart: () => void
   onOpenSession: (id: string) => void
 }) {
+  const booked = table.session ? bookedLeft(table.session, now) : null
   return (
     <article
       className={[
@@ -379,17 +396,13 @@ function TableCard({
 
       {table.session ? (
         <div className="live-body">
-          <span className="clock small" dir="ltr">{elapsed(table.session.startedAt, now)}</span>
+          <span className="clock-line">
+            <span className="clock small" dir="ltr">{elapsed(table.session.startedAt, now)}</span>
+            {booked && <BookedChips booked={booked.booked} left={booked.left} />}
+          </span>
           {table.session.attention && (
             <span className="attention-text">{ATTENTION_AR[table.session.attention]}</span>
           )}
-          <span className="muted tiny">
-            {table.session.customerName && <>{table.session.customerName} · </>}
-            {table.session.staffName}
-          </span>
-          <span className="live-total" dir="ltr">
-            {money(table.session.itemsTotalMinor, symbol, decimals)}
-          </span>
           {table.reservedNow && (
             <span className="booking-alert">حجز ينتظر الآن — راجع الحجوزات</span>
           )}

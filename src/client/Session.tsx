@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import type { SessionAttention, SessionDetail } from '../shared/types'
-import { api, errorText, formatDateTime, METHOD_AR, money, rtlJoin, toMinor, withOwnerApproval } from './lib'
+import { api, bookedLeft, errorText, formatDateTime, formatTime, METHOD_AR, money, rtlJoin, spanText, toMinor, withOwnerApproval } from './lib'
 import { CloseDialog, PaymentDialog } from './SessionPayments'
 import { CustomerCardField } from './CustomerCardField'
 import { useOwnerApproval } from './OwnerApproval'
@@ -118,6 +118,26 @@ export function SessionView({
       })
       setDeviceToAdd('')
       await load()
+    } catch (e) {
+      setError(errorText(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  // Extra time changes the planned end, not the price: the bill still follows
+  // the clock, and the attention banner clears until the new end.
+  async function extendTime(minutes: number) {
+    setBusy(true)
+    setError('')
+    try {
+      await loader.run('جارٍ إضافة وقت…', async () => {
+        await api(`/api/sessions/${sessionId}/extend`, {
+          method: 'POST',
+          body: JSON.stringify({ minutes }),
+        })
+        await load()
+      }, { note: `نمدد الموعد المتوقع ${spanText(minutes)}.` })
     } catch (e) {
       setError(errorText(e))
     } finally {
@@ -258,6 +278,9 @@ export function SessionView({
   // No refund before close: an overpayment on an open session is prepaid credit.
   const creditMinor = isOpen ? Math.max(0, totals.creditMinor) : 0
   const fmt = (minor: number) => money(minor, currency.symbol, currency.decimals)
+  // The booked slot beside the running clock: its length, its end, and what is left.
+  const slot = bookedLeft(session, Date.now())
+  const late = !!slot && slot.left < 0
 
   return (
     <div className="stack-lg">
@@ -276,8 +299,21 @@ export function SessionView({
           </p>
         </div>
         <div className="session-clock">
-          <span className="clock" dir="ltr">{clock(session.startedAt, session.endedAt)}</span>
-          <span className="muted tiny">{isOpen ? 'الوقت المنقضي' : 'مدة الجلسة'}</span>
+          <span className="clock-line">
+            <span className="clock" dir="ltr">{clock(session.startedAt, session.endedAt)}</span>
+            {isOpen && slot && (
+              <span className="clock-chips">
+                <span className="clock-chip">محجوز <b>{spanText(slot.booked)}</b></span>
+                <span className={late ? 'clock-chip late' : 'clock-chip left'}>
+                  {late ? 'تجاوز' : 'الباقي'} <b>{spanText(Math.abs(slot.left))}</b>
+                </span>
+              </span>
+            )}
+          </span>
+          <span className="muted tiny">
+            {isOpen ? 'الوقت المنقضي' : 'مدة الجلسة'}
+            {isOpen && session.plannedEndAt && ` · ينتهي ${formatTime(session.plannedEndAt)}`}
+          </span>
           {session.billedMinutes != null && (
             <span className="muted tiny">{session.billedMinutes} دقيقة محاسبة</span>
           )}
@@ -596,6 +632,36 @@ export function SessionView({
               <h3>الأجهزة</h3>
               <span className="pill">{detail.devices.length}</span>
             </div>
+            {isOpen && (
+              <div className="extend-time">
+                <button
+                  className="quiet tiny-btn"
+                  disabled={busy}
+                  onClick={() => void extendTime(30)}
+                >
+                  + ٣٠ دقيقة
+                </button>
+                <button
+                  className="quiet tiny-btn"
+                  disabled={busy}
+                  onClick={() => void extendTime(60)}
+                >
+                  + ساعة
+                </button>
+                <button
+                  className="quiet tiny-btn"
+                  disabled={busy}
+                  onClick={() => void extendTime(120)}
+                >
+                  + ساعتان
+                </button>
+              </div>
+            )}
+            {isOpen && (
+              <p className="muted tiny" style={{ marginTop: 0 }}>
+                إضافة الوقت تمدد الموعد المتوقع فقط. الفاتورة تحتسب الوقت الفعلي عند الإغلاق.
+              </p>
+            )}
             {detail.devices.length ? (
               <div className="devices">
                 {detail.devices.map((device) => (

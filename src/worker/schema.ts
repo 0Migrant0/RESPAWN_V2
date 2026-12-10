@@ -955,6 +955,7 @@ schemaMigrations.push({
           party_size           INTEGER NOT NULL DEFAULT 1 CHECK (party_size BETWEEN 1 AND 30),
           notes                TEXT,
           loyalty_customer_id  TEXT REFERENCES loyalty_customers(id),
+          device_id            TEXT REFERENCES devices(id),
           status               TEXT NOT NULL DEFAULT 'waiting'
                                  CHECK (status IN ('waiting','seated')),
           session_id           TEXT REFERENCES play_sessions(id),
@@ -1094,6 +1095,25 @@ schemaMigrations.push({
     for (const [name, type] of additions)
       if (!present.has(name))
         await db.prepare(`ALTER TABLE audit_log ADD COLUMN ${name} ${type}`).run()
+  },
+})
+
+// A queued customer can wait for a named device, so the door knows what to free
+// first and the console can preselect it. Additive: an entry without a device
+// waits for anything, exactly as before.
+schemaMigrations.push({
+  version: '0014',
+  apply: async (db) => {
+    const column = await db
+      .prepare(
+        `SELECT COUNT(*) AS n FROM pragma_table_info('queue_entries')
+          WHERE name = 'device_id'`,
+      )
+      .first<{ n: number }>()
+    if (Number(column?.n ?? 0) > 0) return
+    await db
+      .prepare('ALTER TABLE queue_entries ADD COLUMN device_id TEXT REFERENCES devices(id)')
+      .run()
   },
 })
 
