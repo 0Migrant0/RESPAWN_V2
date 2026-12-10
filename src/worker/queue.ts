@@ -31,6 +31,8 @@ type QueueRow = {
   loyalty_customer_id: string | null
   loyalty_card_code: string | null
   loyalty_customer_name: string | null
+  device_id: string | null
+  device_label: string | null
   staff_name: string
 }
 
@@ -38,9 +40,11 @@ const baseSelect = `
   SELECT q.id, q.name, q.phone, q.party_size, q.notes, q.status, q.session_id,
          q.created_by, q.created_at, q.updated_at, q.seated_at,
          q.loyalty_customer_id, lc.card_code AS loyalty_card_code,
+         q.device_id, d.label AS device_label,
          lc.name AS loyalty_customer_name, s.full_name AS staff_name
     FROM queue_entries q
     LEFT JOIN loyalty_customers lc ON lc.id = q.loyalty_customer_id
+    LEFT JOIN devices d ON d.id = q.device_id
     JOIN staff s ON s.id = q.created_by`
 
 const entryView = (row: QueueRow, ticket: number) => ({
@@ -58,6 +62,7 @@ const entryView = (row: QueueRow, ticket: number) => ({
         customerName: row.loyalty_customer_name ?? '',
       }
     : null,
+  device: row.device_id ? { id: row.device_id, label: row.device_label ?? '' } : null,
   createdAt: row.created_at,
   seatedAt: row.seated_at,
   sessionId: row.session_id,
@@ -110,7 +115,6 @@ function draftOf(body: Record<string, unknown>, before?: QueueRow): DraftResult 
 type CardResult =
   | { ok: true; card: LoyaltyCustomerRow | null }
   | { ok: false; status: 404 | 409; code: string; message: string }
-
 /** The card an entry names, checked the way a booking's card is. */
 async function cardFor(
   db: D1Database,
@@ -134,6 +138,23 @@ async function cardFor(
   return { ok: true, card }
 }
 
+type DeviceResult =
+  | { ok: true; device: { id: string; label: string } | null }
+  | { ok: false; code: string; message: string }
+
+/** The device an entry waits for, checked to be a live device. */
+async function deviceFor(db: D1Database, value: unknown): Promise<DeviceResult> {
+  const id = typeof value === 'string' ? value.trim() : ''
+  if (!id) return { ok: true, device: null }
+  const row = await db
+    .prepare('SELECT id, label FROM devices WHERE id = ? AND deleted_at IS NULL')
+    .bind(id)
+    .first<{ id: string; label: string }>()
+  if (!row)
+    return { ok: false, code: 'queue_device', message: 'That device does not exist.' }
+  return { ok: true, device: row }
+}
+
 export function registerQueue(app: Hono<AppContext>) {
   app.get('/api/queue', async (c) => {
     const settings = await getSettings(c.env.DB)
@@ -148,10 +169,28 @@ export function registerQueue(app: Hono<AppContext>) {
     )
       .bind(todayStart.toISOString())
       .first<{ n: number }>()
+    // The devices the door can name as what a customer waits for. A live one
+    // is listed too: a guest may ask for the TV that is busy right now.
+    const deviceRows = await c.env.DB.prepare(
+      `SELECT d.id, d.label, t.code AS type_code,
+              EXISTS (
+                SELECT 1 FROM session_devices sd
+                 WHERE sd.device_id = d.id AND sd.released_at IS NULL
+              ) AS busy
+         FROM devices d JOIN device_types t ON t.id = d.device_type_id
+        WHERE d.deleted_at IS NULL AND d.status <> 'retired'
+        ORDER BY t.sort_order, d.label`,
+    ).all<{ id: string; label: string; type_code: string; busy: number }>()
     return c.json({
       entries,
       seatedToday: Number(seated?.n ?? 0),
       loyaltyEnabled: loyaltyProgram(settings).enabled,
+      devices: (deviceRows.results ?? []).map((device) => ({
+        id: device.id,
+        label: device.label,
+        typeCode: device.type_code,
+        busy: Number(device.busy) === 1,
+      })),
     })
   })
 
@@ -166,14 +205,16 @@ export function registerQueue(app: Hono<AppContext>) {
     if (!draft.ok) return fail(c, 400, draft.code, draft.message)
     const card = await cardFor(c.env.DB, settings, body.loyaltyCode)
     if (!card.ok) return fail(c, card.status, card.code, card.message)
+    const device = await deviceFor(c.env.DB, body.deviceId)
+    if (!device.ok) return fail(c, 400, device.code, device.message)
 
     const id = crypto.randomUUID()
     const now = nowIso()
     await c.env.DB.prepare(
       `INSERT INTO queue_entries
-         (id, name, phone, party_size, notes, loyalty_customer_id, status,
-          created_by, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, 'waiting', ?, ?, ?)`,
+         (id, name, phone, party_size, notes, loyalty_customer_id, device_id,
+          status, created_by, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'waiting', ?, ?, ?)`,
     )
       .bind(
         id,
@@ -182,6 +223,7 @@ export function registerQueue(app: Hono<AppContext>) {
         draft.draft.partySize,
         draft.draft.notes,
         card.card?.id ?? null,
+        device.device?.id ?? null,
         staff.id,
         now,
         now,
@@ -192,6 +234,7 @@ export function registerQueue(app: Hono<AppContext>) {
       phone: draft.draft.phone,
       partySize: draft.draft.partySize,
       loyalty: card.card?.card_code ?? null,
+      device: device.device?.label ?? null,
     })
     const row = await c.env.DB.prepare(`${baseSelect} WHERE q.id = ?`)
       .bind(id)
@@ -227,10 +270,18 @@ export function registerQueue(app: Hono<AppContext>) {
       loyaltyCustomerId = card.card?.id ?? null
     }
 
+    // The device a guest waits for can change, or be dropped for "anything".
+    let deviceId = row.device_id
+    if (body.deviceId !== undefined) {
+      const device = await deviceFor(c.env.DB, body.deviceId)
+      if (!device.ok) return fail(c, 400, device.code, device.message)
+      deviceId = device.device?.id ?? null
+    }
+
     await c.env.DB.prepare(
       `UPDATE queue_entries
           SET name = ?, phone = ?, party_size = ?, notes = ?,
-              loyalty_customer_id = ?, updated_at = ?
+              loyalty_customer_id = ?, device_id = ?, updated_at = ?
         WHERE id = ? AND status = 'waiting'`,
     )
       .bind(
@@ -239,6 +290,7 @@ export function registerQueue(app: Hono<AppContext>) {
         draft.draft.partySize,
         draft.draft.notes,
         loyaltyCustomerId,
+        deviceId,
         nowIso(),
         id,
       )
@@ -248,13 +300,20 @@ export function registerQueue(app: Hono<AppContext>) {
       'queue.update',
       'queue_entries',
       id,
-      { name: row.name, phone: row.phone, partySize: Number(row.party_size), notes: row.notes },
+      {
+        name: row.name,
+        phone: row.phone,
+        partySize: Number(row.party_size),
+        notes: row.notes,
+        device: row.device_label,
+      },
       {
         name: draft.draft.name,
         phone: draft.draft.phone,
         partySize: draft.draft.partySize,
         notes: draft.draft.notes,
         loyalty: loyaltyCustomerId,
+        device: deviceId,
       },
     )
     const updated = await c.env.DB.prepare(`${baseSelect} WHERE q.id = ?`)

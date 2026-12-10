@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import type { QueueBoard, QueueEntry } from '../shared/types'
 import { CustomerCardField } from './CustomerCardField'
-import { api, errorText } from './lib'
+import { api, errorText, rtlJoin } from './lib'
 
 /** How long a customer has been waiting, in the door's shorthand. */
 function waited(fromIso: string): string {
@@ -18,11 +18,13 @@ function waited(fromIso: string): string {
  */
 function EntryForm({
   initial,
+  devices,
   loyaltyEnabled,
   onClose,
   onSaved,
 }: {
   initial: QueueEntry | null
+  devices: QueueBoard['devices']
   loyaltyEnabled: boolean
   onClose: () => void
   onSaved: () => void
@@ -31,6 +33,7 @@ function EntryForm({
   const [phone, setPhone] = useState(initial?.phone ?? '')
   const [party, setParty] = useState(String(initial?.partySize ?? 2))
   const [notes, setNotes] = useState(initial?.notes ?? '')
+  const [deviceId, setDeviceId] = useState(initial?.device?.id ?? '')
   const [loyaltyCode, setLoyaltyCode] = useState(initial?.loyaltyCard?.cardCode ?? '')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -40,7 +43,14 @@ function EntryForm({
     setBusy(true)
     setError('')
     try {
-      const payload = { name, phone, partySize: Number(party), notes, loyaltyCode }
+      const payload = {
+        name,
+        phone,
+        partySize: Number(party),
+        notes,
+        loyaltyCode,
+        deviceId,
+      }
       if (initial)
         await api(`/api/queue/${initial.id}`, { method: 'PATCH', body: JSON.stringify(payload) })
       else await api('/api/queue', { method: 'POST', body: JSON.stringify(payload) })
@@ -94,6 +104,25 @@ function EntryForm({
             onChange={(e) => setNotes(e.target.value)}
             placeholder="مثال: قرب الشاشة، عيد ميلاد"
           />
+        </label>
+        <label>
+          الجهاز المنتظر
+          <select
+            className="select"
+            value={deviceId}
+            onChange={(e) => setDeviceId(e.target.value)}
+          >
+            <option value="">أي جهاز — بلا تفضيل</option>
+            {devices.map((device) => (
+              <option key={device.id} value={device.id}>
+                {rtlJoin([
+                  device.label,
+                  device.typeCode,
+                  device.busy ? 'مشغول الآن' : 'متاح',
+                ])}
+              </option>
+            ))}
+          </select>
         </label>
         {loyaltyEnabled && (
           <CustomerCardField
@@ -196,6 +225,7 @@ export function QueueView() {
         {adding && (
           <EntryForm
             initial={null}
+            devices={board.devices}
             loyaltyEnabled={board.loyaltyEnabled}
             onClose={() => setAdding(false)}
             onSaved={() => {
@@ -227,6 +257,9 @@ export function QueueView() {
                 </div>
                 <p className="queue-meta">
                   <span className="queue-wait">ينتظر {waited(entry.createdAt)}</span>
+                  {entry.device && (
+                    <span>جهاز <strong dir="ltr">{entry.device.label}</strong></span>
+                  )}
                   <span>سجّله {entry.addedBy}</span>
                 </p>
                 {entry.phone && (
@@ -277,6 +310,7 @@ export function QueueView() {
             </div>
             <EntryForm
               initial={editing}
+              devices={board.devices}
               loyaltyEnabled={board.loyaltyEnabled}
               onClose={() => setEditing(null)}
               onSaved={() => {

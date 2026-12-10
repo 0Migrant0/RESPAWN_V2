@@ -1030,6 +1030,67 @@ export function registerStage2(app: Hono<AppContext>) {
     return c.json({ table })
   })
 
+  // Extra time: the planned end is the promise made to the guest, not a charge,
+  // so staff extend it when players stay longer and the bill still follows the
+  // clock. Without a plan, the first extension sets one from now.
+  app.post('/api/sessions/:id/extend', async (c) => {
+    const session = await c.env.DB.prepare(
+      `SELECT id, status, started_at, planned_end_at FROM play_sessions WHERE id = ?`,
+    )
+      .bind(c.req.param('id'))
+      .first<{
+        id: string
+        status: string
+        started_at: string
+        planned_end_at: string | null
+      }>()
+    if (!session) return fail(c, 404, 'session', 'Session not found.')
+    if (session.status !== 'open')
+      return fail(c, 409, 'closed', 'This session is already closed.')
+
+    const settings = await getSettings(c.env.DB)
+    if (!settings) return fail(c, 503, 'settings', 'Settings are missing.')
+    const body = await c.req.json().catch(() => null)
+    const minutes = Number(body?.minutes)
+    if (!Number.isInteger(minutes) || minutes < 15 || minutes > 240)
+      return fail(c, 400, 'minutes', 'Add between 15 and 240 minutes.')
+
+    const now = Date.now()
+    const planned = session.planned_end_at
+      ? new Date(session.planned_end_at).getTime()
+      : NaN
+    // An overdue session restarts its countdown from now: "one more hour" said
+    // at the desk means an hour from this moment, not an hour past the old end.
+    const base = Number.isFinite(planned) && planned > now ? planned : now
+    const started = new Date(session.started_at).getTime()
+    const limit = started + settings.max_session_minutes * 60_000
+    const next = base + minutes * 60_000
+    if (next > limit)
+      return fail(
+        c,
+        400,
+        'minutes',
+        `The planned end cannot pass the ${settings.max_session_minutes}-minute maximum.`,
+      )
+
+    const plannedEndAt = new Date(next).toISOString()
+    await c.env.DB.prepare(
+      `UPDATE play_sessions SET planned_end_at = ?, updated_at = ?
+        WHERE id = ? AND status = 'open'`,
+    )
+      .bind(plannedEndAt, nowIso(), session.id)
+      .run()
+    await audit(
+      c,
+      'session.extend',
+      'play_sessions',
+      session.id,
+      { plannedEndAt: session.planned_end_at },
+      { plannedEndAt, addedMinutes: minutes },
+    )
+    return c.json({ plannedEndAt })
+  })
+
   // A session opened on the wrong device, table or name never happened: it is
   // cancelled instead of closed, so nothing is billed, no points land and the
   // devices go back on the floor. Any staff member can undo it — waiting for a

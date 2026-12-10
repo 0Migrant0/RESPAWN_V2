@@ -281,6 +281,8 @@ td[dir="ltr"], th[dir="ltr"] { text-align: end; }
 .device-label strong { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .device-label small { color: var(--muted); font-size: 9px; }
 .device-rate { margin-inline-start: auto; color: #9fb0c6; font-size: 10px; white-space: nowrap; }
+/* Extra time on a live session: one row of quick buttons under the devices. */
+.extend-time { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
 .device-card-meta { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; color: #c4d2e4; font-size: 13px; }
 
 .legend { display: flex; flex-wrap: wrap; gap: 18px; font-size: 11px; color: var(--muted); }
@@ -461,6 +463,20 @@ td[dir="ltr"], th[dir="ltr"] { text-align: end; }
 .session-clock { display: flex; flex-direction: column; align-items: center; gap: 2px; }
 .clock { font-variant-numeric: tabular-nums; font-size: 34px; font-weight: 700; letter-spacing: 1px; color: #dff4ff; }
 .clock.small { font-size: 20px; }
+/* The booked slot sits in the same row as the running clock: two chips of one
+   style, each with its own holder colour. Same on the session head and tiles. */
+.clock-line { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.clock-chips { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.clock-chip {
+  padding: 3px 9px; border-radius: 999px; white-space: nowrap;
+  border: 1px solid rgba(53, 182, 255, 0.3); background: rgba(53, 182, 255, 0.12);
+  color: #a9c6e4; font-size: 11px; line-height: 1.6;
+}
+.clock-chip b { color: #e6f4ff; font-weight: 700; font-variant-numeric: tabular-nums; }
+.clock-chip.left { border-color: rgba(70, 214, 160, 0.34); background: rgba(70, 214, 160, 0.12); color: #9fe3c6; }
+.clock-chip.left b { color: #d6ffef; }
+.clock-chip.late { border-color: rgba(255, 107, 107, 0.4); background: rgba(255, 107, 107, 0.12); color: #ffb4b4; }
+.clock-chip.late b { color: #ffd2d2; }
 .session-total { display: flex; flex-direction: column; align-items: flex-end; gap: 2px; }
 .session-total strong { font-size: 22px; color: #dff4ff; }
 .session-grid { display: grid; grid-template-columns: minmax(0, 1fr) 310px; gap: 16px; align-items: start; }
@@ -483,7 +499,10 @@ td[dir="ltr"], th[dir="ltr"] { text-align: end; }
 .totals div { display: flex; justify-content: space-between; gap: 10px; font-size: 13px; color: #c4d2e4; }
 .totals .grand { border-top: 1px solid var(--line); padding-top: 8px; margin-top: 2px; font-size: 15px; color: var(--text); }
 
-.live-body { display: flex; flex-direction: column; align-items: flex-start; gap: 7px; }
+.live-body { display: flex; flex-direction: column; align-items: flex-start; gap: 7px; width: 100%; }
+/* The bill and its open button share one row: the tile stays compact. */
+.live-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; }
+.live-foot .tiny-btn { flex: 0 0 auto; padding: 6px 12px; font-size: 12px; }
 .live-total { font-weight: 700; color: #dff4ff; font-size: 15px; }
 .attention-text { font-size: 11px; color: #ffe0a3; }
 .attention-panel { border-color: rgba(255, 196, 90, 0.35); background: radial-gradient(420px 160px at 100% 0%, rgba(255, 196, 90, 0.12), transparent 70%), var(--panel); }

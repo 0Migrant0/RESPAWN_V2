@@ -402,6 +402,8 @@ export type QueueEntry = {
   status: 'waiting' | 'seated'
   /** The customer's stamp card, when the entry names one. */
   loyaltyCard: { customerId: string; cardCode: string; customerName: string } | null
+  /** The device the customer asked to wait for, when the door noted one. */
+  device: { id: string; label: string } | null
   createdAt: string
   seatedAt: string | null
   sessionId: string | null
@@ -414,6 +416,8 @@ export type QueueBoard = {
   /** Customers seated from the list today. */
   seatedToday: number
   loyaltyEnabled: boolean
+  /** Devices the door can name as what a customer waits for. */
+  devices: { id: string; label: string; typeCode: string; busy: boolean }[]
 }
 
 export type ApiError = { error: { code: string; message: string } }

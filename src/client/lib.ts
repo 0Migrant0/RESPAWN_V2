@@ -27,6 +27,31 @@ export function loyaltyPointsRule(program: LoyaltyProgram): string {
   return `${program.pointsPerSession} نقاط لكل جلسة، ونقطة عن كل ساعة بعد الساعة الأولى.`
 }
 
+/** A span of minutes in the desk's words: «ساعة و٣٠ دقيقة». */
+export function spanText(minutes: number): string {
+  const total = Math.max(0, Math.round(minutes))
+  const hours = Math.floor(total / 60)
+  const rest = total % 60
+  if (!hours) return `${rest} دقيقة`
+  const hourText = hours === 1 ? 'ساعة' : hours === 2 ? 'ساعتان' : `${hours} ساعات`
+  return rest ? `${hourText} و${rest} دقيقة` : hourText
+}
+
+/**
+ * The booked part of a live session, for the line beside its running clock:
+ * how long it was booked for and how much of it is left (negative = late).
+ */
+export function bookedLeft(
+  session: { startedAt: string; plannedEndAt: string | null },
+  now: number,
+): { booked: number; left: number } | null {
+  if (!session.plannedEndAt) return null
+  const end = new Date(session.plannedEndAt).getTime()
+  if (Number.isNaN(end)) return null
+  const booked = Math.max(0, Math.round((end - new Date(session.startedAt).getTime()) / 60_000))
+  return { booked, left: Math.round((end - now) / 60_000) }
+}
+
 /** The value of one card reward, as the desk writes it. */
 export function loyaltyRewardText(
   program: LoyaltyProgram,
