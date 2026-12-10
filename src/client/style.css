@@ -262,9 +262,15 @@ td[dir="ltr"], th[dir="ltr"] { text-align: end; }
   border: 1px solid var(--line); border-radius: 14px; padding: 14px;
   display: flex; flex-direction: column; gap: 12px;
 }
+/* The accent edge sits on the tile border and bends with its corners, like the
+   audit cards. A mask keeps only the border ring, so the gradient stays. */
 .table-tile::after {
-  content: ""; position: absolute; inset-inline-start: 0; top: 14px; bottom: 14px;
-  width: 3px; border-radius: 3px; background: linear-gradient(var(--blue), rgba(53, 182, 255, 0.15));
+  content: ""; position: absolute; inset: 0; pointer-events: none;
+  border-radius: inherit; border-inline-start: 4px solid transparent;
+  background: linear-gradient(var(--blue), rgba(53, 182, 255, 0.15)) border-box;
+  -webkit-mask: linear-gradient(#000, #000) padding-box, linear-gradient(#000, #000);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#000, #000) padding-box exclude, linear-gradient(#000, #000);
 }
 .table-tile.inactive { opacity: 0.6; }
 .table-tile header { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
@@ -500,10 +506,8 @@ td[dir="ltr"], th[dir="ltr"] { text-align: end; }
 .totals .grand { border-top: 1px solid var(--line); padding-top: 8px; margin-top: 2px; font-size: 15px; color: var(--text); }
 
 .live-body { display: flex; flex-direction: column; align-items: flex-start; gap: 7px; width: 100%; }
-/* The bill and its open button share one row: the tile stays compact. */
-.live-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; }
-.live-foot .tiny-btn { flex: 0 0 auto; padding: 6px 12px; font-size: 12px; }
-.live-total { font-weight: 700; color: #dff4ff; font-size: 15px; }
+/* The open button takes the whole row: the tile keeps only the clock and its chips. */
+.live-body > .tiny-btn { width: 100%; }
 .attention-text { font-size: 11px; color: #ffe0a3; }
 .attention-panel { border-color: rgba(255, 196, 90, 0.35); background: radial-gradient(420px 160px at 100% 0%, rgba(255, 196, 90, 0.12), transparent 70%), var(--panel); }
 .attention-list { display: flex; flex-direction: column; gap: 8px; }

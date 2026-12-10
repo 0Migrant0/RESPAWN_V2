@@ -324,18 +324,9 @@ function DeviceCard({
             {slot && <BookedChips booked={slot.booked} left={slot.left} />}
           </span>
           {live.attention && <span className="attention-text">{ATTENTION_AR[live.attention]}</span>}
-          <span className="muted tiny">
-            {live.customerName && <>{live.customerName} · </>}
-            {live.staffName} · {live.devicesCount} أجهزة
-          </span>
-          <span className="live-foot">
-            <span className="live-total" dir="ltr">
-              {money(live.itemsTotalMinor, symbol, decimals)}
-            </span>
-            <button className="primary tiny-btn" onClick={() => onOpenSession(live.id)}>
-              فتح الجلسة
-            </button>
-          </span>
+          <button className="primary tiny-btn" onClick={() => onOpenSession(live.id)}>
+            فتح الجلسة
+          </button>
         </div>
       ) : (
         <>
@@ -412,21 +403,12 @@ function TableCard({
           {table.session.attention && (
             <span className="attention-text">{ATTENTION_AR[table.session.attention]}</span>
           )}
-          <span className="muted tiny">
-            {table.session.customerName && <>{table.session.customerName} · </>}
-            {table.session.staffName}
-          </span>
           {table.reservedNow && (
             <span className="booking-alert">حجز ينتظر الآن — راجع الحجوزات</span>
           )}
-          <span className="live-foot">
-            <span className="live-total" dir="ltr">
-              {money(table.session.itemsTotalMinor, symbol, decimals)}
-            </span>
-            <button className="primary tiny-btn" onClick={() => onOpenSession(table.session!.id)}>
-              فتح الجلسة
-            </button>
-          </span>
+          <button className="primary tiny-btn" onClick={() => onOpenSession(table.session!.id)}>
+            فتح الجلسة
+          </button>
         </div>
       ) : (
         <>
