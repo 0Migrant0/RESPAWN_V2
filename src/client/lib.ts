@@ -109,9 +109,12 @@ export function rememberSessionToken(token: string | null) {
 
 export class ApiError extends Error {
   code: string
-  constructor(message: string, code: string) {
+  /** What the server sent with the refusal, when it did: e.g. the clashing booking. */
+  details: Record<string, unknown> | null
+  constructor(message: string, code: string, details: Record<string, unknown> | null = null) {
     super(message)
     this.code = code
+    this.details = details
   }
 }
 
@@ -146,7 +149,7 @@ export async function api<T>(url: string, init?: RequestInit): Promise<T> {
     response = await send()
   }
   const body = (await response.json().catch(() => null)) as
-    | (T & { error?: { code?: string; message?: string } })
+    | (T & { error?: { code?: string; message?: string; details?: Record<string, unknown> } })
     | null
   if (response.status === 401 && body?.error?.code === 'auth') {
     rememberSessionToken(null)
@@ -156,6 +159,7 @@ export async function api<T>(url: string, init?: RequestInit): Promise<T> {
     throw new ApiError(
       body?.error?.message || 'تعذّر إكمال الطلب. حاول مجددًا.',
       body?.error?.code || 'unknown',
+      body?.error?.details ?? null,
     )
   return body as T
 }

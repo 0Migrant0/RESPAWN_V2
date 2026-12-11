@@ -212,22 +212,28 @@ function outOfService(devices: ChosenDevice[], ids: string[]): string | null {
   return null
 }
 
-/** An overlapping live booking on the same device is a clash. */
+/**
+ * An overlapping live booking on the same device. The details travel with the
+ * refusal, so the desk can see which booking, device and hours are in the way.
+ */
+type Clash = { code: string; device: string; startsAt: string; endsAt: string }
+
 async function conflict(
   db: D1Database,
   deviceIds: string[],
   startsAt: string,
   endsAt: string,
   excludeId: string | null,
-): Promise<{ code: string } | null> {
+): Promise<Clash | null> {
   if (!deviceIds.length) return null
   const binds: unknown[] = [endsAt, startsAt, ...deviceIds]
   if (excludeId) binds.push(excludeId)
-  return db
+  const row = await db
     .prepare(
-      `SELECT b.code
+      `SELECT b.code, b.starts_at, b.ends_at, COALESCE(d.label, '') AS device_label
          FROM bookings b
          JOIN booking_devices bd ON bd.booking_id = b.id
+         LEFT JOIN devices d ON d.id = bd.device_id
         WHERE b.status IN ('pending','confirmed','seated')
           AND b.starts_at < ? AND b.ends_at > ?
           AND bd.device_id IN (${deviceIds.map(() => '?').join(',')})
@@ -235,7 +241,15 @@ async function conflict(
         LIMIT 1`,
     )
     .bind(...binds)
-    .first<{ code: string }>()
+    .first<{ code: string; starts_at: string; ends_at: string; device_label: string }>()
+  return row
+    ? {
+        code: row.code,
+        device: row.device_label,
+        startsAt: row.starts_at,
+        endsAt: row.ends_at,
+      }
+    : null
 }
 
 export async function liveBookingsByTable(
@@ -412,8 +426,8 @@ export function registerStage4(app: Hono<AppContext>) {
     const tableId = tableOf(chosen)
 
     const clash = await conflict(c.env.DB, deviceIds, startIso, endIso, null)
-    if (clash)
-      return fail(c, 409, 'clash', `That slot overlaps booking ${clash.code}.`)
+    if (clash && body.allowOverlap !== true)
+      return fail(c, 409, 'clash', `That slot overlaps booking ${clash.code}.`, clash)
 
     const status: BookingStatus = body.status === 'pending' ? 'pending' : 'confirmed'
     const id = crypto.randomUUID()
@@ -603,7 +617,8 @@ export function registerStage4(app: Hono<AppContext>) {
     const tableId = tableOf(chosen)
 
     const clash = await conflict(c.env.DB, finalDeviceIds, startIso, endIso, id)
-    if (clash) return fail(c, 409, 'clash', `That slot overlaps booking ${clash.code}.`)
+    if (clash && body.allowOverlap !== true)
+      return fail(c, 409, 'clash', `That slot overlaps booking ${clash.code}.`, clash)
 
     // The card may be attached, replaced or cleared on an edit; an edit never
     // stamps, so a booking cannot earn a stamp twice by being saved again.

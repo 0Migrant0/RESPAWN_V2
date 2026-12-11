@@ -7,14 +7,17 @@ export type AppContext = {
   Variables: { staff: StaffRow }
 }
 
-export type Fail = { error: { code: string; message: string } }
+export type Fail = {
+  error: { code: string; message: string; details?: Record<string, unknown> }
+}
 
 export const fail = (
   c: Context<AppContext>,
   status: number,
   code: string,
   message: string,
-) => c.json<Fail>({ error: { code, message } }, status as 400)
+  details?: Record<string, unknown>,
+) => c.json<Fail>({ error: { code, message, ...(details ? { details } : {}) } }, status as 400)
 
 export const nowIso = () => new Date().toISOString()
 

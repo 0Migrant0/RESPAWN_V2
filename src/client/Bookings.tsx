@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import type { Booking, BookingList, BookingStatus, Floor } from '../shared/types'
 import { CustomerCardField } from './CustomerCardField'
-import { api, businessDay, businessInstant, errorText, formatDay, formatTime } from './lib'
+import { ApiError, api, businessDay, businessInstant, errorText, formatDay, formatTime } from './lib'
 import { useActionLoader } from './ActionLoader'
 
 const STATUS_AR: Record<BookingStatus, string> = {
@@ -36,6 +36,20 @@ const dateFull = (iso: string): string =>
 
 function durationOf(booking: Booking): number {
   return Math.round((Date.parse(booking.endsAt) - Date.parse(booking.startsAt)) / 60_000)
+}
+
+/** What blocks the slot, in the desk's words, from the refusal's details. */
+function clashText(details: Record<string, unknown> | null): string {
+  const code = typeof details?.code === 'string' ? details.code : ''
+  if (!code) return 'هذا الوقت يتعارض مع حجز آخر على الجهاز نفسه.'
+  const device = typeof details?.device === 'string' ? details.device : ''
+  const from = typeof details?.startsAt === 'string' ? details.startsAt : ''
+  const to = typeof details?.endsAt === 'string' ? details.endsAt : ''
+  const day = from
+    ? formatDay(from, 'ar-SY', { weekday: 'long', day: 'numeric', month: 'long' })
+    : ''
+  const hours = from && to ? ` من ${formatTime(from)} إلى ${formatTime(to)}` : ''
+  return `الجهاز ${device ? `«${device}» ` : ''}محجوز: حجز ${code}${day ? ` يوم ${day}` : ''}${hours}.`
 }
 
 function shiftDay(date: string, days: number): string {
@@ -90,30 +104,47 @@ function Form({
     try {
       const startsAt = businessInstant(date, time)
       if (Number.isNaN(startsAt.getTime())) throw new Error('اختر تاريخًا ووقتًا صالحين.')
-      const payload = {
-        customerName: name,
-        customerPhone: phone,
-        loyaltyCode,
-        startsAt: startsAt.toISOString(),
-        durationMinutes: Number(duration),
-        notes,
-        deviceIds,
-      }
-      await loader.run(
-        initial ? 'جارٍ حفظ الحجز…' : 'جارٍ إنشاء الحجز…',
-        async () => {
-          if (initial)
-            await api(`/api/bookings/${initial.id}`, {
+      const save = (allowOverlap: boolean) => {
+        const payload = {
+          customerName: name,
+          customerPhone: phone,
+          loyaltyCode,
+          startsAt: startsAt.toISOString(),
+          durationMinutes: Number(duration),
+          notes,
+          deviceIds,
+          ...(allowOverlap ? { allowOverlap: true } : {}),
+        }
+        return initial
+          ? api(`/api/bookings/${initial.id}`, {
               method: 'PATCH',
               body: JSON.stringify(payload),
             })
-          else
-            await api('/api/bookings', { method: 'POST', body: JSON.stringify(payload) })
+          : api('/api/bookings', { method: 'POST', body: JSON.stringify(payload) })
+      }
+      let saved = false
+      await loader.run(
+        initial ? 'جارٍ حفظ الحجز…' : 'جارٍ إنشاء الحجز…',
+        async () => {
+          try {
+            await save(false)
+          } catch (e) {
+            // A taken slot is a question, not a wall: the desk sees which
+            // booking, device and hours are in the way, and decides.
+            if (!(e instanceof ApiError) || e.code !== 'clash') throw e
+            const text = clashText(e.details)
+            if (!confirm(`${text}\n\nأحفظ الحجز على أي حال؟`)) {
+              setError(text)
+              return
+            }
+            await save(true)
+          }
+          saved = true
           onSaved()
         },
         { note: `الحجز باسم ${name}.` },
       )
-      onClose()
+      if (saved) onClose()
     } catch (e) {
       setError(errorText(e))
     } finally {
@@ -270,7 +301,7 @@ function Form({
 
           <p className="muted tiny booking-note">
             يبدأ الحجز كـ«مؤكد» مباشرة. الجهاز المشغول الآن يمكن حجزه لوقت لاحق. إذا تعارض
-            الحجز مع حجز آخر على الجهاز نفسه سيُرفض.
+            الحجز مع حجز آخر على الجهاز نفسه سيسألك قبل الحفظ.
           </p>
         </div>
 
