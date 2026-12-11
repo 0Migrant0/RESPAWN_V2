@@ -1,5 +1,7 @@
 import { useEffect, useState } from 'react'
 import type {
+  Booking,
+  BookingList,
   BookingStatus,
   Floor as FloorData,
   FloorDevice,
@@ -95,6 +97,8 @@ function StartModal({
   const [loyaltyEnabled, setLoyaltyEnabled] = useState(false)
   const [queue, setQueue] = useState<QueueBoard['entries']>([])
   const [queueId, setQueueId] = useState('')
+  const [bookings, setBookings] = useState<Booking[]>([])
+  const [bookingId, setBookingId] = useState('')
   const [customerName, setCustomerName] = useState('')
   // A table session is for order items alone; devices always start their own sessions.
   const canStart = tableMode || selected.length > 0
@@ -106,6 +110,25 @@ function StartModal({
     api<QueueBoard>('/api/queue')
       .then((result) => live && setQueue(result.entries))
       .catch(() => live && setQueue([]))
+    return () => {
+      live = false
+    }
+  }, [])
+
+  // A guest who booked ahead can start from that booking: the name and the
+  // devices come from the booking instead of the queue.
+  useEffect(() => {
+    let live = true
+    api<BookingList>('/api/bookings')
+      .then((result) => {
+        if (!live) return
+        setBookings(
+          result.bookings.filter((booking) =>
+            ['pending', 'confirmed'].includes(booking.status),
+          ),
+        )
+      })
+      .catch(() => live && setBookings([]))
     return () => {
       live = false
     }
@@ -228,6 +251,7 @@ function StartModal({
                 const previous = queue.find((entry) => entry.id === queueId)
                 const picked = queue.find((entry) => entry.id === event.target.value)
                 setQueueId(event.target.value)
+                setBookingId('')
                 // The name follows the pick: a queued customer arrives with the
                 // one the door wrote down, and «زبون جديد» starts blank.
                 setCustomerName(picked ? picked.name : '')
@@ -259,9 +283,50 @@ function StartModal({
             </select>
           </div>
         )}
+        {!tableMode && bookings.length > 0 && (
+          <div className="start-duration">
+            <span>من الحجوزات (اختياري)</span>
+            <select
+              className="select"
+              aria-label="من الحجوزات (اختياري)"
+              value={bookingId}
+              onChange={(event) => {
+                const picked = bookings.find((booking) => booking.id === event.target.value)
+                setBookingId(event.target.value)
+                // The queue and the bookings are two sources for one guest, so
+                // picking from one clears the other.
+                setQueueId('')
+                setCustomerName(picked ? picked.customerName : '')
+                setLoyaltyCode(picked?.loyaltyCard && loyaltyEnabled ? picked.loyaltyCard.cardCode : '')
+                if (!picked) return
+                const free = picked.deviceIds.filter((id) =>
+                  available.some((device) => device.id === id),
+                )
+                if (free.length) setSelected(free)
+                const minutes = String(
+                  Math.round((Date.parse(picked.endsAt) - Date.parse(picked.startsAt)) / 60_000),
+                )
+                setPlannedMinutes(['30', '60', '90', '120', '180'].includes(minutes) ? minutes : '')
+              }}
+            >
+              <option value="">زبون جديد — ليس لديه حجز</option>
+              {bookings.map((booking) => (
+                <option key={booking.id} value={booking.id}>
+                  {rtlJoin([
+                    booking.code,
+                    booking.customerName,
+                    timeShort(booking.startsAt),
+                    booking.devices.join('، '),
+                  ])}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
         {loyaltyEnabled && (
           <CustomerCardField
             value={loyaltyCode}
+            autoName={customerName}
             onChange={setLoyaltyCode}
             hint="اربط بطاقة موجودة فقط. بطاقة العميل تُصدر تلقائيًا من اسمه عند إغلاق الجلسة، والبطاقة المخصّصة تُصدر من صفحة الولاء."
           />
@@ -341,6 +406,20 @@ function DeviceCard({
             {available ? 'بدء جلسة' : 'غير متاح'}
           </button>
         </>
+      )}
+
+      {device.bookings.length > 0 && (
+        <div className="booking-strip">
+          {device.bookings.slice(0, 2).map((booking) => (
+            <div key={booking.id} className={booking.isNow ? 'booking-line now' : 'booking-line'}>
+              <span dir="ltr" className="booking-slot">
+                {timeShort(booking.startsAt)}–{timeShort(booking.endsAt)}
+              </span>
+              <strong>{booking.customerName}</strong>
+              <small>{BOOKING_AR[booking.status]}</small>
+            </div>
+          ))}
+        </div>
       )}
     </article>
   )

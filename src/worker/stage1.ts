@@ -1,7 +1,7 @@
 import type { Hono } from 'hono'
 import { canManage, fail, nowIso, audit, type AppContext } from './context'
 import { getSettings, type SettingsRow } from './db'
-import { dayStart, liveBookingsByTable, type BookingView } from './bookings'
+import { dayStart, liveBookingsByDevice, liveBookingsByTable, type BookingView } from './bookings'
 import { localDate } from './billing'
 import { sessionAttention } from './sessionAttention'
 
@@ -180,7 +180,8 @@ export function registerStage1(app: Hono<AppContext>) {
     const now = new Date()
     const todayStart = dayStart(settings, localDate(settings, now))
     const todayEnd = new Date(todayStart.getTime() + 86_400_000)
-    const [liveSessions, deviceSessions, bookingsByTable, bookingSummary] = await Promise.all([
+    const [liveSessions, deviceSessions, bookingsByTable, bookingsByDevice, bookingSummary] =
+      await Promise.all([
       c.env.DB.prepare(
         `SELECT ps.id, ps.table_id, ps.started_at, ps.planned_end_at, ps.items_amount_minor,
                 ps.customer_name, s.full_name AS staff_name,
@@ -201,6 +202,7 @@ export function registerStage1(app: Hono<AppContext>) {
           WHERE sd.released_at IS NULL AND ps.status = 'open'`,
       ).all<OpenSession & { device_id: string }>(),
       liveBookingsByTable(c.env.DB, new Date(now.getTime() - 3600_000).toISOString()),
+      liveBookingsByDevice(c.env.DB, new Date(now.getTime() - 3600_000).toISOString()),
       c.env.DB.prepare(
         `SELECT COUNT(*) AS n, MIN(starts_at) AS next
            FROM bookings
@@ -221,6 +223,7 @@ export function registerStage1(app: Hono<AppContext>) {
       return {
         ...device,
         session: row ? openSessionView(row, settings, now) : null,
+        bookings: bookingsByDevice.get(device.id) ?? [],
       }
     })
     const liveIds = new Set([

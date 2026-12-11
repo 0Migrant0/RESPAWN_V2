@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import type { LoyaltyBoard, LoyaltyCustomer } from '../shared/types'
 import { api, errorText } from './lib'
 import { nameKey } from '../shared/names'
@@ -16,6 +16,7 @@ export function CustomerCardField({
   onPick,
   label = 'بطاقة الولاء (اختياري)',
   hint,
+  autoName,
   createFrom,
 }: {
   value: string
@@ -23,6 +24,12 @@ export function CustomerCardField({
   onPick?: (customer: LoyaltyCustomer) => void
   label?: string
   hint?: string
+  /**
+   * The name field beside this one. When that name is a customer the programme
+   * already knows, the card fills itself; a name that is not enrolled leaves
+   * the field alone.
+   */
+  autoName?: string
   /**
    * The name to issue a new card for when the search matches nothing: the desk
    * can enrol the customer here instead of leaving the form for the card page.
@@ -40,6 +47,44 @@ export function CustomerCardField({
   const [createError, setCreateError] = useState('')
   const [linked, setLinked] = useState('')
   const query = value.trim()
+  // The code this field filled by itself, so a later name can replace it while
+  // a code typed by hand is never overwritten.
+  const autoCode = useRef('')
+  const valueRef = useRef(value)
+  valueRef.current = value
+
+  useEffect(() => {
+    const wanted = autoName?.trim() ?? ''
+    if (wanted.length < 2) return
+    if (valueRef.current.trim() && valueRef.current !== autoCode.current) return
+    let live = true
+    const timer = setTimeout(() => {
+      api<LoyaltyBoard>(`/api/loyalty?q=${encodeURIComponent(wanted)}`)
+        .then((result) => {
+          if (!live) return
+          const found = result.customers.find(
+            (customer) =>
+              customer.status === 'active' &&
+              nameKey(customer.name) === nameKey(wanted),
+          )
+          if (found) {
+            autoCode.current = found.cardCode
+            onChange(found.cardCode)
+            onPick?.(found)
+          } else if (valueRef.current === autoCode.current) {
+            autoCode.current = ''
+            onChange('')
+          }
+        })
+        .catch(() => undefined)
+    }, 300)
+    return () => {
+      live = false
+      clearTimeout(timer)
+    }
+    // Only a new name triggers the lookup; typing in the card field does not.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoName])
   // A typed name with no card behind it is a customer the programme does not
   // know yet. A card code or a phone number is not a name, so those never
   // become the new card's name — the form's own name is used instead.
@@ -141,6 +186,10 @@ export function CustomerCardField({
         value={value}
         maxLength={60}
         placeholder="الاسم أو الهاتف أو الرمز"
+        // A code filled here is not typed by hand, so a new name may replace it.
+        onKeyDownCapture={() => {
+          autoCode.current = ''
+        }}
         onFocus={() => setOpen(true)}
         onBlur={() => setOpen(false)}
         onKeyDown={(event) => {

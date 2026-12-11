@@ -124,7 +124,10 @@ export type Booking = {
   source: 'walk_in' | 'phone' | 'online'
   expectedGuests: number
   notes: string | null
+  /** Device labels, in the booking's order. */
   devices: string[]
+  /** The same devices by id: labels can repeat, ids cannot. */
+  deviceIds: string[]
   devicesCount: number
   /** The customer's stamp card, when the booking names one. */
   loyaltyCard: { customerId: string; cardCode: string; customerName: string } | null
@@ -165,6 +168,8 @@ export type DeviceTypeView = {
 
 export type FloorDevice = DeviceView & {
   session: OpenSessionSummary | null
+  /** Bookings that hold this device, so the tile can name the next guest. */
+  bookings: Booking[]
 }
 
 export type Floor = {

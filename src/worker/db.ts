@@ -393,18 +393,31 @@ async function initialize(db: D1Database) {
 /**
  * Applies the forward-only schema and seed once per database instance. D1 runs
  * one writer at a time, so a cold isolate starting beside another can lose that
- * race for a moment: one retry makes it a slower request instead of a 503.
+ * race for a moment; a database the platform has only just created can also
+ * refuse the first writes. Those failures last under a second, so the check
+ * tries again with a widening gap: a slow request instead of a 503.
+ *
+ * Each step is recorded as it lands, so a retry after a failure halfway through
+ * only repeats the step that did not finish.
  */
+const schemaAttempts = [0, 250, 750, 1500] as const
+
 export function ensureSchema(db: D1Database): Promise<void> {
   let pending = ready.get(db)
   if (!pending) {
     pending = (async () => {
-      try {
-        await initialize(db)
-      } catch (error) {
-        await new Promise((resolve) => setTimeout(resolve, 250))
-        await initialize(db)
+      let lastError: unknown
+      for (const wait of schemaAttempts) {
+        if (wait) await new Promise((resolve) => setTimeout(resolve, wait))
+        try {
+          await initialize(db)
+          return
+        } catch (error) {
+          lastError = error
+          console.error('schema check attempt failed', error)
+        }
       }
+      throw lastError
     })().catch((error) => {
       ready.delete(db)
       throw error
