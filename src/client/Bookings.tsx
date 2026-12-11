@@ -67,7 +67,7 @@ function Form({
   initial: Booking | null
   floor: Floor
   onClose: () => void
-  onSaved: () => void
+  onSaved: (saved: Booking | null) => void
 }) {
   // A booking holds devices, not a table: the desk picks the machine the guest
   // will play. An edit starts from the stored device ids, because labels can
@@ -116,18 +116,21 @@ function Form({
           ...(allowOverlap ? { allowOverlap: true } : {}),
         }
         return initial
-          ? api(`/api/bookings/${initial.id}`, {
+          ? api<{ booking: Booking | null }>(`/api/bookings/${initial.id}`, {
               method: 'PATCH',
               body: JSON.stringify(payload),
             })
-          : api('/api/bookings', { method: 'POST', body: JSON.stringify(payload) })
+          : api<{ booking: Booking | null }>('/api/bookings', {
+              method: 'POST',
+              body: JSON.stringify(payload),
+            })
       }
-      let saved = false
+      let saved: Booking | null = null
       await loader.run(
         initial ? 'جارٍ حفظ الحجز…' : 'جارٍ إنشاء الحجز…',
         async () => {
           try {
-            await save(false)
+            saved = (await save(false)).booking
           } catch (e) {
             // A taken slot is a question, not a wall: the desk sees which
             // booking, device and hours are in the way, and decides.
@@ -137,10 +140,11 @@ function Form({
               setError(text)
               return
             }
-            await save(true)
+            saved = (await save(true)).booking
           }
-          saved = true
-          onSaved()
+          // The page follows the booking it just saved, so a booking made for
+          // another day shows at once instead of staying off the list.
+          onSaved(saved)
         },
         { note: `الحجز باسم ${name}.` },
       )
@@ -364,6 +368,19 @@ export function BookingsView({ isOwner = false }: { isOwner?: boolean }) {
     void refreshFloor()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
+
+  // Stay on the saved booking's day: saving a booking for tomorrow must not
+  // leave the desk looking at today's empty list.
+  function afterSave(saved: Booking | null) {
+    if (saved) {
+      const day = businessDay(new Date(saved.startsAt))
+      if (day !== date) {
+        setDate(day)
+        return
+      }
+    }
+    void load()
+  }
 
   async function openForm(booking: Booking | null) {
     if (opening) return
@@ -601,7 +618,7 @@ export function BookingsView({ isOwner = false }: { isOwner?: boolean }) {
           initial={null}
           floor={floor}
           onClose={() => setCreating(false)}
-          onSaved={() => void load()}
+          onSaved={afterSave}
         />
       )}
       {editing && floor && (
@@ -609,7 +626,7 @@ export function BookingsView({ isOwner = false }: { isOwner?: boolean }) {
           initial={editing}
           floor={floor}
           onClose={() => setEditing(null)}
-          onSaved={() => void load()}
+          onSaved={afterSave}
         />
       )}
 

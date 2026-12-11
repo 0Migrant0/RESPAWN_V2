@@ -11,7 +11,18 @@ import type {
 } from '../shared/types'
 import { CustomerCardField } from './CustomerCardField'
 import { CustomerNameField } from './CustomerNameField'
-import { api, bookedLeft, errorText, formatTime, money, rtlJoin, spanText, ZONE_AR } from './lib'
+import {
+  api,
+  bookedLeft,
+  businessDay,
+  errorText,
+  formatDay,
+  formatTime,
+  money,
+  rtlJoin,
+  spanText,
+  ZONE_AR,
+} from './lib'
 
 function elapsed(fromIso: string, now: number) {
   const total = Math.max(0, Math.floor((now - new Date(fromIso).getTime()) / 1000))
@@ -43,6 +54,16 @@ const ATTENTION_AR: Record<SessionAttention, string> = {
 }
 
 const timeShort = (iso: string) => formatTime(iso)
+
+/**
+ * The booking's day, shown only when it is not today. The floor lists every
+ * upcoming booking, so without this a 5 PM slot from another day reads as
+ * today's.
+ */
+function bookingDay(iso: string, now: number): string {
+  if (businessDay(new Date(iso)) === businessDay(new Date(now))) return ''
+  return formatDay(iso, 'ar-SY', { weekday: 'short', day: 'numeric', month: 'long' })
+}
 
 /** The booked slot beside a running clock, the same chips as the session page. */
 function BookedChips({ booked, left }: { booked: number; left: number }) {
@@ -410,15 +431,21 @@ function DeviceCard({
 
       {device.bookings.length > 0 && (
         <div className="booking-strip">
-          {device.bookings.slice(0, 2).map((booking) => (
-            <div key={booking.id} className={booking.isNow ? 'booking-line now' : 'booking-line'}>
-              <span dir="ltr" className="booking-slot">
-                {timeShort(booking.startsAt)}–{timeShort(booking.endsAt)}
-              </span>
-              <strong>{booking.customerName}</strong>
-              <small>{BOOKING_AR[booking.status]}</small>
-            </div>
-          ))}
+          {device.bookings.slice(0, 2).map((booking) => {
+            const day = bookingDay(booking.startsAt, now)
+            return (
+              <div key={booking.id} className={booking.isNow ? 'booking-line now' : 'booking-line'}>
+                <span dir="ltr" className="booking-slot">
+                  {timeShort(booking.startsAt)}–{timeShort(booking.endsAt)}
+                </span>
+                <strong>{booking.customerName}</strong>
+                <small>
+                  {BOOKING_AR[booking.status]}
+                  {day ? ` · ${day}` : ''}
+                </small>
+              </div>
+            )
+          })}
         </div>
       )}
     </article>
@@ -505,20 +532,26 @@ function TableCard({
 
       {table.bookings.length > 0 && (
         <div className="booking-strip">
-          {table.bookings.slice(0, 2).map((booking) => (
-            <div key={booking.id} className={booking.isNow ? 'booking-line now' : 'booking-line'}>
-              <span dir="ltr" className="booking-slot">
-                {timeShort(booking.startsAt)}–{timeShort(booking.endsAt)}
-              </span>
-              <strong>{booking.customerName}</strong>
-              <small>{BOOKING_AR[booking.status]}</small>
-              {booking.customerPhone && (
-                <a dir="ltr" href={`tel:${booking.customerPhone}`} className="booking-call">
-                  {booking.customerPhone}
-                </a>
-              )}
-            </div>
-          ))}
+          {table.bookings.slice(0, 2).map((booking) => {
+            const day = bookingDay(booking.startsAt, now)
+            return (
+              <div key={booking.id} className={booking.isNow ? 'booking-line now' : 'booking-line'}>
+                <span dir="ltr" className="booking-slot">
+                  {timeShort(booking.startsAt)}–{timeShort(booking.endsAt)}
+                </span>
+                <strong>{booking.customerName}</strong>
+                <small>
+                  {BOOKING_AR[booking.status]}
+                  {day ? ` · ${day}` : ''}
+                </small>
+                {booking.customerPhone && (
+                  <a dir="ltr" href={`tel:${booking.customerPhone}`} className="booking-call">
+                    {booking.customerPhone}
+                  </a>
+                )}
+              </div>
+            )
+          })}
         </div>
       )}
     </article>
