@@ -21,14 +21,6 @@ const FILTERS: { key: string; label: string }[] = [
   { key: 'no_show', label: 'لم تحضر' },
 ]
 
-function localDay(at: Date = new Date()): string {
-  return new Intl.DateTimeFormat('en-CA', {
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-  }).format(at)
-}
-
 const timeShort = (iso: string): string => formatTime(iso)
 
 const dateFull = (iso: string): string =>
@@ -53,9 +45,9 @@ function clashText(details: Record<string, unknown> | null): string {
 }
 
 function shiftDay(date: string, days: number): string {
-  const next = new Date(`${date}T12:00:00`)
-  next.setDate(next.getDate() + days)
-  return localDay(next)
+  const next = new Date(`${date}T12:00:00Z`)
+  next.setUTCDate(next.getUTCDate() + days)
+  return next.toISOString().slice(0, 10)
 }
 
 function Form({
@@ -325,7 +317,10 @@ function Form({
 }
 
 export function BookingsView({ isOwner = false }: { isOwner?: boolean }) {
-  const [date, setDate] = useState(localDay())
+  // The day is the café's, not the phone's: after midnight in the café a
+  // phone in another zone still says yesterday, and the list would open on a
+  // day whose bookings the floor has already moved past.
+  const [date, setDate] = useState(businessDay())
   const [filter, setFilter] = useState('all')
   const [data, setData] = useState<BookingList | null>(null)
   const [floor, setFloor] = useState<Floor | null>(null)
@@ -350,6 +345,20 @@ export function BookingsView({ isOwner = false }: { isOwner?: boolean }) {
     void load(date)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [date])
+
+  // The café's day moves at its own midnight, not the tab's. A page left open
+  // across midnight must follow the new day, or it keeps showing yesterday.
+  useEffect(() => {
+    let last = businessDay()
+    const timer = setInterval(() => {
+      const day = businessDay()
+      if (day === last) return
+      const before = last
+      last = day
+      setDate((current) => (current === before ? day : current))
+    }, 60_000)
+    return () => clearInterval(timer)
+  }, [])
 
   // The floor carries the running sessions, so the dialog asks again every time
   // it opens: «مشغول حتى» must name the session's current end, not the end the
@@ -462,7 +471,7 @@ export function BookingsView({ isOwner = false }: { isOwner?: boolean }) {
           </p>
         </div>
         <div className="hero-badges">
-          <span className="pill on">{counts.live} حجز قائم اليوم</span>
+          <span className="pill on">{counts.live} حجز قائم</span>
           <span className="pill">{counts.completed} مكتمل</span>
           <span className="pill">{counts.cancelled} ملغى</span>
           <span className="pill">{counts.no_show} لم يحضر</span>
@@ -485,7 +494,7 @@ export function BookingsView({ isOwner = false }: { isOwner?: boolean }) {
             <button className="quiet tiny-btn" onClick={() => setDate(shiftDay(date, 1))}>
               التالي ←
             </button>
-            <button className="quiet tiny-btn" onClick={() => setDate(localDay())}>
+            <button className="quiet tiny-btn" onClick={() => setDate(businessDay())}>
               اليوم
             </button>
           </div>

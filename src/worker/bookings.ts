@@ -346,9 +346,12 @@ export function registerStage4(app: Hono<AppContext>) {
       .all<BookingRow>()
     const nowMs = Date.parse(now)
     const bookings = (rows.results ?? []).map((row) => bookingView(row, nowMs))
+    // The counts follow the day on screen, not the café's today: a pill that
+    // counts today while the list shows another day reads as missing rows.
     const today = localDate(settings)
     const todayStart = dayStart(settings, today)
-    const todayEnd = new Date(todayStart.getTime() + 86_400_000)
+    const countsStart = dateParam ? dayStart(settings, dateParam) : todayStart
+    const countsEnd = new Date(countsStart.getTime() + 86_400_000)
     const counts = await c.env.DB.prepare(
       `SELECT
          SUM(CASE WHEN status IN ('pending','confirmed','seated') THEN 1 ELSE 0 END) AS live,
@@ -357,7 +360,7 @@ export function registerStage4(app: Hono<AppContext>) {
          SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS completed
        FROM bookings WHERE starts_at >= ? AND starts_at < ?`,
     )
-      .bind(todayStart.toISOString(), todayEnd.toISOString())
+      .bind(countsStart.toISOString(), countsEnd.toISOString())
       .first<{ live: number; cancelled: number; no_show: number; completed: number }>()
     return c.json({
       bookings,
