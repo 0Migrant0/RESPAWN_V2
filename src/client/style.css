@@ -1003,3 +1003,114 @@ td[dir="ltr"], th[dir="ltr"] { text-align: end; }
   .rate-row { grid-template-columns: 1fr; }
   .type-add .input.code, .type-add .input.price { flex: 1 1 100%; }
 }
+
+/* The booking dialog. The head and the save bar stay put while the fields
+   scroll between them, so the save button never leaves the screen. The
+   six-column grid gives each field the width its content needs: name and
+   phone half, the card and notes the full line, and the three time fields a
+   third each. */
+.modal.wide.booking-form {
+  display: flex; flex-direction: column; overflow: hidden;
+  width: min(760px, 100%); max-height: min(88vh, 860px);
+  padding: 0;
+}
+.booking-form .modal-head {
+  flex: none; align-items: flex-start; margin: 0;
+  padding: 20px 24px 16px; border-bottom: 1px solid var(--line);
+}
+.booking-form .modal-head h3 { font-size: 18px; }
+.booking-form .modal-head .quiet { flex: none; }
+.booking-form .modal-body {
+  min-height: 0; overflow-y: auto; overscroll-behavior: contain;
+  display: flex; flex-direction: column; gap: 22px; padding: 20px 24px;
+  scrollbar-width: thin; scrollbar-color: #24344a transparent;
+}
+.booking-form .modal-body::-webkit-scrollbar-button { display: none; }
+.booking-form .modal-body::-webkit-scrollbar { width: 10px; }
+.booking-form .modal-body::-webkit-scrollbar-track { background: transparent; }
+.booking-form .modal-body::-webkit-scrollbar-thumb {
+  border: 3px solid transparent; border-radius: 999px;
+  background: #24344a; background-clip: padding-box;
+}
+.booking-form .modal-body::-webkit-scrollbar-thumb:hover {
+  background: #33465f; background-clip: padding-box;
+}
+.booking-form .form-grid { grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 16px; }
+.booking-form .f2 { grid-column: span 2; }
+.booking-form .f3 { grid-column: span 3; }
+.booking-form .f6 { grid-column: 1 / -1; }
+.booking-form label { gap: 6px; }
+.booking-form input { padding: 11px 12px; }
+.booking-form .error { margin: 0; }
+.booking-form .booking-note { padding-top: 14px; border-top: 1px dashed var(--line); }
+.booking-form .card-field small { max-width: 72ch; line-height: 1.6; }
+
+/* Devices: two compact tiles per line with a real 16px checkbox, and a state
+   the desk reads at a glance — selected, busy, or unavailable. */
+.booking-devices { display: flex; flex-direction: column; gap: 10px; }
+.booking-devices-head {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 10px;
+  padding-bottom: 8px; border-bottom: 1px dashed var(--line);
+  font-size: 13px; color: #c9d5e5;
+}
+.booking-form .device-picker {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px; margin: 0;
+}
+.booking-form .pick {
+  gap: 11px; padding: 10px 12px; border-radius: 12px;
+  background: #0a111a; align-items: center;
+  transition: border-color 0.15s, background 0.15s;
+}
+.booking-form .pick:hover { border-color: #2c3d53; }
+.booking-form .pick.checked {
+  border-color: rgba(53, 182, 255, 0.55); background: var(--blue-soft);
+  box-shadow: inset 0 0 0 1px rgba(53, 182, 255, 0.18);
+}
+.booking-form .pick.blocked { opacity: 0.6; cursor: not-allowed; }
+.booking-form .pick.blocked small { color: #d9a24a; }
+/* A device with a running session stays selectable: the line says until when
+   it is busy, and the desk books it for a later slot. */
+.booking-form .pick-busy { color: #d9a24a; }
+.booking-form .pick input[type="checkbox"] {
+  flex: none; width: 16px; height: 16px; padding: 0; margin: 0;
+  border: 0; background: none; box-shadow: none; accent-color: var(--blue);
+}
+.booking-form .pick span { gap: 3px; min-width: 0; }
+.booking-form .pick strong { font-size: 13px; }
+.booking-form .pick small { font-size: 11px; line-height: 1.5; }
+
+.booking-form-actions {
+  flex: none; display: flex; flex-direction: column; gap: 12px;
+  margin: 0; padding: 14px 24px;
+  border-top: 1px solid var(--line);
+  background: linear-gradient(180deg, rgba(6, 8, 13, 0.2), rgba(6, 8, 13, 0.55));
+  box-shadow: 0 -14px 28px rgba(3, 6, 10, 0.45);
+}
+/* The error stays next to the save button, so a refused booking explains
+   itself without the desk scrolling back up the form. */
+.booking-form-actions .form-actions { margin: 0; }
+.booking-form-actions .error { width: 100%; }
+.booking-form-actions .primary { min-width: 140px; }
+
+@media (max-width: 700px) {
+  .modal.wide.booking-form { width: 100%; max-height: 90vh; padding: 0; }
+  .booking-form .form-grid { grid-template-columns: 1fr; gap: 14px; }
+  .booking-form .f2, .booking-form .f3, .booking-form .f6 { grid-column: 1 / -1; }
+  .booking-form .device-picker { grid-template-columns: 1fr; }
+  .booking-form .modal-head { padding: 16px 16px 12px; }
+  .booking-form .modal-body { padding: 16px; gap: 18px; }
+  .booking-form-actions { padding: 12px 16px calc(12px + env(safe-area-inset-bottom)); }
+  .booking-form-actions .primary { min-width: 0; }
+  /* The close button stays on the title line instead of taking a whole row
+     below it, and the two actions share one row at the bottom. */
+  .booking-form .modal-head {
+    display: grid; grid-template-columns: minmax(0, 1fr) auto;
+    align-items: start; gap: 4px 12px;
+  }
+  .booking-form-actions .form-actions {
+    display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 10px;
+  }
+  .booking-form-actions .form-actions > .primary { grid-column: 1; grid-row: 1; }
+  .booking-form-actions .form-actions > .quiet { grid-column: 2; grid-row: 1; width: auto; }
+}

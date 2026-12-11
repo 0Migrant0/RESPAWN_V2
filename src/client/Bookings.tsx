@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import type { Booking, BookingList, BookingStatus, Floor } from '../shared/types'
 import { CustomerCardField } from './CustomerCardField'
-import { api, errorText, formatDay, formatTime, rtlJoin, ZONE_AR } from './lib'
+import { api, errorText, formatDay, formatTime } from './lib'
 import { useActionLoader } from './ActionLoader'
 
 const STATUS_AR: Record<BookingStatus, string> = {
@@ -11,12 +11,6 @@ const STATUS_AR: Record<BookingStatus, string> = {
   completed: 'مكتمل',
   cancelled: 'ملغى',
   no_show: 'لم يحضر',
-}
-
-const SOURCE_AR: Record<Booking['source'], string> = {
-  walk_in: 'زيارة مباشرة',
-  phone: 'هاتف',
-  online: 'أونلاين',
 }
 
 const FILTERS: { key: string; label: string }[] = [
@@ -61,11 +55,14 @@ function Form({
   onClose: () => void
   onSaved: () => void
 }) {
-  const tables = floor.zones.flatMap((zone) => zone.tables)
-  const initialTable = initial?.tableId
-    ? tables.find((table) => table.id === initial.tableId)
-    : tables[0]
-  const [tableId, setTableId] = useState(initialTable?.id ?? '')
+  // A booking holds devices, not a table: the desk picks the machine the guest
+  // will play. An edit starts from the stored device ids, because labels can
+  // repeat on two devices.
+  const held = initial?.deviceIds ?? []
+  const devices = floor.devices.filter(
+    (device) => device.status !== 'retired' || held.includes(device.id),
+  )
+  const [deviceIds, setDeviceIds] = useState<string[]>(held)
   const [date, setDate] = useState(
     initial ? localDay(new Date(initial.startsAt)) : localDay(),
   )
@@ -78,28 +75,9 @@ function Form({
   const [name, setName] = useState(initial?.customerName ?? '')
   const [phone, setPhone] = useState(initial?.customerPhone ?? '')
   const [loyaltyCode, setLoyaltyCode] = useState(initial?.loyaltyCard?.cardCode ?? '')
-  const [guests, setGuests] = useState(String(initial?.expectedGuests ?? 2))
-  const [source, setSource] = useState<Booking['source']>(initial?.source ?? 'phone')
   const [notes, setNotes] = useState(initial?.notes ?? '')
-  const [deviceIds, setDeviceIds] = useState<string[]>([])
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
-
-  const table = tables.find((entry) => entry.id === tableId)
-  const devices = (table?.devices ?? []).filter((device) => device.status === 'available')
-
-  useEffect(() => {
-    if (!initial || initial.tableId !== tableId) return
-    const current = tables.find((entry) => entry.id === initial.tableId)
-    const names = new Set(
-      (current?.devices ?? [])
-        .filter((device) => initial.devices.includes(device.label))
-        .map((device) => device.id),
-    )
-    setDeviceIds([...names])
-    // Only pre-fill once for the edited booking's own table.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
 
   const loader = useActionLoader()
 
@@ -114,11 +92,8 @@ function Form({
         customerName: name,
         customerPhone: phone,
         loyaltyCode,
-        tableId,
         startsAt: startsAt.toISOString(),
         durationMinutes: Number(duration),
-        expectedGuests: Number(guests),
-        source,
         notes,
         deviceIds,
       }
@@ -146,12 +121,12 @@ function Form({
 
   return (
     <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="حجز">
-      <form className="modal wide" onSubmit={submit}>
-        <div className="section-head">
+      <form className="modal wide booking-form" onSubmit={submit}>
+        <div className="modal-head section-head">
           <div>
             <h3>{initial ? `تعديل الحجز ${initial.code}` : 'حجز جديد'}</h3>
             <p className="muted tiny">
-              الاسم والهاتف والوقت والطاولة تظهر على الصالة وفي قائمة الحجوزات.
+              الاسم والهاتف والوقت والأجهزة تظهر على الصالة وفي قائمة الحجوزات.
             </p>
           </div>
           <button type="button" className="quiet tiny-btn" onClick={onClose} disabled={busy}>
@@ -159,157 +134,152 @@ function Form({
           </button>
         </div>
 
-        <div className="form-grid">
-          <label>
-            اسم العميل
-            <input value={name} onChange={(e) => setName(e.target.value)} required autoFocus />
-          </label>
-          <label>
-            الهاتف
-            <input
-              dir="ltr"
-              value={phone}
-              onChange={(e) => setPhone(e.target.value)}
-              placeholder="09xx xxx xxx"
-            />
-          </label>
-          <CustomerCardField
-            value={loyaltyCode}
-            onChange={setLoyaltyCode}
-            onPick={(customer) => {
-              if (!name.trim()) setName(customer.name)
-              if (!phone.trim() && customer.phone) setPhone(customer.phone)
-            }}
-            hint="اكتب الاسم أو الهاتف لاختيار بطاقة العميل — تُحتسب نقاطها عند تنفيذ الحجز. الاسم وحده يكفي: تُصدر البطاقة تلقائيًا إن لم تكن موجودة."
-            createFrom={{ name, phone }}
-          />
-          <div className="field">
-            الطاولة
-            <select
-              className="select"
-              aria-label="الطاولة"
-              value={tableId}
-              onChange={(e) => {
-                setTableId(e.target.value)
-                setDeviceIds([])
-              }}
-              required
-            >
-              {tables.map((entry) => (
-                <option key={entry.id} value={entry.id}>
-                  {rtlJoin([entry.name, ZONE_AR[entry.zone] || entry.zone])}
-                </option>
-              ))}
-            </select>
+        <div className="modal-body">
+          <div className="form-grid">
+            <label className="f3">
+              اسم العميل
+              <input value={name} onChange={(e) => setName(e.target.value)} required autoFocus />
+            </label>
+            <label className="f3">
+              الهاتف
+              <input
+                dir="ltr"
+                value={phone}
+                onChange={(e) => setPhone(e.target.value)}
+                placeholder="09xx xxx xxx"
+              />
+            </label>
+            <div className="f6">
+              <CustomerCardField
+                value={loyaltyCode}
+                autoName={name}
+                onChange={setLoyaltyCode}
+                onPick={(customer) => {
+                  if (!name.trim()) setName(customer.name)
+                  if (!phone.trim() && customer.phone) setPhone(customer.phone)
+                }}
+                hint="اكتب الاسم أو الهاتف لاختيار بطاقة العميل — تُحتسب نقاطها عند تنفيذ الحجز. الاسم وحده يكفي: تُصدر البطاقة تلقائيًا إن لم تكن موجودة."
+                createFrom={{ name, phone }}
+              />
+            </div>
+            <label className="f2">
+              التاريخ
+              <input
+                dir="ltr"
+                type="date"
+                value={date}
+                onChange={(e) => setDate(e.target.value)}
+                required
+              />
+            </label>
+            <label className="f2">
+              وقت البداية
+              <input
+                dir="ltr"
+                type="time"
+                value={time}
+                onChange={(e) => setTime(e.target.value)}
+                required
+              />
+            </label>
+            <label className="f2">
+              المدة (دقيقة)
+              <input
+                dir="ltr"
+                type="number"
+                min={15}
+                max={1440}
+                step={15}
+                value={duration}
+                onChange={(e) => setDuration(e.target.value)}
+                required
+              />
+            </label>
+            <label className="f6">
+              ملاحظات
+              <input
+                value={notes}
+                maxLength={300}
+                onChange={(e) => setNotes(e.target.value)}
+                placeholder="مثال: قرب الشاشة، عيد ميلاد"
+              />
+            </label>
           </div>
-          <label>
-            التاريخ
-            <input
-              dir="ltr"
-              type="date"
-              value={date}
-              onChange={(e) => setDate(e.target.value)}
-              required
-            />
-          </label>
-          <label>
-            وقت البداية
-            <input
-              dir="ltr"
-              type="time"
-              value={time}
-              onChange={(e) => setTime(e.target.value)}
-              required
-            />
-          </label>
-          <label>
-            المدة (دقيقة)
-            <input
-              dir="ltr"
-              type="number"
-              min={15}
-              max={1440}
-              step={15}
-              value={duration}
-              onChange={(e) => setDuration(e.target.value)}
-              required
-            />
-          </label>
-          <label>
-            عدد الأشخاص
-            <input
-              dir="ltr"
-              type="number"
-              min={1}
-              max={30}
-              value={guests}
-              onChange={(e) => setGuests(e.target.value)}
-              required
-            />
-          </label>
-          <div className="field">
-            مصدر الحجز
-            <select
-              className="select"
-              aria-label="مصدر الحجز"
-              value={source}
-              onChange={(e) => setSource(e.target.value as Booking['source'])}
-            >
-              {Object.entries(SOURCE_AR).map(([value, label]) => (
-                <option key={value} value={value}>{label}</option>
-              ))}
-            </select>
+
+          <div className="booking-devices">
+            <div className="booking-devices-head">
+              <span>الأجهزة</span>
+              <span className="muted tiny">
+                {deviceIds.length ? `${deviceIds.length} مختار` : 'اختر جهازًا أو أكثر'}
+              </span>
+            </div>
+            {devices.length === 0 ? (
+              <p className="muted tiny">لا أجهزة بعد — أضفها من شاشة «الأجهزة» أولًا.</p>
+            ) : (
+              <div className="device-picker">
+                {devices.map((device) => {
+                  const checked = deviceIds.includes(device.id)
+                  const playing = Boolean(device.session)
+                  const inService = device.status === 'available'
+                  // A device busy right now can still be booked for a later
+                  // slot, so the tile only says when it becomes free.
+                  const freeAt = device.session?.plannedEndAt
+                    ? formatTime(device.session.plannedEndAt)
+                    : null
+                  const state = playing
+                    ? freeAt
+                      ? `مشغول حتى ${freeAt}`
+                      : 'مشغول الآن — متاح عند إغلاق الجلسة'
+                    : inService
+                      ? 'متاح الآن'
+                      : 'غير متاح'
+                  return (
+                    <label
+                      key={device.id}
+                      className={`pick${checked ? ' checked' : ''}${!inService && !checked ? ' blocked' : ''}`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        disabled={!inService && !checked}
+                        onChange={() =>
+                          setDeviceIds((current) =>
+                            checked
+                              ? current.filter((id) => id !== device.id)
+                              : [...current, device.id],
+                          )
+                        }
+                      />
+                      <span>
+                        <strong dir="ltr">{device.label}</strong>
+                        <small>
+                          {device.typeCode}
+                          {device.tableName ? ` · ${device.tableName}` : ''}
+                          {' · '}
+                          <span className={playing ? 'pick-busy' : undefined}>{state}</span>
+                        </small>
+                      </span>
+                    </label>
+                  )
+                })}
+              </div>
+            )}
           </div>
-          <label className="wide">
-            ملاحظات
-            <input
-              value={notes}
-              maxLength={300}
-              onChange={(e) => setNotes(e.target.value)}
-              placeholder="مثال: قرب الشاشة، عيد ميلاد"
-            />
-          </label>
+
+          <p className="muted tiny booking-note">
+            يبدأ الحجز كـ«مؤكد» مباشرة. الجهاز المشغول الآن يمكن حجزه لوقت لاحق. إذا تعارض
+            الحجز مع حجز آخر على الجهاز نفسه سيُرفض.
+          </p>
         </div>
 
-        {devices.length > 0 && (
-          <div>
-            <p className="muted tiny">أجهزة محجوزة مع الطاولة (اختياري)</p>
-            <div className="device-picker">
-              {devices.map((device) => {
-                const checked = deviceIds.includes(device.id)
-                return (
-                  <label key={device.id} className={checked ? 'pick checked' : 'pick'}>
-                    <input
-                      type="checkbox"
-                      checked={checked}
-                      onChange={() =>
-                        setDeviceIds((current) =>
-                          checked
-                            ? current.filter((id) => id !== device.id)
-                            : [...current, device.id],
-                        )
-                      }
-                    />
-                    <span>
-                      <strong dir="ltr">{device.label}</strong>
-                      <small>{device.typeCode}</small>
-                    </span>
-                  </label>
-                )
-              })}
-            </div>
+        <div className="booking-form-actions">
+          {error && <p role="alert" className="error">{error}</p>}
+          <div className="form-actions">
+            <button type="button" className="quiet" onClick={onClose} disabled={busy}>إلغاء</button>
+            <button className="primary" disabled={busy || !deviceIds.length}>
+              {busy ? 'جارٍ الحفظ…' : initial ? 'حفظ التعديل' : 'حفظ الحجز'}
+            </button>
           </div>
-        )}
-
-        <p className="muted tiny">
-          يبدأ الحجز كـ«مؤكد» مباشرة. إذا تعارض مع حجز آخر على الطاولة أو الأجهزة سيُرفض.
-        </p>
-        {error && <p role="alert" className="error">{error}</p>}
-        <div className="form-actions">
-          <button type="button" className="quiet" onClick={onClose} disabled={busy}>إلغاء</button>
-          <button className="primary" disabled={busy || !tables.length}>
-            {busy ? 'جارٍ الحفظ…' : initial ? 'حفظ التعديل' : 'حفظ الحجز'}
-          </button>
         </div>
         {loader.screen}
       </form>
@@ -326,6 +296,7 @@ export function BookingsView({ isOwner = false }: { isOwner?: boolean }) {
   const [busy, setBusy] = useState('')
   const [editing, setEditing] = useState<Booking | null>(null)
   const [creating, setCreating] = useState(false)
+  const [opening, setOpening] = useState(false)
   const loader = useActionLoader()
 
   async function load(day = date) {
@@ -343,11 +314,35 @@ export function BookingsView({ isOwner = false }: { isOwner?: boolean }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [date])
 
+  // The floor carries the running sessions, so the dialog asks again every time
+  // it opens: «مشغول حتى» must name the session's current end, not the end the
+  // page saw when it first loaded.
+  async function refreshFloor(): Promise<boolean> {
+    try {
+      setFloor(await api<Floor>('/api/floor'))
+      return true
+    } catch (e) {
+      setError(errorText(e))
+      return false
+    }
+  }
+
   useEffect(() => {
-    api<Floor>('/api/floor')
-      .then(setFloor)
-      .catch((e) => setError(errorText(e)))
+    void refreshFloor()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
+
+  async function openForm(booking: Booking | null) {
+    if (opening) return
+    setOpening(true)
+    try {
+      if (!(await refreshFloor())) return
+      if (booking) setEditing(booking)
+      else setCreating(true)
+    } finally {
+      setOpening(false)
+    }
+  }
 
   // Only the owner erases a booking, and only the server can enforce that: the
   // button is merely hidden for everyone else.
@@ -413,7 +408,7 @@ export function BookingsView({ isOwner = false }: { isOwner?: boolean }) {
           <p className="eyebrow">المرحلة ٤ · Bookings</p>
           <h2>الحجوزات</h2>
           <p className="muted">
-            اسم العميل وهاتفه والوقت والطاولة في مكان واحد، مع حالة واضحة لكل حجز.
+            اسم العميل وهاتفه والوقت والأجهزة في مكان واحد، مع حالة واضحة لكل حجز.
           </p>
         </div>
         <div className="hero-badges">
@@ -444,7 +439,11 @@ export function BookingsView({ isOwner = false }: { isOwner?: boolean }) {
               اليوم
             </button>
           </div>
-          <button className="primary" onClick={() => setCreating(true)} disabled={!floor}>
+          <button
+            className="primary"
+            onClick={() => void openForm(null)}
+            disabled={!floor || opening}
+          >
             حجز جديد
           </button>
         </div>
@@ -490,9 +489,7 @@ export function BookingsView({ isOwner = false }: { isOwner?: boolean }) {
                   {booking.isNow && <span className="pill on">الآن</span>}
                 </div>
                 <p className="booking-meta">
-                  <span>{booking.tableName || 'بدون طاولة'}</span>
-                  <span>{booking.expectedGuests} أشخاص</span>
-                  <span>{SOURCE_AR[booking.source]}</span>
+                  <span>{booking.tableName || 'أجهزة'}</span>
                   <span dir="ltr">{booking.code}</span>
                 </p>
                 {booking.customerPhone && (
@@ -539,7 +536,11 @@ export function BookingsView({ isOwner = false }: { isOwner?: boolean }) {
                     <button className="quiet tiny-btn" disabled={busy === booking.id} onClick={() => void act(booking, 'no_show')}>
                       لم يحضر
                     </button>
-                    <button className="quiet tiny-btn" disabled={busy === booking.id} onClick={() => setEditing(booking)}>
+                    <button
+                      className="quiet tiny-btn"
+                      disabled={busy === booking.id || opening}
+                      onClick={() => void openForm(booking)}
+                    >
                       تعديل
                     </button>
                   </>

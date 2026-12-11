@@ -161,6 +161,107 @@ export async function api<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 const AR_CODES: Record<string, string> = {
+  action: 'إجراء الحجز غير معروف.',
+  amount: 'أدخل مبلغًا صحيحًا.',
+  approval_threshold: 'أدخل حد موافقة صحيحًا.',
+  audit: 'تعذّر قراءة سجل التدقيق.',
+  auth: 'انتهت جلستك. سجّل الدخول من جديد.',
+  backup: 'تعذّر إنشاء النسخة الاحتياطية.',
+  body: 'أرسل بيانات النموذج كاملة.',
+  booking: 'تعذّر تنفيذ العملية على الحجز. تحقّق من الوقت والأجهزة.',
+  booking_live: 'هذا الحجز عليه جلسة مفتوحة — أغلقها أولًا.',
+  cafe_name: 'أدخل اسم المقهى.',
+  cancel: 'تعذّر إلغاء الحجز.',
+  category: 'اختر صنفًا صحيحًا.',
+  clash: 'هذا الوقت يتعارض مع حجز آخر على الجهاز نفسه.',
+  close: 'تعذّر إغلاق الجلسة.',
+  closed: 'هذه الجلسة مغلقة بالفعل.',
+  code: 'أدخل رمزًا صحيحًا.',
+  coupon: 'هذا الكوبون غير موجود.',
+  coupon_code: 'أدخل رمز الكوبون.',
+  credentials: 'بيانات الدخول غير صحيحة.',
+  currency_decimals: 'استخدم ٠ أو ١ أو ٢ منازل عشرية للعملة.',
+  currency_symbol: 'أدخل رمز العملة.',
+  customer: 'أدخل اسم العميل (حرفان على الأقل).',
+  customer_name: 'أدخل اسم العميل.',
+  database: 'قاعدة البيانات غير جاهزة. حاول بعد قليل.',
+  date: 'استخدم تاريخًا بصيغة YYYY-MM-DD.',
+  device: 'هذا الجهاز غير موجود أو غير صالح.',
+  device_unavailable: 'الجهاز خارج الخدمة — اختر جهازًا آخر أو أعده للخدمة أولًا.',
+  device_update: 'تعذّر تحديث الجهاز.',
+  duration: 'المدة يجب أن تكون بين ١٥ و ١٤٤٠ دقيقة.',
+  email: 'أدخل بريدًا صحيحًا.',
+  email_taken: 'هذا البريد مستخدم بالفعل.',
+  ewallet_address: 'أدخل عنوان المحفظة.',
+  ewallet_name: 'أدخل اسم المحفظة.',
+  file: 'تعذّرت معالجة الملف.',
+  files: 'تعذّرت قراءة الملفات.',
+  fixed: 'أدخل مبلغ خصم أكبر من صفر.',
+  guests: 'عدد الأشخاص يجب أن يكون بين ١ و ٣٠.',
+  item: 'هذا الصنف غير موجود.',
+  label: 'أدخل اسمًا صحيحًا.',
+  max_uses: 'عدد الاستخدامات غير صحيح.',
+  menu: 'تعذّر تحميل قائمة الأصناف.',
+  method: 'اختر طريقة دفع.',
+  min_devices: 'الحد الأدنى للأجهزة بين ٠ و ٢٠.',
+  min_qty: 'الحد الأدنى للكمية بين ٠ و ٩٩٩.',
+  min_subtotal: 'أدخل حدًا أدنى صحيحًا.',
+  minutes: 'أدخل عدد دقائق صحيحًا.',
+  name: 'هذا الاسم غير صالح.',
+  not_found: 'العنصر المطلوب غير موجود.',
+  notes: 'اجعل الملاحظة أقل من ٣٠٠ حرف.',
+  order: 'هذا الطلب غير موجود.',
+  password: 'أدخل كلمة المرور.',
+  past: 'اختر وقتًا ينتهي في المستقبل.',
+  percent: 'النسبة يجب أن تكون بين ١ و ١٠٠.',
+  phone: 'أدخل رقم هاتف صحيحًا.',
+  price: 'أدخل سعرًا صحيحًا.',
+  product: 'هذا المنتج غير موجود.',
+  qty: 'أدخل كمية صحيحة.',
+  queue: 'تعذّر تنفيذ العملية على الدور.',
+  queue_device: 'اختر جهازًا صحيحًا من الدور.',
+  queue_name: 'أدخل اسم الزبون في الدور.',
+  queue_notes: 'اجعل ملاحظة الدور قصيرة.',
+  queue_party: 'عدد الأشخاص في الدور غير صحيح.',
+  queue_phone: 'رقم هاتف الدور غير صحيح.',
+  queue_seated: 'هذا الزبون جالس بالفعل.',
+  queue_status: 'حالة الدور غير صحيحة.',
+  range: 'القيمة خارج النطاق المسموح.',
+  rate: 'أدخل سعر ساعة صحيحًا.',
+  rates: 'تعذّر تحديث الأسعار.',
+  receipt: 'هذا الإيصال غير موجود.',
+  receipt_delete: 'تعذّر حذف الإيصال.',
+  receipt_void: 'تعذّر إلغاء الإيصال.',
+  restore: 'تعذّرت استعادة النسخة الاحتياطية.',
+  seats: 'عدد المقاعد يجب أن يكون صحيحًا.',
+  self_delete: 'لا يمكنك حذف حسابك من هنا.',
+  server: 'خطأ في الخادم. حاول مجددًا.',
+  session: 'هذه الجلسة غير موجودة.',
+  session_closed: 'الجلسة مغلقة — حصّلها عند الإغلاق.',
+  session_empty: 'لا يوجد في الجلسة ما يكفي للخصم.',
+  session_open: 'هناك جلسة مفتوحة بالفعل.',
+  settings: 'الإعدادات غير محفوظة بعد.',
+  settle: 'تعذّر تحصيل الجلسة.',
+  staff: 'هذا الموظف غير موجود.',
+  staff_delete: 'تعذّر حذف الموظف.',
+  staff_update: 'تعذّر تحديث الموظف.',
+  starts_at: 'اختر تاريخ الحجز ووقته.',
+  status: 'حالة الحجز لا تسمح بهذا الإجراء.',
+  table: 'هذه الطاولة غير موجودة.',
+  taken: 'هذه القيمة مستخدمة بالفعل.',
+  target: 'العنصر المختار لم يعد موجودًا.',
+  too_large: 'الطلب أكبر من الحد المسموح.',
+  transition: 'لا يمكن تنفيذ هذا الإجراء على حالة الحجز الحالية.',
+  type: 'اختر نوعًا صحيحًا.',
+  undo_conflict: 'تعذّر التراجع — تغيّرت البيانات بعده.',
+  undo_data: 'بيانات التراجع غير صالحة.',
+  undo_done: 'تم التراجع من قبل.',
+  undo_expired: 'انتهت مدة التراجع (٧ أيام).',
+  undo_kind: 'نوع العملية لا يقبل التراجع.',
+  username_taken: 'اسم المستخدم مستخدم بالفعل.',
+  valid_from: 'استخدم تاريخ بداية صحيحًا.',
+  valid_to: 'استخدم تاريخ نهاية صحيحًا.',
+  void: 'تعذّر إلغاء العملية.',
   role: 'هذا الإجراء للمالك فقط.',
   self_edit: 'حسابك لا يُعدَّل من هنا.',
   owner_locked: 'حساب المالك لا يُعدَّل من هنا.',
@@ -241,11 +342,20 @@ export async function withOwnerApproval<T>(
   }
 }
 
+const hasArabic = (text: string) => /[\u0600-\u06FF]/.test(text)
+
+// Every message the desk sees is Arabic: a known code wins, an Arabic server
+// message is shown as it is, and anything else is a plain Arabic retry line.
 export function errorText(error: unknown): string {
-  if (error instanceof ApiError && AR_CODES[error.code]) return AR_CODES[error.code]
+  if (error instanceof ApiError) {
+    if (AR_CODES[error.code]) return AR_CODES[error.code]
+    if (hasArabic(error.message)) return error.message
+    return 'تعذّر إكمال الطلب. حاول مجددًا.'
+  }
   const message = error instanceof Error ? error.message : ''
   const known = Object.keys(AR_ERRORS).find((key) => message.toLowerCase().includes(key))
-  return known ? AR_ERRORS[known] : message || 'حدث خطأ غير متوقع.'
+  if (known) return AR_ERRORS[known]
+  return hasArabic(message) ? message : 'حدث خطأ غير متوقع. حاول مجددًا.'
 }
 
 export const ROLE_AR: Record<Role, string> = {

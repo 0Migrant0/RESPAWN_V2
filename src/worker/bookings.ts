@@ -52,6 +52,7 @@ type BookingRow = {
   cancelled_at: string | null
   cancel_reason: string | null
   device_labels: string | null
+  device_ids: string | null
   devices_count: number
   loyalty_customer_id: string | null
   loyalty_card_code: string | null
@@ -67,6 +68,9 @@ const baseSelect = `
          (SELECT GROUP_CONCAT(d.label, '، ')
             FROM booking_devices bd JOIN devices d ON d.id = bd.device_id
            WHERE bd.booking_id = b.id) AS device_labels,
+         (SELECT GROUP_CONCAT(bd.device_id, ',')
+            FROM booking_devices bd
+           WHERE bd.booking_id = b.id) AS device_ids,
          (SELECT COUNT(*) FROM booking_devices bd WHERE bd.booking_id = b.id) AS devices_count
     FROM bookings b
     LEFT JOIN cafe_tables ct ON ct.id = b.table_id
@@ -89,6 +93,8 @@ export const bookingView = (row: BookingRow, now: number) => ({
   expectedGuests: row.expected_guests,
   notes: row.notes,
   devices: row.device_labels ? row.device_labels.split('، ') : [],
+  // Two devices can carry the same label, so edits go by id, not by label.
+  deviceIds: row.device_ids ? row.device_ids.split(',') : [],
   devicesCount: Number(row.devices_count ?? 0),
   loyaltyCard: row.loyalty_customer_id
     ? {
@@ -158,18 +164,37 @@ async function nextCode(db: D1Database, settings: SettingsRow): Promise<string> 
   return `${prefix}${String(Number(row?.next ?? 1)).padStart(4, '0')}`
 }
 
-async function tableDevices(db: D1Database, tableId: string) {
+type ChosenDevice = {
+  id: string
+  label: string
+  status: string
+  hourly_rate_minor: number
+  table_id: string | null
+}
+
+/** The devices a booking holds, with their rate and the table they sit on. */
+async function chosenDevices(db: D1Database, ids: string[]): Promise<ChosenDevice[]> {
+  if (!ids.length) return []
   const result = await db
     .prepare(
-      `SELECT d.id, d.label, d.status, t.hourly_rate_minor
-         FROM cafe_table_devices ctd
-         JOIN devices d ON d.id = ctd.device_id
+      `SELECT d.id, d.label, d.status, t.hourly_rate_minor, ctd.table_id
+         FROM devices d
          JOIN device_types t ON t.id = d.device_type_id
-        WHERE ctd.table_id = ? AND d.deleted_at IS NULL AND d.status <> 'retired'`,
+         LEFT JOIN cafe_table_devices ctd ON ctd.device_id = d.id
+        WHERE d.deleted_at IS NULL AND d.id IN (${ids.map(() => '?').join(',')})`,
     )
-    .bind(tableId)
-    .all<{ id: string; label: string; status: string; hourly_rate_minor: number }>()
+    .bind(...ids)
+    .all<ChosenDevice>()
   return result.results ?? []
+}
+
+/**
+ * A booking holds devices, not a table. The table is only derived, so the order
+ * screen still has one when every chosen device sits on the same table.
+ */
+function tableOf(devices: ChosenDevice[]): string | null {
+  const ids = new Set(devices.map((device) => device.table_id).filter(Boolean))
+  return ids.size === 1 ? ([...ids][0] as string) : null
 }
 
 /**
@@ -177,39 +202,35 @@ async function tableDevices(db: D1Database, tableId: string) {
  * `status = 'available'`, so reserving a maintenance device would only fail at
  * seat time. Returns the label of the first offending device, if any.
  */
-function outOfService(
-  devices: { id: string; label: string; status: string }[],
-  ids: string[],
-): string | null {
+function outOfService(devices: ChosenDevice[], ids: string[]): string | null {
   const byId = new Map(devices.map((device) => [device.id, device]))
   for (const id of ids) {
     const device = byId.get(id)
-    if (device && device.status !== 'available') return device.label
+    if (!device) return 'Device'
+    if (device.status !== 'available') return device.label
   }
   return null
 }
 
+/** An overlapping live booking on the same device is a clash. */
 async function conflict(
   db: D1Database,
-  tableId: string,
   deviceIds: string[],
   startsAt: string,
   endsAt: string,
   excludeId: string | null,
 ): Promise<{ code: string } | null> {
-  const deviceClause = deviceIds.length
-    ? `OR bd.device_id IN (${deviceIds.map(() => '?').join(',')})`
-    : ''
-  const binds: unknown[] = [endsAt, startsAt, tableId, ...deviceIds]
+  if (!deviceIds.length) return null
+  const binds: unknown[] = [endsAt, startsAt, ...deviceIds]
   if (excludeId) binds.push(excludeId)
   return db
     .prepare(
       `SELECT b.code
          FROM bookings b
-         LEFT JOIN booking_devices bd ON bd.booking_id = b.id
+         JOIN booking_devices bd ON bd.booking_id = b.id
         WHERE b.status IN ('pending','confirmed','seated')
           AND b.starts_at < ? AND b.ends_at > ?
-          AND (b.table_id = ? ${deviceClause})
+          AND bd.device_id IN (${deviceIds.map(() => '?').join(',')})
           ${excludeId ? 'AND b.id <> ?' : ''}
         LIMIT 1`,
     )
@@ -237,6 +258,42 @@ export async function liveBookingsByTable(
     const list = grouped.get(row.table_id) ?? []
     if (list.length < limitPerTable) list.push(bookingView(row, now))
     grouped.set(row.table_id, list)
+  }
+  return grouped
+}
+
+/** Live bookings grouped by the device they hold, for the floor tiles. */
+export async function liveBookingsByDevice(
+  db: D1Database,
+  fromIso: string,
+  limitPerDevice = 2,
+): Promise<Map<string, ReturnType<typeof bookingView>[]>> {
+  const rows = await db
+    .prepare(
+      `${baseSelect}
+        WHERE b.status IN ('pending','confirmed','seated') AND b.ends_at >= ?
+        ORDER BY b.starts_at`,
+    )
+    .bind(fromIso)
+    .all<BookingRow>()
+  const list = rows.results ?? []
+  if (!list.length) return new Map()
+  const links = await db
+    .prepare(
+      `SELECT booking_id, device_id FROM booking_devices
+        WHERE booking_id IN (${list.map(() => '?').join(',')})`,
+    )
+    .bind(...list.map((row) => row.id))
+    .all<{ booking_id: string; device_id: string }>()
+  const now = Date.now()
+  const views = new Map(list.map((row) => [row.id, bookingView(row, now)]))
+  const grouped = new Map<string, ReturnType<typeof bookingView>[]>()
+  for (const link of links.results ?? []) {
+    const view = views.get(link.booking_id)
+    if (!view) continue
+    const devices = grouped.get(link.device_id) ?? []
+    if (devices.length < limitPerDevice) devices.push(view)
+    grouped.set(link.device_id, devices)
   }
   return grouped
 }
@@ -311,7 +368,6 @@ export function registerStage4(app: Hono<AppContext>) {
 
     const customerName = typeof body.customerName === 'string' ? body.customerName.trim() : ''
     const customerPhone = typeof body.customerPhone === 'string' ? body.customerPhone.trim() : ''
-    const tableId = typeof body.tableId === 'string' ? body.tableId : ''
     const notes = typeof body.notes === 'string' ? body.notes.trim() : ''
     const source: BookingSource = SOURCES.includes(body.source) ? body.source : 'phone'
     const expectedGuests = Number(body.expectedGuests ?? 1)
@@ -335,23 +391,17 @@ export function registerStage4(app: Hono<AppContext>) {
       return fail(c, 400, 'guests', 'Guests must be between 1 and 30.')
     if (notes.length > 300) return fail(c, 400, 'notes', 'Keep the note under 300 characters.')
 
-    const table = await c.env.DB.prepare(
-      'SELECT id, seats FROM cafe_tables WHERE id = ? AND deleted_at IS NULL AND active = 1',
-    )
-      .bind(tableId)
-      .first<{ id: string; seats: number }>()
-    if (!table) return fail(c, 404, 'table', 'Table not found or inactive.')
+    if (!deviceIds.length) return fail(c, 400, 'device', 'Pick at least one device.')
 
     const startIso = startsAt.toISOString()
     const endIso = new Date(startsAt.getTime() + durationMinutes * 60_000).toISOString()
     if (Date.parse(endIso) <= Date.now())
       return fail(c, 400, 'past', 'Choose a slot that ends in the future.')
 
-    const available = await tableDevices(c.env.DB, tableId)
-    const availableIds = new Set(available.map((device) => device.id))
-    if (deviceIds.some((id) => !availableIds.has(id)))
-      return fail(c, 400, 'device', 'A chosen device is not on this table.')
-    const broken = outOfService(available, deviceIds)
+    const chosen = await chosenDevices(c.env.DB, deviceIds)
+    if (chosen.length !== deviceIds.length)
+      return fail(c, 400, 'device', 'A chosen device was not found.')
+    const broken = outOfService(chosen, deviceIds)
     if (broken)
       return fail(
         c,
@@ -359,8 +409,9 @@ export function registerStage4(app: Hono<AppContext>) {
         'device_unavailable',
         `${broken} is out of service. Pick another device or return it to service first.`,
       )
+    const tableId = tableOf(chosen)
 
-    const clash = await conflict(c.env.DB, tableId, deviceIds, startIso, endIso, null)
+    const clash = await conflict(c.env.DB, deviceIds, startIso, endIso, null)
     if (clash)
       return fail(c, 409, 'clash', `That slot overlaps booking ${clash.code}.`)
 
@@ -439,7 +490,7 @@ export function registerStage4(app: Hono<AppContext>) {
         { resource_id: tableId ?? '', staff_id: staff.id, staff_name: staff.full_name },
       ),
     ]
-    const rates = new Map(available.map((device) => [device.id, device.hourly_rate_minor]))
+    const rates = new Map(chosen.map((device) => [device.id, device.hourly_rate_minor]))
     for (const deviceId of deviceIds)
       statements.push(
         c.env.DB.prepare(
@@ -505,7 +556,6 @@ export function registerStage4(app: Hono<AppContext>) {
       typeof body.customerName === 'string' ? body.customerName.trim() : row.customer_name
     const customerPhone =
       typeof body.customerPhone === 'string' ? body.customerPhone.trim() : row.customer_phone ?? ''
-    const tableId = typeof body.tableId === 'string' ? body.tableId : row.table_id ?? ''
     const notes = typeof body.notes === 'string' ? body.notes.trim() : row.notes ?? ''
     const source: BookingSource = SOURCES.includes(body.source) ? body.source : row.source
     const expectedGuests = Number(body.expectedGuests ?? row.expected_guests)
@@ -532,25 +582,17 @@ export function registerStage4(app: Hono<AppContext>) {
       return fail(c, 400, 'guests', 'Guests must be between 1 and 30.')
     if (notes.length > 300) return fail(c, 400, 'notes', 'Keep the note under 300 characters.')
 
-    const table = await c.env.DB.prepare(
-      'SELECT id FROM cafe_tables WHERE id = ? AND deleted_at IS NULL AND active = 1',
-    )
-      .bind(tableId)
-      .first()
-    if (!table) return fail(c, 404, 'table', 'Table not found or inactive.')
-
     const startIso = startDate.toISOString()
     const endIso = new Date(startDate.getTime() + durationMinutes * 60_000).toISOString()
     if (Date.parse(endIso) <= Date.now())
       return fail(c, 400, 'past', 'Choose a slot that ends in the future.')
 
-    const available = await tableDevices(c.env.DB, tableId)
-    const availableIds = new Set(available.map((device) => device.id))
-    const finalDeviceIds =
-      deviceIds ?? (row.devices_count ? await devicesOf(c.env.DB, id) : [])
-    if (finalDeviceIds.some((deviceId) => !availableIds.has(deviceId)))
-      return fail(c, 400, 'device', 'A chosen device is not on this table.')
-    const broken = outOfService(available, finalDeviceIds)
+    const finalDeviceIds = deviceIds ?? (await devicesOf(c.env.DB, id))
+    if (!finalDeviceIds.length) return fail(c, 400, 'device', 'Pick at least one device.')
+    const chosen = await chosenDevices(c.env.DB, finalDeviceIds)
+    if (chosen.length !== finalDeviceIds.length)
+      return fail(c, 400, 'device', 'A chosen device was not found.')
+    const broken = outOfService(chosen, finalDeviceIds)
     if (broken)
       return fail(
         c,
@@ -558,8 +600,9 @@ export function registerStage4(app: Hono<AppContext>) {
         'device_unavailable',
         `${broken} is out of service. Pick another device or return it to service first.`,
       )
+    const tableId = tableOf(chosen)
 
-    const clash = await conflict(c.env.DB, tableId, finalDeviceIds, startIso, endIso, id)
+    const clash = await conflict(c.env.DB, finalDeviceIds, startIso, endIso, id)
     if (clash) return fail(c, 409, 'clash', `That slot overlaps booking ${clash.code}.`)
 
     // The card may be attached, replaced or cleared on an edit; an edit never
@@ -603,7 +646,7 @@ export function registerStage4(app: Hono<AppContext>) {
     ]
     if (deviceIds) {
       statements.push(c.env.DB.prepare('DELETE FROM booking_devices WHERE booking_id = ?').bind(id))
-      const rates = new Map(available.map((device) => [device.id, device.hourly_rate_minor]))
+      const rates = new Map(chosen.map((device) => [device.id, device.hourly_rate_minor]))
       for (const deviceId of deviceIds)
         statements.push(
           c.env.DB.prepare(
@@ -643,14 +686,22 @@ export function registerStage4(app: Hono<AppContext>) {
       return fail(c, 409, 'transition', `Cannot ${action} a ${row.status} booking.`)
 
     const target = TARGET[action]
-    if (action === 'seat' && row.table_id) {
+    if (action === 'seat') {
+      // A booking holds devices, so a device that is already playing blocks the
+      // seat — the guest would have nothing to sit at.
       const live = await c.env.DB.prepare(
-        `SELECT id FROM play_sessions WHERE table_id = ? AND status = 'open'`,
+        `SELECT d.label
+           FROM booking_devices bd
+           JOIN devices d ON d.id = bd.device_id
+           JOIN session_devices sd ON sd.device_id = bd.device_id AND sd.released_at IS NULL
+           JOIN play_sessions ps ON ps.id = sd.session_id AND ps.status = 'open'
+          WHERE bd.booking_id = ?
+          LIMIT 1`,
       )
-        .bind(row.table_id)
-        .first<{ id: string }>()
+        .bind(id)
+        .first<{ label: string }>()
       if (live)
-        return fail(c, 409, 'table_live', 'The table has an open session; close it first.')
+        return fail(c, 409, 'device_live', `${live.label} has an open session; close it first.`)
     }
     const now = nowIso()
     const settings = await getSettings(c.env.DB)
