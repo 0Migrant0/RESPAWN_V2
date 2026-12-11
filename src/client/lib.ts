@@ -427,6 +427,56 @@ export function setBusinessTimeZone(zone: string | null | undefined) {
   if (zone) businessTimeZone = zone
 }
 
+/** The café's date for an instant, as the booking form writes it: YYYY-MM-DD. */
+export function businessDay(at: Date = new Date()): string {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    timeZone: businessTimeZone,
+  }).formatToParts(at)
+  const get = (type: string) => parts.find((part) => part.type === type)?.value ?? ''
+  return `${get('year')}-${get('month')}-${get('day')}`
+}
+
+/** How far the café clock is ahead of UTC at one instant, in milliseconds. */
+function zoneOffsetMs(at: Date): number {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: businessTimeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  }).formatToParts(at)
+  const get = (type: string) => Number(parts.find((part) => part.type === type)?.value ?? 0)
+  const asUtc = Date.UTC(
+    get('year'),
+    get('month') - 1,
+    get('day'),
+    get('hour') % 24,
+    get('minute'),
+    get('second'),
+  )
+  return asUtc - Math.floor(at.getTime() / 1000) * 1000
+}
+
+/**
+ * The real instant a café date and time mean, whatever zone the phone is in.
+ * The offset is read once to guess, then again at the guessed instant, so a
+ * change of offset between the two (daylight saving) still lands on the wall
+ * time the desk typed.
+ */
+export function businessInstant(day: string, time: string): Date {
+  const clock = time.length === 5 ? `${time}:00` : time
+  const wall = Date.parse(`${day}T${clock}Z`)
+  if (Number.isNaN(wall)) return new Date(Number.NaN)
+  const first = new Date(wall - zoneOffsetMs(new Date(wall)))
+  return new Date(wall - zoneOffsetMs(first))
+}
+
 const at = (value: string | Date) => (value instanceof Date ? value : new Date(value))
 
 export function formatTime(value: string | Date, locale = 'ar-SY'): string {

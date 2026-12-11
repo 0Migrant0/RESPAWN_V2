@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import type { Booking, BookingList, BookingStatus, Floor } from '../shared/types'
 import { CustomerCardField } from './CustomerCardField'
-import { api, errorText, formatDay, formatTime } from './lib'
+import { api, businessDay, businessInstant, errorText, formatDay, formatTime } from './lib'
 import { useActionLoader } from './ActionLoader'
 
 const STATUS_AR: Record<BookingStatus, string> = {
@@ -63,8 +63,10 @@ function Form({
     (device) => device.status !== 'retired' || held.includes(device.id),
   )
   const [deviceIds, setDeviceIds] = useState<string[]>(held)
+  // The date is the café's day, not the phone's: a phone in another zone must
+  // not move the booking to the day before or after.
   const [date, setDate] = useState(
-    initial ? localDay(new Date(initial.startsAt)) : localDay(),
+    initial ? businessDay(new Date(initial.startsAt)) : businessDay(),
   )
   const [time, setTime] = useState(
     initial
@@ -86,7 +88,7 @@ function Form({
     setBusy(true)
     setError('')
     try {
-      const startsAt = new Date(`${date}T${time}`)
+      const startsAt = businessInstant(date, time)
       if (Number.isNaN(startsAt.getTime())) throw new Error('اختر تاريخًا ووقتًا صالحين.')
       const payload = {
         customerName: name,
