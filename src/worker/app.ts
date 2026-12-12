@@ -14,7 +14,6 @@ import {
   sessionTokenHeader,
   sha256,
   verifySecret,
-  type Env,
 } from './auth'
 import {
   countRows,

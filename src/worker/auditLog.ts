@@ -5,7 +5,7 @@ import type { Hono } from 'hono'
 import { fail, type AppContext } from './context'
 import { auditStatement, getSettings } from './db'
 import { dayStart } from './bookings'
-import { localDate } from './billing'
+import { localDate, shiftDate } from './billing'
 import {
   bookingRestoreStatements,
   insertRow,
@@ -33,12 +33,6 @@ const UNDOABLE = new Set([
   'table.remove',
   'loyalty.card_delete',
 ])
-
-function shiftDate(date: string, days: number): string {
-  const at = new Date(`${date}T12:00:00Z`)
-  at.setUTCDate(at.getUTCDate() + days)
-  return at.toISOString().slice(0, 10)
-}
 
 function parsed(raw: string | null): unknown {
   if (!raw) return null

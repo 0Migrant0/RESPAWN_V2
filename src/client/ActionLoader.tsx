@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 
 // A fast write must not blink the screen: it waits a moment before it shows,
 // and then stays long enough to read as motion.

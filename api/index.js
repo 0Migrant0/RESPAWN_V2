@@ -2903,6 +2903,11 @@ function localDate(settings, at = new Date) {
     day: "2-digit"
   }).format(at);
 }
+function shiftDate(date, days) {
+  const at = new Date(`${date}T12:00:00Z`);
+  at.setUTCDate(at.getUTCDate() + days);
+  return at.toISOString().slice(0, 10);
+}
 async function nextReceiptNumber(db, settings, at = new Date) {
   const seqDate = localDate(settings, at);
   const row = await db.prepare("SELECT COALESCE(MAX(seq_no), 0) + 1 AS next FROM receipts WHERE seq_date = ?").bind(seqDate).first();
@@ -7802,11 +7807,6 @@ function registerLoyaltyDelete(app) {
 // src/worker/reports.ts
 var DAY_MS = 86400000;
 var num = (value) => Number(value ?? 0);
-function shiftDate(date, days) {
-  const at = new Date(`${date}T12:00:00Z`);
-  at.setUTCDate(at.getUTCDate() + days);
-  return at.toISOString().slice(0, 10);
-}
 function resolveRange(settings, preset, from, to) {
   const today = localDate(settings);
   if (preset === "today")
@@ -8131,11 +8131,6 @@ var UNDOABLE = new Set([
   "table.remove",
   "loyalty.card_delete"
 ]);
-function shiftDate2(date, days) {
-  const at = new Date(`${date}T12:00:00Z`);
-  at.setUTCDate(at.getUTCDate() + days);
-  return at.toISOString().slice(0, 10);
-}
 function parsed(raw2) {
   if (!raw2)
     return null;
@@ -8160,7 +8155,7 @@ function registerAuditLog(app) {
     const action = (c.req.query("action") ?? "").trim().slice(0, 80);
     const q = (c.req.query("q") ?? "").trim().slice(0, 80);
     const today = localDate(settings);
-    const from = shiftDate2(today, -(days - 1));
+    const from = shiftDate(today, -(days - 1));
     const startIso = dayStart(settings, from).toISOString();
     const endIso = new Date(dayStart(settings, today).getTime() + DAY_MS2).toISOString();
     const where = ["a.created_at >= ?", "a.created_at < ?"];

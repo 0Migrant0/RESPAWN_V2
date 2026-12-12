@@ -6,7 +6,6 @@
 // of D1 and a database-backed store in place of R2.
 import { createApp } from '../worker/app'
 import type { Env } from '../worker/auth'
-import { ensureSchema } from '../worker/db'
 import { PgDatabase } from '../worker/pg/database'
 import { createPoolRunner } from '../worker/pg/driver'
 import { PgFiles } from '../worker/pg/files'

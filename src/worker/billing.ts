@@ -179,6 +179,13 @@ export function localDate(settings: SettingsRow, at: Date = new Date()): string 
   }).format(at)
 }
 
+/** Move a YYYY-MM-DD business date by whole days without leaving UTC. */
+export function shiftDate(date: string, days: number): string {
+  const at = new Date(`${date}T12:00:00Z`)
+  at.setUTCDate(at.getUTCDate() + days)
+  return at.toISOString().slice(0, 10)
+}
+
 export async function nextReceiptNumber(
   db: D1Database,
   settings: SettingsRow,
