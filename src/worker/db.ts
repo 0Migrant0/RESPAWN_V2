@@ -27,17 +27,29 @@ async function tableNames(db: D1Database): Promise<string[]> {
   return (rows.results ?? []).map((row) => row.name)
 }
 
-async function tableColumns(db: D1Database, table: string): Promise<Set<string>> {
+type ColumnInfo = { type: string; required: boolean; fallback: string | null }
+
+async function tableColumns(db: D1Database, table: string): Promise<Map<string, ColumnInfo>> {
   const rows = await db
-    .prepare(`SELECT name FROM pragma_table_info('${table}')`)
-    .all<{ name: string }>()
-  return new Set((rows.results ?? []).map((row) => row.name))
+    .prepare(
+      `SELECT name, type, "notnull" AS required, dflt_value AS fallback
+         FROM pragma_table_info('${table}')`,
+    )
+    .all<{ name: string; type: string; required: number; fallback: string | null }>()
+  const columns = new Map<string, ColumnInfo>()
+  for (const row of rows.results ?? [])
+    columns.set(row.name, {
+      type: row.type ?? 'TEXT',
+      required: Number(row.required) === 1,
+      fallback: row.fallback,
+    })
+  return columns
 }
 
-/** A table's column names, read once per database and remembered. */
-const columnCache = new WeakMap<D1Database, Map<string, Promise<Set<string>>>>()
+/** A table's columns, read once per database and remembered. */
+const columnCache = new WeakMap<D1Database, Map<string, Promise<Map<string, ColumnInfo>>>>()
 
-export function tableShape(db: D1Database, table: string): Promise<Set<string>> {
+function tableColumnInfo(db: D1Database, table: string): Promise<Map<string, ColumnInfo>> {
   let tables = columnCache.get(db)
   if (!tables) {
     tables = new Map()
@@ -49,6 +61,10 @@ export function tableShape(db: D1Database, table: string): Promise<Set<string>> 
     tables.set(table, pending)
   }
   return pending
+}
+
+export async function tableShape(db: D1Database, table: string): Promise<Set<string>> {
+  return new Set((await tableColumnInfo(db, table)).keys())
 }
 
 /**
@@ -65,13 +81,27 @@ export async function legacyInsert(
   values: unknown[],
   legacy: Record<string, unknown>,
 ): Promise<D1PreparedStatement> {
-  const present = await tableShape(db, table)
+  const shape = await tableColumnInfo(db, table)
   const names = [...columns]
   const bound = [...values]
   for (const [name, value] of Object.entries(legacy)) {
-    if (!present.has(name)) continue
+    if (!shape.has(name)) continue
     names.push(name)
     bound.push(value)
+  }
+  // A required column of that older table cannot stay empty: this build writes
+  // null for "no phone" or "no note", and the older table refuses it. Such a
+  // column takes the empty value of its own type instead of failing the row.
+  for (const [name, column] of shape) {
+    if (!column.required || column.fallback !== null) continue
+    const empty = /INT|REAL|NUM|DEC|BOOL/i.test(column.type) ? 0 : ''
+    const at = names.indexOf(name)
+    if (at === -1) {
+      names.push(name)
+      bound.push(empty)
+    } else if (bound[at] === null || bound[at] === undefined) {
+      bound[at] = empty
+    }
   }
   return db
     .prepare(

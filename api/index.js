@@ -2517,11 +2517,19 @@ async function tableNames(db) {
   return (rows.results ?? []).map((row) => row.name);
 }
 async function tableColumns(db, table) {
-  const rows = await db.prepare(`SELECT name FROM pragma_table_info('${table}')`).all();
-  return new Set((rows.results ?? []).map((row) => row.name));
+  const rows = await db.prepare(`SELECT name, type, "notnull" AS required, dflt_value AS fallback
+         FROM pragma_table_info('${table}')`).all();
+  const columns = new Map;
+  for (const row of rows.results ?? [])
+    columns.set(row.name, {
+      type: row.type ?? "TEXT",
+      required: Number(row.required) === 1,
+      fallback: row.fallback
+    });
+  return columns;
 }
 var columnCache = new WeakMap;
-function tableShape(db, table) {
+function tableColumnInfo(db, table) {
   let tables = columnCache.get(db);
   if (!tables) {
     tables = new Map;
@@ -2534,15 +2542,30 @@ function tableShape(db, table) {
   }
   return pending;
 }
+async function tableShape(db, table) {
+  return new Set((await tableColumnInfo(db, table)).keys());
+}
 async function legacyInsert(db, table, columns, values, legacy) {
-  const present = await tableShape(db, table);
+  const shape = await tableColumnInfo(db, table);
   const names = [...columns];
   const bound = [...values];
   for (const [name, value] of Object.entries(legacy)) {
-    if (!present.has(name))
+    if (!shape.has(name))
       continue;
     names.push(name);
     bound.push(value);
+  }
+  for (const [name, column] of shape) {
+    if (!column.required || column.fallback !== null)
+      continue;
+    const empty = /INT|REAL|NUM|DEC|BOOL/i.test(column.type) ? 0 : "";
+    const at = names.indexOf(name);
+    if (at === -1) {
+      names.push(name);
+      bound.push(empty);
+    } else if (bound[at] === null || bound[at] === undefined) {
+      bound[at] = empty;
+    }
   }
   return db.prepare(`INSERT INTO ${table} (${names.join(", ")})
        VALUES (${names.map(() => "?").join(", ")})`).bind(...bound);
@@ -3740,8 +3763,11 @@ function registerStage4(app) {
     }
     try {
       await c.env.DB.batch(statements);
-    } catch {
-      return fail(c, 409, "booking", "Could not save the booking. Check the slot and devices.");
+    } catch (error) {
+      if (/UNIQUE constraint|duplicate key/i.test(String(error)))
+        return fail(c, 409, "booking", "Could not save the booking. Check the slot and devices.");
+      console.error("booking create failed", error);
+      return fail(c, 500, "server", "The booking could not be saved. Please try again.");
     }
     await audit(c, "booking.create", "bookings", id, null, {
       code,
@@ -3838,8 +3864,11 @@ function registerStage4(app) {
     }
     try {
       await c.env.DB.batch(statements);
-    } catch {
-      return fail(c, 409, "booking", "Could not save the booking. Check the slot and devices.");
+    } catch (error) {
+      if (/UNIQUE constraint|duplicate key/i.test(String(error)))
+        return fail(c, 409, "booking", "Could not save the booking. Check the slot and devices.");
+      console.error("booking update failed", error);
+      return fail(c, 500, "server", "The booking could not be saved. Please try again.");
     }
     await audit(c, "booking.update", "bookings", id, row, {
       customerName,
