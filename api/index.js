@@ -1,3 +1,6 @@
+import { createRequire } from "node:module";
+var __require = /* @__PURE__ */ createRequire(import.meta.url);
+
 // node_modules/hono/dist/http-exception.js
 var HTTPException = class extends Error {
   res;
@@ -81,22 +84,22 @@ var handleParsingAllValues = (form, key, value) => {
     form[key] = [value];
 };
 var handleParsingNestedValues = (form, key, value, state) => {
-  if (/(?:^|\.)__proto__\./.test(key))
+  if (/(?:^|\.)(?:__proto__|constructor\.prototype)\./.test(key))
     return;
   let nestedForm = form;
   const keys = key.split(".", 34);
   if (keys.length > 33)
     throwNestingLimitExceeded();
-  keys.forEach((key, index) => {
+  keys.forEach((key2, index) => {
     if (index === keys.length - 1)
-      nestedForm[key] = value;
+      nestedForm[key2] = value;
     else {
-      if (!nestedForm[key] || typeof nestedForm[key] !== "object" || Array.isArray(nestedForm[key]) || nestedForm[key] instanceof File) {
+      if (!nestedForm[key2] || typeof nestedForm[key2] !== "object" || Array.isArray(nestedForm[key2]) || nestedForm[key2] instanceof File) {
         if (state.count++ >= MAX_NESTED_OBJECTS)
           throwNestingLimitExceeded();
-        nestedForm[key] = Object.create(null);
+        nestedForm[key2] = Object.create(null);
       }
-      nestedForm = nestedForm[key];
+      nestedForm = nestedForm[key2];
     }
   });
 };
@@ -151,11 +154,11 @@ var getPattern = (label, next) => {
         patternCache[cacheKey] = next && next[0] !== ":" && next[0] !== "*" ? [
           cacheKey,
           match[1],
-          new RegExp(`^${match[2]}(?=/${next})`)
+          new RegExp(`^(?:${match[2]})(?=/${next})`)
         ] : [
           label,
           match[1],
-          new RegExp(`^${match[2]}$`)
+          new RegExp(`^(?:${match[2]})$`)
         ];
       else
         patternCache[cacheKey] = [
@@ -184,7 +187,7 @@ var tryDecode = (str, decoder) => {
 var decodeURIWithPreservedPercent = (value) => decodeURI(value.includes("%25") ? value.replace(/%25/g, "%2525") : value);
 var getPath = (request) => {
   const url = request.url;
-  const start = url.indexOf("/", url.indexOf(":") + 4);
+  const start = url.charCodeAt(0) === 47 ? 0 : url.indexOf("/", url.indexOf(":") + 4);
   let i = start;
   for (;i < url.length; i++) {
     const charCode = url.charCodeAt(i);
@@ -252,24 +255,24 @@ var _getQueryParam = (url, key, multiple) => {
   let encoded;
   if (!multiple && key && !/[%+&=]/.test(key)) {
     const queryIndex = url.indexOf("?", 8);
-    let keyIndex = queryIndex;
-    if (keyIndex === -1)
+    let keyIndex2 = queryIndex;
+    if (keyIndex2 === -1)
       return;
-    if (!url.startsWith(key, keyIndex + 1))
-      keyIndex = url.indexOf(`&${key}`, keyIndex + 1);
-    while (keyIndex !== -1) {
-      const trailingKeyCode = url.charCodeAt(keyIndex + key.length + 1);
+    if (!url.startsWith(key, keyIndex2 + 1))
+      keyIndex2 = url.indexOf(`&${key}`, keyIndex2 + 1);
+    while (keyIndex2 !== -1) {
+      const trailingKeyCode = url.charCodeAt(keyIndex2 + key.length + 1);
       if (trailingKeyCode === 61 || trailingKeyCode === 38 || isNaN(trailingKeyCode)) {
-        if (keyIndex > queryIndex && /(?:^|&)[^=&]*[%+]/.test(url.slice(queryIndex + 1, keyIndex)))
+        if (keyIndex2 > queryIndex && /(?:^|&)[^=&]*[%+]/.test(url.slice(queryIndex + 1, keyIndex2)))
           break;
         if (trailingKeyCode === 61) {
-          const valueIndex = keyIndex + key.length + 2;
+          const valueIndex = keyIndex2 + key.length + 2;
           const endIndex = url.indexOf("&", valueIndex);
           return _decodeURI(url.slice(valueIndex, endIndex === -1 ? undefined : endIndex));
         }
         return "";
       }
-      keyIndex = url.indexOf(`&${key}`, keyIndex + 1);
+      keyIndex2 = url.indexOf(`&${key}`, keyIndex2 + 1);
     }
     encoded = /[%+]/.test(url);
     if (!encoded)
@@ -449,7 +452,7 @@ var resolveCallback = async (str, phase, preserveCallbacks, context, buffer) => 
     phase,
     buffer,
     context
-  }))).then((res) => Promise.all(res.filter(Boolean).map((str) => resolveCallback(str, phase, false, context, buffer))).then(() => buffer[0]));
+  }))).then((res) => Promise.all(res.filter(Boolean).map((str2) => resolveCallback(str2, phase, false, context, buffer))).then(() => buffer[0]));
   if (preserveCallbacks)
     return raw(await resStr, callbacks);
   else
@@ -688,7 +691,7 @@ var countTrailingSlashes = (path) => {
     index--;
   return path.length - index;
 };
-var getPathPrefixLength = (c, pathPrefix, routePath) => {
+var getPathPrefixLength = (c, pathPrefix, routePath2) => {
   if (!/[:*]/.test(pathPrefix))
     return pathPrefix.length;
   const path = c.req.path;
@@ -697,12 +700,12 @@ var getPathPrefixLength = (c, pathPrefix, routePath) => {
   let length = 0;
   for (const part of splitRoutingPath(pathPrefix)) {
     if (part[0] === ":" && part.endsWith("}?"))
-      throw new Error(`mount(): Optional regular expression parameters are not supported in "${routePath}".`);
+      throw new Error(`mount(): Optional regular expression parameters are not supported in "${routePath2}".`);
     const pattern = getPattern(part);
     if (pattern && pattern !== "*") {
       const name = pattern[1];
       if (paramNames.has(name))
-        throw new Error(`mount(): Duplicate path parameter "${name}" in "${routePath}".`);
+        throw new Error(`mount(): Duplicate path parameter "${name}" in "${routePath2}".`);
       paramNames.add(name);
     }
     if (pattern && pattern !== "*" && pattern[2] !== true) {
@@ -716,10 +719,10 @@ var getPathPrefixLength = (c, pathPrefix, routePath) => {
   }
   return length;
 };
-var createMountedRequest = (c, pathPrefix, routePath) => {
-  if (/[^/]\*$/.test(routePath))
-    throw new Error(`mount(): Wildcard must follow "/" in "${routePath}".`);
-  const prefixLength = getPathPrefixLength(c, pathPrefix, routePath);
+var createMountedRequest = (c, pathPrefix, routePath2) => {
+  if (/[^/]\*$/.test(routePath2))
+    throw new Error(`mount(): Wildcard must follow "/" in "${routePath2}".`);
+  const prefixLength = getPathPrefixLength(c, pathPrefix, routePath2);
   const path = c.req.path.slice(prefixLength) || "/";
   if (prefixLength > c.req.path.length || path[0] !== "/" || /\/(?:\.|%2e){1,2}(?:\/|$)/i.test(path))
     throw new HTTPException(400, { message: "Invalid mounted path" });
@@ -732,7 +735,16 @@ var createMountedRequest = (c, pathPrefix, routePath) => {
     throw new HTTPException(400, { message: "Invalid mounted path" });
   const url = new URL(rawUrl);
   url.pathname = path.replace(/[\\\t\n\r]/g, encodeURIComponent);
-  if (path.includes("%")) {}
+  if (path.includes("%")) {
+    let decoded;
+    try {
+      decoded = decodeURI(path);
+    } catch {}
+    if (decoded === undefined) {
+      if (tryDecode(url.pathname, (value) => decodeURI(value.replace(/%25/g, "%2525"))) !== path)
+        throw new HTTPException(400, { message: "Invalid mounted path" });
+    }
+  }
   return new Request(url, c.req.raw);
 };
 
@@ -748,7 +760,7 @@ var errorHandler = (err, c) => {
   console.error(err);
   return c.text("Internal Server Error", 500);
 };
-var Hono = class Hono {
+var Hono = class Hono2 {
   get;
   post;
   put;
@@ -806,7 +818,7 @@ var Hono = class Hono {
     this.getPath = strict ?? true ? options.getPath ?? getPath : getPathNoStrict;
   }
   #clone() {
-    const clone = new Hono({
+    const clone = new Hono2({
       router: this.router,
       getPath: this.getPath
     });
@@ -859,8 +871,8 @@ var Hono = class Hono {
       }
     }
     const getOptions = optionHandler ? (c) => {
-      const options = optionHandler(c);
-      return Array.isArray(options) ? options : [options];
+      const options2 = optionHandler(c);
+      return Array.isArray(options2) ? options2 : [options2];
     } : (c) => {
       let executionContext = undefined;
       try {
@@ -955,19 +967,19 @@ var createNullObject = () => Object.create(null);
 var emptyParam = [];
 function match(method, path) {
   const matchers = this.buildAllMatchers();
-  const match = (method, path) => {
-    const matcher = matchers[method] || matchers["ALL"];
-    const staticMatch = matcher[2][path];
+  const match2 = (method2, path2) => {
+    const matcher = matchers[method2] || matchers["ALL"];
+    const staticMatch = matcher[2][path2];
     if (staticMatch)
       return staticMatch;
-    const match = path.match(matcher[0]);
-    if (!match)
+    const match3 = path2.match(matcher[0]);
+    if (!match3)
       return [[], emptyParam];
-    const index = match.indexOf("", 1);
-    return [matcher[1][index], match];
+    const index = match3.indexOf("", 1);
+    return [matcher[1][index], match3];
   };
-  this.match = match;
-  return match(method, path);
+  this.match = match2;
+  return match2(method, path);
 }
 
 // node_modules/hono/dist/router/reg-exp-router/node.js
@@ -991,7 +1003,7 @@ function compareKey(a, b) {
     return -1;
   return a.length === b.length ? a < b ? -1 : 1 : b.length - a.length;
 }
-var Node = class Node {
+var Node = class Node2 {
   #index;
   #varIndex;
   #children = createNullObject();
@@ -1033,7 +1045,7 @@ var Node = class Node {
               if ((regexpStr.length > 1 || k.length > 1) && k !== "[^]*" && k !== "(?:|/[^]*)")
                 throw PATH_ERROR;
           }
-          nextNode = node.#children[regexpStr] = new Node;
+          nextNode = node.#children[regexpStr] = new Node2;
         }
         if (name !== "") {
           nextNode.#varIndex ??= context.varIndex++;
@@ -1046,7 +1058,7 @@ var Node = class Node {
           for (const k in node.#children)
             if (k.length > 1 && k !== "[^]*" && k !== "(?:|/[^]*)")
               throw PATH_ERROR;
-          nextNode = node.#children[token] = new Node;
+          nextNode = node.#children[token] = new Node2;
         }
       }
       node = nextNode;
@@ -1191,11 +1203,11 @@ var RegExpRouter = class {
       path = "*";
     const methods = method === "ALL" ? Object.keys(handlers) : [method];
     const paths = checkOptionalParameter(path) || [path];
-    for (const path of paths)
+    for (const path2 of paths)
       for (const m of methods) {
-        if (!tries[m].paths[path])
-          this.#insertPath(m, path);
-        handlers[m].push([handler, path]);
+        if (!tries[m].paths[path2])
+          this.#insertPath(m, path2);
+        handlers[m].push([handler, path2]);
       }
   }
   match = match;
@@ -1270,8 +1282,8 @@ var SmartRouter = class {
     for (;i < len; i++) {
       const router = routers[i];
       try {
-        for (let i = 0, len = routes.length;i < len; i++)
-          router.add(...routes[i]);
+        for (let i2 = 0, len2 = routes.length;i2 < len2; i2++)
+          router.add(...routes[i2]);
         res = router.match(method, path);
       } catch (e) {
         if (e instanceof UnsupportedPathError)
@@ -1298,7 +1310,7 @@ var SmartRouter = class {
 // node_modules/hono/dist/router/trie-router/node.js
 var emptyParams = createNullObject();
 var order = 0;
-var Node2 = class Node {
+var Node3 = class Node4 {
   #methods = [];
   #children = createNullObject();
   #patterns = [];
@@ -1314,7 +1326,7 @@ var Node2 = class Node {
       const pattern = getPattern(p, nextP) || (nextP === undefined && p && p.indexOf("*") === p.length - 1 ? p : null);
       const isParam = Array.isArray(pattern);
       const key = isParam ? pattern[0] : pattern || p;
-      const child = curNode.#children[key] ||= new Node;
+      const child = curNode.#children[key] ||= new Node4;
       if (pattern && !child.#pattern) {
         child.#pattern = pattern;
         curNode.#patterns.push(child);
@@ -1323,11 +1335,13 @@ var Node2 = class Node {
       if (isParam)
         possibleKeys.add(pattern[1]);
     }
-    curNode.#methods.push({ [method]: {
+    const methodMap = createNullObject();
+    methodMap[method] = {
       handler,
       possibleKeys: [...possibleKeys],
       score: ++order
-    } });
+    };
+    curNode.#methods.push(methodMap);
   }
   #pushHandlerSets(handlerSets, node, method, nodeParams, params) {
     for (let i = 0, len = node.#methods.length;i < len; i++) {
@@ -1336,9 +1350,9 @@ var Node2 = class Node {
       if (handlerSet) {
         handlerSet.params = createNullObject();
         handlerSets.push(handlerSet);
-        for (let i = 0, len = handlerSet.possibleKeys.length;i < len; i++) {
-          const key = handlerSet.possibleKeys[i];
-          handlerSet.params[key] = params?.[key] && !i ? params[key] : nodeParams[key] ?? params?.[key];
+        for (let i2 = 0, len2 = handlerSet.possibleKeys.length;i2 < len2; i2++) {
+          const key = handlerSet.possibleKeys[i2];
+          handlerSet.params[key] = params?.[key] && !i2 ? params[key] : nodeParams[key] ?? params?.[key];
         }
       }
     }
@@ -1437,7 +1451,7 @@ var Node2 = class Node {
 // node_modules/hono/dist/router/trie-router/router.js
 var TrieRouter = class {
   name = "TrieRouter";
-  #node = new Node2;
+  #node = new Node3;
   add(method, path, handler) {
     for (const result of checkOptionalParameter(path) || [path])
       this.#node.insert(method, result, handler);
@@ -1448,7 +1462,7 @@ var TrieRouter = class {
 };
 
 // node_modules/hono/dist/hono.js
-var Hono2 = class extends Hono {
+var Hono3 = class extends Hono {
   constructor(options = {}) {
     super(options);
     this.router = options.router ?? new SmartRouter({ routers: [new RegExpRouter, new TrieRouter] });
@@ -1463,7 +1477,7 @@ var bodyLimit = (options) => {
     throw new HTTPException(413, { res });
   });
   const maxSize = options.maxSize;
-  return async function bodyLimit(c, next) {
+  return async function bodyLimit2(c, next) {
     if (!c.req.raw.body)
       return next();
     const hasTransferEncoding = c.req.raw.headers.has("transfer-encoding");
@@ -2362,6 +2376,7 @@ schemaMigrations.push({
           party_size           INTEGER NOT NULL DEFAULT 1 CHECK (party_size BETWEEN 1 AND 30),
           notes                TEXT,
           loyalty_customer_id  TEXT REFERENCES loyalty_customers(id),
+          device_id            TEXT REFERENCES devices(id),
           status               TEXT NOT NULL DEFAULT 'waiting'
                                  CHECK (status IN ('waiting','seated')),
           session_id           TEXT REFERENCES play_sessions(id),
@@ -2433,6 +2448,16 @@ schemaMigrations.push({
         await db.prepare(`ALTER TABLE audit_log ADD COLUMN ${name} ${type}`).run();
   }
 });
+schemaMigrations.push({
+  version: "0014",
+  apply: async (db) => {
+    const column = await db.prepare(`SELECT COUNT(*) AS n FROM pragma_table_info('queue_entries')
+          WHERE name = 'device_id'`).first();
+    if (Number(column?.n ?? 0) > 0)
+      return;
+    await db.prepare("ALTER TABLE queue_entries ADD COLUMN device_id TEXT REFERENCES devices(id)").run();
+  }
+});
 var seedVersion = "0002";
 function defaultSettingsStatement(now) {
   return `INSERT OR IGNORE INTO settings
@@ -2492,11 +2517,19 @@ async function tableNames(db) {
   return (rows.results ?? []).map((row) => row.name);
 }
 async function tableColumns(db, table) {
-  const rows = await db.prepare(`SELECT name FROM pragma_table_info('${table}')`).all();
-  return new Set((rows.results ?? []).map((row) => row.name));
+  const rows = await db.prepare(`SELECT name, type, "notnull" AS required, dflt_value AS fallback
+         FROM pragma_table_info('${table}')`).all();
+  const columns = new Map;
+  for (const row of rows.results ?? [])
+    columns.set(row.name, {
+      type: row.type ?? "TEXT",
+      required: Number(row.required) === 1,
+      fallback: row.fallback
+    });
+  return columns;
 }
 var columnCache = new WeakMap;
-function tableShape(db, table) {
+function tableColumnInfo(db, table) {
   let tables = columnCache.get(db);
   if (!tables) {
     tables = new Map;
@@ -2509,15 +2542,30 @@ function tableShape(db, table) {
   }
   return pending;
 }
+async function tableShape(db, table) {
+  return new Set((await tableColumnInfo(db, table)).keys());
+}
 async function legacyInsert(db, table, columns, values, legacy) {
-  const present = await tableShape(db, table);
+  const shape = await tableColumnInfo(db, table);
   const names = [...columns];
   const bound = [...values];
   for (const [name, value] of Object.entries(legacy)) {
-    if (!present.has(name))
+    if (!shape.has(name))
       continue;
     names.push(name);
     bound.push(value);
+  }
+  for (const [name, column] of shape) {
+    if (!column.required || column.fallback !== null)
+      continue;
+    const empty = /INT|REAL|NUM|DEC|BOOL/i.test(column.type) ? 0 : "";
+    const at = names.indexOf(name);
+    if (at === -1) {
+      names.push(name);
+      bound.push(empty);
+    } else if (bound[at] === null || bound[at] === undefined) {
+      bound[at] = empty;
+    }
   }
   return db.prepare(`INSERT INTO ${table} (${names.join(", ")})
        VALUES (${names.map(() => "?").join(", ")})`).bind(...bound);
@@ -2723,16 +2771,24 @@ async function initialize(db) {
   }
   await ensureSettingsRow(db);
 }
+var schemaAttempts = [0, 250, 750, 1500];
 function ensureSchema(db) {
   let pending = ready.get(db);
   if (!pending) {
     pending = (async () => {
-      try {
-        await initialize(db);
-      } catch (error) {
-        await new Promise((resolve) => setTimeout(resolve, 250));
-        await initialize(db);
+      let lastError;
+      for (const wait of schemaAttempts) {
+        if (wait)
+          await new Promise((resolve) => setTimeout(resolve, wait));
+        try {
+          await initialize(db);
+          return;
+        } catch (error) {
+          lastError = error;
+          console.error("schema check attempt failed", error);
+        }
       }
+      throw lastError;
     })().catch((error) => {
       ready.delete(db);
       throw error;
@@ -2775,7 +2831,7 @@ async function countRows(db) {
 }
 
 // src/worker/context.ts
-var fail = (c, status, code, message) => c.json({ error: { code, message } }, status);
+var fail = (c, status, code, message, details) => c.json({ error: { code, message, ...details ? { details } : {} } }, status);
 var nowIso = () => new Date().toISOString();
 async function audit(c, action, entityType, entityId, before, after) {
   const staff = c.get("staff");
@@ -2818,8 +2874,8 @@ async function quoteSession(db, sessionId, settings, mode, manualMinutes, endAt)
   const liveDevices = result.results ?? [];
   const manualValue = mode === "manual" && liveDevices.length > 0 && Number.isFinite(manualMinutes) ? Math.round(manualMinutes) : null;
   const devices = liveDevices.map((row) => {
-    const raw = Math.max(0, Math.floor((end - new Date(row.added_at).getTime()) / 60000));
-    let minutes = manualValue !== null ? manualValue : rounding > 1 && raw > 0 ? Math.ceil(raw / rounding) * rounding : raw;
+    const raw2 = Math.max(0, Math.floor((end - new Date(row.added_at).getTime()) / 60000));
+    let minutes = manualValue !== null ? manualValue : rounding > 1 && raw2 > 0 ? Math.ceil(raw2 / rounding) * rounding : raw2;
     minutes = Math.max(minutes, floorMinutes, row.min_minutes);
     minutes = Math.min(minutes, maxMinutes);
     const amountMinor = Math.round(minutes * row.hourly_rate_minor / 60);
@@ -2869,6 +2925,11 @@ function localDate(settings, at = new Date) {
     month: "2-digit",
     day: "2-digit"
   }).format(at);
+}
+function shiftDate(date, days) {
+  const at = new Date(`${date}T12:00:00Z`);
+  at.setUTCDate(at.getUTCDate() + days);
+  return at.toISOString().slice(0, 10);
 }
 async function nextReceiptNumber(db, settings, at = new Date) {
   const seqDate = localDate(settings, at);
@@ -2974,8 +3035,8 @@ function rewardDiscount(program, eligibleMinor) {
   const eligible = Math.max(0, Math.floor(eligibleMinor));
   if (eligible === 0)
     return 0;
-  const raw = program.rewardKind === "fixed" ? Math.max(0, Math.floor(program.rewardMinor)) : Math.max(0, Math.floor(eligible * Math.max(0, program.rewardBp) / 1e4));
-  return Math.min(raw, eligible);
+  const raw2 = program.rewardKind === "fixed" ? Math.max(0, Math.floor(program.rewardMinor)) : Math.max(0, Math.floor(eligible * Math.max(0, program.rewardBp) / 1e4));
+  return Math.min(raw2, eligible);
 }
 function planReward(program, card, eligibleMinor) {
   const stamps = Math.max(0, Math.floor(card.stamps));
@@ -3375,6 +3436,9 @@ var baseSelect = `
          (SELECT GROUP_CONCAT(d.label, '، ')
             FROM booking_devices bd JOIN devices d ON d.id = bd.device_id
            WHERE bd.booking_id = b.id) AS device_labels,
+         (SELECT GROUP_CONCAT(bd.device_id, ',')
+            FROM booking_devices bd
+           WHERE bd.booking_id = b.id) AS device_ids,
          (SELECT COUNT(*) FROM booking_devices bd WHERE bd.booking_id = b.id) AS devices_count
     FROM bookings b
     LEFT JOIN cafe_tables ct ON ct.id = b.table_id
@@ -3394,6 +3458,7 @@ var bookingView = (row, now) => ({
   expectedGuests: row.expected_guests,
   notes: row.notes,
   devices: row.device_labels ? row.device_labels.split("، ") : [],
+  deviceIds: row.device_ids ? row.device_ids.split(",") : [],
   devicesCount: Number(row.devices_count ?? 0),
   loyaltyCard: row.loyalty_customer_id ? {
     customerId: row.loyalty_customer_id,
@@ -3436,36 +3501,52 @@ async function nextCode(db, settings) {
          FROM bookings WHERE code LIKE ?`).bind(prefix, `${prefix}%`).first();
   return `${prefix}${String(Number(row?.next ?? 1)).padStart(4, "0")}`;
 }
-async function tableDevices(db, tableId) {
-  const result = await db.prepare(`SELECT d.id, d.label, d.status, t.hourly_rate_minor
-         FROM cafe_table_devices ctd
-         JOIN devices d ON d.id = ctd.device_id
+async function chosenDevices(db, ids) {
+  if (!ids.length)
+    return [];
+  const result = await db.prepare(`SELECT d.id, d.label, d.status, t.hourly_rate_minor, ctd.table_id
+         FROM devices d
          JOIN device_types t ON t.id = d.device_type_id
-        WHERE ctd.table_id = ? AND d.deleted_at IS NULL AND d.status <> 'retired'`).bind(tableId).all();
+         LEFT JOIN cafe_table_devices ctd ON ctd.device_id = d.id
+        WHERE d.deleted_at IS NULL AND d.id IN (${ids.map(() => "?").join(",")})`).bind(...ids).all();
   return result.results ?? [];
+}
+function tableOf(devices) {
+  const ids = new Set(devices.map((device) => device.table_id).filter(Boolean));
+  return ids.size === 1 ? [...ids][0] : null;
 }
 function outOfService(devices, ids) {
   const byId = new Map(devices.map((device) => [device.id, device]));
   for (const id of ids) {
     const device = byId.get(id);
-    if (device && device.status !== "available")
+    if (!device)
+      return "Device";
+    if (device.status !== "available")
       return device.label;
   }
   return null;
 }
-async function conflict(db, tableId, deviceIds, startsAt, endsAt, excludeId) {
-  const deviceClause = deviceIds.length ? `OR bd.device_id IN (${deviceIds.map(() => "?").join(",")})` : "";
-  const binds = [endsAt, startsAt, tableId, ...deviceIds];
+async function conflict(db, deviceIds, startsAt, endsAt, excludeId) {
+  if (!deviceIds.length)
+    return null;
+  const binds = [endsAt, startsAt, ...deviceIds];
   if (excludeId)
     binds.push(excludeId);
-  return db.prepare(`SELECT b.code
+  const row = await db.prepare(`SELECT b.code, b.starts_at, b.ends_at, COALESCE(d.label, '') AS device_label
          FROM bookings b
-         LEFT JOIN booking_devices bd ON bd.booking_id = b.id
+         JOIN booking_devices bd ON bd.booking_id = b.id
+         LEFT JOIN devices d ON d.id = bd.device_id
         WHERE b.status IN ('pending','confirmed','seated')
           AND b.starts_at < ? AND b.ends_at > ?
-          AND (b.table_id = ? ${deviceClause})
+          AND bd.device_id IN (${deviceIds.map(() => "?").join(",")})
           ${excludeId ? "AND b.id <> ?" : ""}
         LIMIT 1`).bind(...binds).first();
+  return row ? {
+    code: row.code,
+    device: row.device_label,
+    startsAt: row.starts_at,
+    endsAt: row.ends_at
+  } : null;
 }
 async function liveBookingsByTable(db, fromIso, limitPerTable = 3) {
   const rows = await db.prepare(`${baseSelect}
@@ -3480,6 +3561,29 @@ async function liveBookingsByTable(db, fromIso, limitPerTable = 3) {
     if (list.length < limitPerTable)
       list.push(bookingView(row, now));
     grouped.set(row.table_id, list);
+  }
+  return grouped;
+}
+async function liveBookingsByDevice(db, fromIso, limitPerDevice = 2) {
+  const rows = await db.prepare(`${baseSelect}
+        WHERE b.status IN ('pending','confirmed','seated') AND b.ends_at >= ?
+        ORDER BY b.starts_at`).bind(fromIso).all();
+  const list = rows.results ?? [];
+  if (!list.length)
+    return new Map;
+  const links = await db.prepare(`SELECT booking_id, device_id FROM booking_devices
+        WHERE booking_id IN (${list.map(() => "?").join(",")})`).bind(...list.map((row) => row.id)).all();
+  const now = Date.now();
+  const views = new Map(list.map((row) => [row.id, bookingView(row, now)]));
+  const grouped = new Map;
+  for (const link of links.results ?? []) {
+    const view = views.get(link.booking_id);
+    if (!view)
+      continue;
+    const devices = grouped.get(link.device_id) ?? [];
+    if (devices.length < limitPerDevice)
+      devices.push(view);
+    grouped.set(link.device_id, devices);
   }
   return grouped;
 }
@@ -3515,13 +3619,14 @@ function registerStage4(app) {
     const bookings = (rows.results ?? []).map((row) => bookingView(row, nowMs));
     const today = localDate(settings);
     const todayStart = dayStart(settings, today);
-    const todayEnd = new Date(todayStart.getTime() + 86400000);
+    const countsStart = dateParam ? dayStart(settings, dateParam) : todayStart;
+    const countsEnd = new Date(countsStart.getTime() + 86400000);
     const counts = await c.env.DB.prepare(`SELECT
          SUM(CASE WHEN status IN ('pending','confirmed','seated') THEN 1 ELSE 0 END) AS live,
          SUM(CASE WHEN status = 'cancelled' THEN 1 ELSE 0 END) AS cancelled,
          SUM(CASE WHEN status = 'no_show' THEN 1 ELSE 0 END) AS no_show,
          SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS completed
-       FROM bookings WHERE starts_at >= ? AND starts_at < ?`).bind(todayStart.toISOString(), todayEnd.toISOString()).first();
+       FROM bookings WHERE starts_at >= ? AND starts_at < ?`).bind(countsStart.toISOString(), countsEnd.toISOString()).first();
     return c.json({
       bookings,
       date: dateParam && isDate(dateParam) ? dateParam : today,
@@ -3545,13 +3650,12 @@ function registerStage4(app) {
       return fail(c, 400, "body", "Send the booking details.");
     const customerName = typeof body.customerName === "string" ? body.customerName.trim() : "";
     const customerPhone = typeof body.customerPhone === "string" ? body.customerPhone.trim() : "";
-    const tableId = typeof body.tableId === "string" ? body.tableId : "";
     const notes = typeof body.notes === "string" ? body.notes.trim() : "";
     const source = SOURCES.includes(body.source) ? body.source : "phone";
     const expectedGuests = Number(body.expectedGuests ?? 1);
     const durationMinutes = Number(body.durationMinutes);
     const startsAt = typeof body.startsAt === "string" ? new Date(body.startsAt) : null;
-    const deviceIds = Array.isArray(body.deviceIds) ? [...new Set(body.deviceIds.filter((id) => typeof id === "string"))] : [];
+    const deviceIds = Array.isArray(body.deviceIds) ? [...new Set(body.deviceIds.filter((id2) => typeof id2 === "string"))] : [];
     if (customerName.length < 2 || customerName.length > 80)
       return fail(c, 400, "customer", "Enter the customer name.");
     if (customerPhone.length > 30)
@@ -3566,23 +3670,22 @@ function registerStage4(app) {
       return fail(c, 400, "guests", "Guests must be between 1 and 30.");
     if (notes.length > 300)
       return fail(c, 400, "notes", "Keep the note under 300 characters.");
-    const table = await c.env.DB.prepare("SELECT id, seats FROM cafe_tables WHERE id = ? AND deleted_at IS NULL AND active = 1").bind(tableId).first();
-    if (!table)
-      return fail(c, 404, "table", "Table not found or inactive.");
+    if (!deviceIds.length)
+      return fail(c, 400, "device", "Pick at least one device.");
     const startIso = startsAt.toISOString();
     const endIso = new Date(startsAt.getTime() + durationMinutes * 60000).toISOString();
     if (Date.parse(endIso) <= Date.now())
       return fail(c, 400, "past", "Choose a slot that ends in the future.");
-    const available = await tableDevices(c.env.DB, tableId);
-    const availableIds = new Set(available.map((device) => device.id));
-    if (deviceIds.some((id) => !availableIds.has(id)))
-      return fail(c, 400, "device", "A chosen device is not on this table.");
-    const broken = outOfService(available, deviceIds);
+    const chosen = await chosenDevices(c.env.DB, deviceIds);
+    if (chosen.length !== deviceIds.length)
+      return fail(c, 400, "device", "A chosen device was not found.");
+    const broken = outOfService(chosen, deviceIds);
     if (broken)
       return fail(c, 409, "device_unavailable", `${broken} is out of service. Pick another device or return it to service first.`);
-    const clash = await conflict(c.env.DB, tableId, deviceIds, startIso, endIso, null);
-    if (clash)
-      return fail(c, 409, "clash", `That slot overlaps booking ${clash.code}.`);
+    const tableId = tableOf(chosen);
+    const clash = await conflict(c.env.DB, deviceIds, startIso, endIso, null);
+    if (clash && body.allowOverlap !== true)
+      return fail(c, 409, "clash", `That slot overlaps booking ${clash.code}.`, clash);
     const status = body.status === "pending" ? "pending" : "confirmed";
     const id = crypto.randomUUID();
     const now = nowIso();
@@ -3643,7 +3746,7 @@ function registerStage4(app) {
         card?.id ?? null
       ], { resource_id: tableId ?? "", staff_id: staff.id, staff_name: staff.full_name })
     ];
-    const rates = new Map(available.map((device) => [device.id, device.hourly_rate_minor]));
+    const rates = new Map(chosen.map((device) => [device.id, device.hourly_rate_minor]));
     for (const deviceId of deviceIds)
       statements.push(c.env.DB.prepare("INSERT INTO booking_devices (booking_id, device_id, hourly_rate_minor) VALUES (?, ?, ?)").bind(id, deviceId, rates.get(deviceId) ?? 0));
     if (card && program.enabled && program.stampTrigger === "created") {
@@ -3660,8 +3763,11 @@ function registerStage4(app) {
     }
     try {
       await c.env.DB.batch(statements);
-    } catch {
-      return fail(c, 409, "booking", "Could not save the booking. Check the slot and devices.");
+    } catch (error) {
+      if (/UNIQUE constraint|duplicate key/i.test(String(error)))
+        return fail(c, 409, "booking", "Could not save the booking. Check the slot and devices.");
+      console.error("booking create failed", error);
+      return fail(c, 500, "server", "The booking could not be saved. Please try again.");
     }
     await audit(c, "booking.create", "bookings", id, null, {
       code,
@@ -3691,7 +3797,6 @@ function registerStage4(app) {
       return fail(c, 400, "body", "Send the booking details.");
     const customerName = typeof body.customerName === "string" ? body.customerName.trim() : row.customer_name;
     const customerPhone = typeof body.customerPhone === "string" ? body.customerPhone.trim() : row.customer_phone ?? "";
-    const tableId = typeof body.tableId === "string" ? body.tableId : row.table_id ?? "";
     const notes = typeof body.notes === "string" ? body.notes.trim() : row.notes ?? "";
     const source = SOURCES.includes(body.source) ? body.source : row.source;
     const expectedGuests = Number(body.expectedGuests ?? row.expected_guests);
@@ -3711,24 +3816,23 @@ function registerStage4(app) {
       return fail(c, 400, "guests", "Guests must be between 1 and 30.");
     if (notes.length > 300)
       return fail(c, 400, "notes", "Keep the note under 300 characters.");
-    const table = await c.env.DB.prepare("SELECT id FROM cafe_tables WHERE id = ? AND deleted_at IS NULL AND active = 1").bind(tableId).first();
-    if (!table)
-      return fail(c, 404, "table", "Table not found or inactive.");
     const startIso = startDate.toISOString();
     const endIso = new Date(startDate.getTime() + durationMinutes * 60000).toISOString();
     if (Date.parse(endIso) <= Date.now())
       return fail(c, 400, "past", "Choose a slot that ends in the future.");
-    const available = await tableDevices(c.env.DB, tableId);
-    const availableIds = new Set(available.map((device) => device.id));
-    const finalDeviceIds = deviceIds ?? (row.devices_count ? await devicesOf(c.env.DB, id) : []);
-    if (finalDeviceIds.some((deviceId) => !availableIds.has(deviceId)))
-      return fail(c, 400, "device", "A chosen device is not on this table.");
-    const broken = outOfService(available, finalDeviceIds);
+    const finalDeviceIds = deviceIds ?? await devicesOf(c.env.DB, id);
+    if (!finalDeviceIds.length)
+      return fail(c, 400, "device", "Pick at least one device.");
+    const chosen = await chosenDevices(c.env.DB, finalDeviceIds);
+    if (chosen.length !== finalDeviceIds.length)
+      return fail(c, 400, "device", "A chosen device was not found.");
+    const broken = outOfService(chosen, finalDeviceIds);
     if (broken)
       return fail(c, 409, "device_unavailable", `${broken} is out of service. Pick another device or return it to service first.`);
-    const clash = await conflict(c.env.DB, tableId, finalDeviceIds, startIso, endIso, id);
-    if (clash)
-      return fail(c, 409, "clash", `That slot overlaps booking ${clash.code}.`);
+    const tableId = tableOf(chosen);
+    const clash = await conflict(c.env.DB, finalDeviceIds, startIso, endIso, id);
+    if (clash && body.allowOverlap !== true)
+      return fail(c, 409, "clash", `That slot overlaps booking ${clash.code}.`, clash);
     const program = loyaltyProgram(settings);
     let loyaltyCustomerId = row.loyalty_customer_id;
     if (body.loyaltyCode !== undefined) {
@@ -3754,14 +3858,17 @@ function registerStage4(app) {
     ];
     if (deviceIds) {
       statements.push(c.env.DB.prepare("DELETE FROM booking_devices WHERE booking_id = ?").bind(id));
-      const rates = new Map(available.map((device) => [device.id, device.hourly_rate_minor]));
+      const rates = new Map(chosen.map((device) => [device.id, device.hourly_rate_minor]));
       for (const deviceId of deviceIds)
         statements.push(c.env.DB.prepare("INSERT INTO booking_devices (booking_id, device_id, hourly_rate_minor) VALUES (?, ?, ?)").bind(id, deviceId, rates.get(deviceId) ?? 0));
     }
     try {
       await c.env.DB.batch(statements);
-    } catch {
-      return fail(c, 409, "booking", "Could not save the booking. Check the slot and devices.");
+    } catch (error) {
+      if (/UNIQUE constraint|duplicate key/i.test(String(error)))
+        return fail(c, 409, "booking", "Could not save the booking. Check the slot and devices.");
+      console.error("booking update failed", error);
+      return fail(c, 500, "server", "The booking could not be saved. Please try again.");
     }
     await audit(c, "booking.update", "bookings", id, row, {
       customerName,
@@ -3786,10 +3893,16 @@ function registerStage4(app) {
     if (!FLOW[action].includes(row.status))
       return fail(c, 409, "transition", `Cannot ${action} a ${row.status} booking.`);
     const target = TARGET[action];
-    if (action === "seat" && row.table_id) {
-      const live = await c.env.DB.prepare(`SELECT id FROM play_sessions WHERE table_id = ? AND status = 'open'`).bind(row.table_id).first();
+    if (action === "seat") {
+      const live = await c.env.DB.prepare(`SELECT d.label
+           FROM booking_devices bd
+           JOIN devices d ON d.id = bd.device_id
+           JOIN session_devices sd ON sd.device_id = bd.device_id AND sd.released_at IS NULL
+           JOIN play_sessions ps ON ps.id = sd.session_id AND ps.status = 'open'
+          WHERE bd.booking_id = ?
+          LIMIT 1`).bind(id).first();
       if (live)
-        return fail(c, 409, "table_live", "The table has an open session; close it first.");
+        return fail(c, 409, "device_live", `${live.label} has an open session; close it first.`);
     }
     const now = nowIso();
     const settings = await getSettings(c.env.DB);
@@ -4021,7 +4134,7 @@ function registerStage1(app) {
     const now = new Date;
     const todayStart = dayStart(settings, localDate(settings, now));
     const todayEnd = new Date(todayStart.getTime() + 86400000);
-    const [liveSessions, deviceSessions, bookingsByTable, bookingSummary] = await Promise.all([
+    const [liveSessions, deviceSessions, bookingsByTable, bookingsByDevice, bookingSummary] = await Promise.all([
       c.env.DB.prepare(`SELECT ps.id, ps.table_id, ps.started_at, ps.planned_end_at, ps.items_amount_minor,
                 ps.customer_name, s.full_name AS staff_name,
                 (SELECT COUNT(*) FROM session_devices sd
@@ -4038,6 +4151,7 @@ function registerStage1(app) {
            JOIN staff s ON s.id = ps.opened_by
           WHERE sd.released_at IS NULL AND ps.status = 'open'`).all(),
       liveBookingsByTable(c.env.DB, new Date(now.getTime() - 3600000).toISOString()),
+      liveBookingsByDevice(c.env.DB, new Date(now.getTime() - 3600000).toISOString()),
       c.env.DB.prepare(`SELECT COUNT(*) AS n, MIN(starts_at) AS next
            FROM bookings
           WHERE status IN ('pending','confirmed','seated')
@@ -4049,7 +4163,8 @@ function registerStage1(app) {
       const row = byDevice.get(device.id);
       return {
         ...device,
-        session: row ? openSessionView(row, settings, now) : null
+        session: row ? openSessionView(row, settings, now) : null,
+        bookings: bookingsByDevice.get(device.id) ?? []
       };
     });
     const liveIds = new Set([
@@ -4437,7 +4552,8 @@ function registerStage1(app) {
     return new Response(object.body, {
       headers: {
         "Content-Type": object.httpMetadata?.contentType || "image/png",
-        "Cache-Control": "private, no-store"
+        "Cache-Control": "private, no-store",
+        "X-Content-Type-Options": "nosniff"
       }
     });
   });
@@ -4533,8 +4649,8 @@ async function evaluateOrderCoupon(db, coupon, orderId, today, options = {}) {
         message: "The order is below this coupon’s minimum subtotal."
       }
     };
-  const raw = coupon.discount_type === "percent" ? Math.round(base * Number(coupon.percent_bp ?? 0) / 1e4) : Number(coupon.fixed_minor ?? 0);
-  const amountMinor = Math.min(base, Math.max(0, raw));
+  const raw2 = coupon.discount_type === "percent" ? Math.round(base * Number(coupon.percent_bp ?? 0) / 1e4) : Number(coupon.fixed_minor ?? 0);
+  const amountMinor = Math.min(base, Math.max(0, raw2));
   if (amountMinor <= 0)
     return {
       ok: false,
@@ -4558,8 +4674,8 @@ var activeSessionCoupon = (db, sessionId) => db.prepare(`SELECT cr.id AS redempt
         LIMIT 1`).bind(sessionId).first();
 var sessionBase = (coupon, charges) => coupon.scope === "all" ? charges.timeMinor + charges.itemsMinor : charges.timeMinor;
 var discountOn = (coupon, base) => {
-  const raw = coupon.discount_type === "percent" ? Math.round(base * Number(coupon.percent_bp ?? 0) / 1e4) : Number(coupon.fixed_minor ?? 0);
-  return Math.min(base, Math.max(0, raw));
+  const raw2 = coupon.discount_type === "percent" ? Math.round(base * Number(coupon.percent_bp ?? 0) / 1e4) : Number(coupon.fixed_minor ?? 0);
+  return Math.min(base, Math.max(0, raw2));
 };
 async function sessionCouponFor(db, sessionId, charges) {
   const applied = await activeSessionCoupon(db, sessionId);
@@ -5143,13 +5259,13 @@ function registerStage2(app) {
     } else if (typedCode) {
       if (!program.enabled)
         return fail(c, 409, "loyalty_disabled", "Enable the loyalty program first.");
-      const card = await loadCustomerByCode(c.env.DB, typedCode);
-      if (!card)
+      const card2 = await loadCustomerByCode(c.env.DB, typedCode);
+      if (!card2)
         return fail(c, 404, "loyalty_card", "No loyalty card matches that code.");
-      if (card.status !== "active")
+      if (card2.status !== "active")
         return fail(c, 409, "loyalty_blocked", "This loyalty card is blocked.");
-      change = card.id === session.loyalty_customer_id ? "kept" : "attached";
-      customerId = card.id;
+      change = card2.id === session.loyalty_customer_id ? "kept" : "attached";
+      customerId = card2.id;
     } else if (codeGiven) {
       customerId = null;
       change = "detached";
@@ -5340,7 +5456,7 @@ function registerStage2(app) {
         WHERE ps.id = ?`).bind(id).first();
     if (!row)
       return fail(c, 404, "session", "Session not found.");
-    const order = await openOrder(c.env.DB, id);
+    const order2 = await openOrder(c.env.DB, id);
     const [devices, menu, settings, availableDevices, moveTables] = await Promise.all([
       c.env.DB.prepare(`SELECT sd.id, sd.device_id, sd.hourly_rate_minor, sd.added_at,
                 d.label, t.code AS type_code
@@ -5351,12 +5467,8 @@ function registerStage2(app) {
           ORDER BY sd.added_at`).bind(id).all(),
       c.env.DB.prepare(`SELECT p.id, p.name, p.price_minor, c.name AS category
            FROM products p JOIN product_categories c ON c.id = p.category_id
-           LEFT JOIN (SELECT product_id, SUM(qty) AS qty
-                        FROM order_items
-                       WHERE product_id IS NOT NULL AND status = 'active'
-                       GROUP BY product_id) sold ON sold.product_id = p.id
           WHERE p.available = 1 AND p.deleted_at IS NULL
-          ORDER BY COALESCE(sold.qty, 0) DESC, c.sort_order, p.sort_order, p.name COLLATE NOCASE`).all(),
+          ORDER BY p.sort_order, p.name COLLATE NOCASE`).all(),
       getSettings(c.env.DB),
       c.env.DB.prepare(`SELECT d.id, d.label, t.code AS type_code, t.hourly_rate_minor
            FROM devices d
@@ -5372,9 +5484,9 @@ function registerStage2(app) {
             )
           ORDER BY ct.sort_order, ct.name`).all()
     ]);
-    const itemRows = order ? await c.env.DB.prepare(`SELECT id, seq, name_snapshot, category_snapshot, qty, unit_price_minor,
+    const itemRows = order2 ? await c.env.DB.prepare(`SELECT id, seq, name_snapshot, category_snapshot, qty, unit_price_minor,
                   line_total_minor, status, void_reason, created_at
-             FROM order_items WHERE order_id = ? ORDER BY seq`).bind(order).all() : { results: [] };
+             FROM order_items WHERE order_id = ? ORDER BY seq`).bind(order2).all() : { results: [] };
     const [paymentsResult, receiptRow, couponRow] = await Promise.all([
       c.env.DB.prepare(`SELECT p.id, p.amount_minor, p.direction, p.kind, p.method, p.reference,
                 p.created_at, st.full_name AS taken_by_name
@@ -5671,24 +5783,56 @@ function registerStage2(app) {
     });
     return c.json({ table });
   });
+  app.post("/api/sessions/:id/extend", async (c) => {
+    const session = await c.env.DB.prepare(`SELECT id, status, started_at, planned_end_at FROM play_sessions WHERE id = ?`).bind(c.req.param("id")).first();
+    if (!session)
+      return fail(c, 404, "session", "Session not found.");
+    if (session.status !== "open")
+      return fail(c, 409, "closed", "This session is already closed.");
+    const settings = await getSettings(c.env.DB);
+    if (!settings)
+      return fail(c, 503, "settings", "Settings are missing.");
+    const body = await c.req.json().catch(() => null);
+    const minutes = Number(body?.minutes);
+    if (!Number.isInteger(minutes) || minutes < 15 || minutes > 240)
+      return fail(c, 400, "minutes", "Add between 15 and 240 minutes.");
+    const now = Date.now();
+    const planned = session.planned_end_at ? new Date(session.planned_end_at).getTime() : NaN;
+    const base = Number.isFinite(planned) && planned > now ? planned : now;
+    const started = new Date(session.started_at).getTime();
+    const limit = started + settings.max_session_minutes * 60000;
+    const next = base + minutes * 60000;
+    if (next > limit)
+      return fail(c, 400, "minutes", `The planned end cannot pass the ${settings.max_session_minutes}-minute maximum.`);
+    const plannedEndAt = new Date(next).toISOString();
+    await c.env.DB.prepare(`UPDATE play_sessions SET planned_end_at = ?, updated_at = ?
+        WHERE id = ? AND status = 'open'`).bind(plannedEndAt, nowIso(), session.id).run();
+    await audit(c, "session.extend", "play_sessions", session.id, { plannedEndAt: session.planned_end_at }, { plannedEndAt, addedMinutes: minutes });
+    return c.json({ plannedEndAt });
+  });
   app.post("/api/sessions/:id/cancel", async (c) => {
     const staff = c.get("staff");
     const id = c.req.param("id");
     const session = await c.env.DB.prepare(`SELECT ps.id, ps.status, ps.paid_minor,
-              (SELECT COUNT(*) FROM payments p
-                WHERE p.session_id = ps.id AND p.voided_at IS NULL) AS payments
+              (SELECT COALESCE(SUM(CASE WHEN p.direction = 1
+                                        THEN p.amount_minor ELSE -p.amount_minor END), 0)
+                 FROM payments p
+                WHERE p.session_id = ps.id AND p.voided_at IS NULL) AS net_paid,
+              (SELECT p.method FROM payments p
+                WHERE p.session_id = ps.id AND p.voided_at IS NULL
+                ORDER BY p.created_at DESC LIMIT 1) AS last_method
          FROM play_sessions ps WHERE ps.id = ?`).bind(id).first();
     if (!session)
       return fail(c, 404, "session", "Session not found.");
     if (session.status !== "open")
       return fail(c, 409, "closed", "This session is already closed.");
-    if (Number(session.payments) > 0 || Number(session.paid_minor) > 0)
-      return fail(c, 409, "paid", "This session has a payment; close it instead.");
     const body = await c.req.json().catch(() => null);
     const reason = typeof body?.reason === "string" ? body.reason.trim().slice(0, 160) : "";
+    const refundMinor = Math.max(0, Number(session.net_paid) || 0);
+    const method = isPaymentMethod(body?.method) ? body.method : isPaymentMethod(session.last_method) ? session.last_method : "cash";
     const now = nowIso();
     try {
-      await c.env.DB.batch([
+      const statements = [
         c.env.DB.prepare(`UPDATE play_sessions
               SET status = 'void', ended_at = ?, closed_by = ?, close_reason = 'void',
                   billed_minutes = 0, time_amount_minor = 0, items_amount_minor = 0,
@@ -5706,14 +5850,26 @@ function registerStage2(app) {
               AND status = 'active'`).bind(staff.id, now, reason || "Session cancelled", now, id),
         c.env.DB.prepare(`UPDATE queue_entries
               SET status = 'waiting', session_id = NULL, seated_at = NULL, updated_at = ?
-            WHERE session_id = ? AND status = 'seated'`).bind(now, id)
-      ]);
+            WHERE session_id = ? AND status = 'seated'`).bind(now, id),
+        c.env.DB.prepare(`UPDATE coupons SET used_count = CASE WHEN used_count > 0 THEN used_count - 1 ELSE 0 END,
+             updated_at = ?
+            WHERE id IN (SELECT coupon_id FROM coupon_redemptions
+                          WHERE session_id = ? AND voided_at IS NULL)`).bind(now, id),
+        c.env.DB.prepare(`UPDATE coupon_redemptions SET voided_at = ?
+            WHERE session_id = ? AND voided_at IS NULL`).bind(now, id)
+      ];
+      if (refundMinor > 0)
+        statements.push(c.env.DB.prepare(`INSERT INTO payments
+               (id, session_id, amount_minor, direction, kind, method, note,
+                taken_by, approved_by, created_at)
+             VALUES (?, ?, ?, -1, 'refund', ?, ?, ?, ?, ?)`).bind(crypto.randomUUID(), id, refundMinor, method, reason || "Session cancelled", staff.id, null, now));
+      await c.env.DB.batch(statements);
     } catch (error) {
       console.error("session cancel failed", error);
       return fail(c, 409, "cancel", "Could not cancel the session. Please retry.");
     }
-    await audit(c, "session.cancel", "play_sessions", id, { status: "open" }, { status: "void", reason: reason || null });
-    return c.json({ cancelled: true });
+    await audit(c, "session.cancel", "play_sessions", id, { status: "open" }, { status: "void", reason: reason || null, refundMinor, method });
+    return c.json({ cancelled: true, refundMinor });
   });
 }
 
@@ -6316,9 +6472,9 @@ function registerReceiptDelete(app) {
     if (sessionId)
       session = await c.env.DB.prepare("SELECT * FROM play_sessions WHERE id = ?").bind(sessionId).first();
     if (!session && typeof receipt.order_id === "string") {
-      const order = await c.env.DB.prepare("SELECT * FROM orders WHERE id = ?").bind(receipt.order_id).first();
-      if (order && typeof order.session_id === "string") {
-        sessionId = order.session_id;
+      const order2 = await c.env.DB.prepare("SELECT * FROM orders WHERE id = ?").bind(receipt.order_id).first();
+      if (order2 && typeof order2.session_id === "string") {
+        sessionId = order2.session_id;
         session = await c.env.DB.prepare("SELECT * FROM play_sessions WHERE id = ?").bind(sessionId).first();
       }
     }
@@ -6327,7 +6483,7 @@ function registerReceiptDelete(app) {
     const body = await c.req.json().catch(() => null);
     const reason = typeof body?.reason === "string" && body.reason.trim() ? body.reason.trim().slice(0, 200) : null;
     const orders = unique((sessionId ? await rows(c.env.DB, "SELECT * FROM orders WHERE session_id = ?", sessionId) : []).concat(typeof receipt.order_id === "string" ? await rows(c.env.DB, "SELECT * FROM orders WHERE id = ?", receipt.order_id) : []));
-    const orderIds = orders.map((order) => String(order.id));
+    const orderIds = orders.map((order2) => String(order2.id));
     const orderMarks = marks(orderIds.length);
     const receipts = unique([receipt].concat(sessionId ? await rows(c.env.DB, "SELECT * FROM receipts WHERE session_id = ?", sessionId) : [], orderIds.length ? await rows(c.env.DB, `SELECT * FROM receipts WHERE order_id IN (${orderMarks})`, ...orderIds) : []));
     const receiptIds = receipts.map((row) => String(row.id));
@@ -6455,9 +6611,11 @@ var baseSelect2 = `
   SELECT q.id, q.name, q.phone, q.party_size, q.notes, q.status, q.session_id,
          q.created_by, q.created_at, q.updated_at, q.seated_at,
          q.loyalty_customer_id, lc.card_code AS loyalty_card_code,
+         q.device_id, d.label AS device_label,
          lc.name AS loyalty_customer_name, s.full_name AS staff_name
     FROM queue_entries q
     LEFT JOIN loyalty_customers lc ON lc.id = q.loyalty_customer_id
+    LEFT JOIN devices d ON d.id = q.device_id
     JOIN staff s ON s.id = q.created_by`;
 var entryView = (row, ticket) => ({
   id: row.id,
@@ -6472,6 +6630,7 @@ var entryView = (row, ticket) => ({
     cardCode: row.loyalty_card_code ?? "",
     customerName: row.loyalty_customer_name ?? ""
   } : null,
+  device: row.device_id ? { id: row.device_id, label: row.device_label ?? "" } : null,
   createdAt: row.created_at,
   seatedAt: row.seated_at,
   sessionId: row.session_id,
@@ -6516,19 +6675,42 @@ async function cardFor(db, settings, value) {
     return { ok: false, status: 409, code: "loyalty_blocked", message: "This loyalty card is blocked." };
   return { ok: true, card };
 }
+async function deviceFor(db, value) {
+  const id = typeof value === "string" ? value.trim() : "";
+  if (!id)
+    return { ok: true, device: null };
+  const row = await db.prepare("SELECT id, label FROM devices WHERE id = ? AND deleted_at IS NULL").bind(id).first();
+  if (!row)
+    return { ok: false, code: "queue_device", message: "That device does not exist." };
+  return { ok: true, device: row };
+}
 function registerQueue(app) {
   app.get("/api/queue", async (c) => {
     const settings = await getSettings(c.env.DB);
     if (!settings)
       return fail(c, 503, "settings", "Settings are missing.");
-    const rows = await c.env.DB.prepare(`${baseSelect2} WHERE q.status = 'waiting' ORDER BY q.created_at`).all();
-    const entries = (rows.results ?? []).map((row, index) => entryView(row, index + 1));
+    const rows2 = await c.env.DB.prepare(`${baseSelect2} WHERE q.status = 'waiting' ORDER BY q.created_at`).all();
+    const entries = (rows2.results ?? []).map((row, index) => entryView(row, index + 1));
     const todayStart = dayStart(settings, localDate(settings));
     const seated = await c.env.DB.prepare(`SELECT COUNT(*) AS n FROM queue_entries WHERE status = 'seated' AND seated_at >= ?`).bind(todayStart.toISOString()).first();
+    const deviceRows = await c.env.DB.prepare(`SELECT d.id, d.label, t.code AS type_code,
+              EXISTS (
+                SELECT 1 FROM session_devices sd
+                 WHERE sd.device_id = d.id AND sd.released_at IS NULL
+              ) AS busy
+         FROM devices d JOIN device_types t ON t.id = d.device_type_id
+        WHERE d.deleted_at IS NULL AND d.status <> 'retired'
+        ORDER BY t.sort_order, d.label`).all();
     return c.json({
       entries,
       seatedToday: Number(seated?.n ?? 0),
-      loyaltyEnabled: loyaltyProgram(settings).enabled
+      loyaltyEnabled: loyaltyProgram(settings).enabled,
+      devices: (deviceRows.results ?? []).map((device) => ({
+        id: device.id,
+        label: device.label,
+        typeCode: device.type_code,
+        busy: Number(device.busy) === 1
+      }))
     });
   });
   app.post("/api/queue", async (c) => {
@@ -6545,17 +6727,21 @@ function registerQueue(app) {
     const card = await cardFor(c.env.DB, settings, body.loyaltyCode);
     if (!card.ok)
       return fail(c, card.status, card.code, card.message);
+    const device = await deviceFor(c.env.DB, body.deviceId);
+    if (!device.ok)
+      return fail(c, 400, device.code, device.message);
     const id = crypto.randomUUID();
     const now = nowIso();
     await c.env.DB.prepare(`INSERT INTO queue_entries
-         (id, name, phone, party_size, notes, loyalty_customer_id, status,
-          created_by, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, 'waiting', ?, ?, ?)`).bind(id, draft.draft.name, draft.draft.phone, draft.draft.partySize, draft.draft.notes, card.card?.id ?? null, staff.id, now, now).run();
+         (id, name, phone, party_size, notes, loyalty_customer_id, device_id,
+          status, created_by, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'waiting', ?, ?, ?)`).bind(id, draft.draft.name, draft.draft.phone, draft.draft.partySize, draft.draft.notes, card.card?.id ?? null, device.device?.id ?? null, staff.id, now, now).run();
     await audit(c, "queue.create", "queue_entries", id, null, {
       name: draft.draft.name,
       phone: draft.draft.phone,
       partySize: draft.draft.partySize,
-      loyalty: card.card?.card_code ?? null
+      loyalty: card.card?.card_code ?? null,
+      device: device.device?.label ?? null
     });
     const row = await c.env.DB.prepare(`${baseSelect2} WHERE q.id = ?`).bind(id).first();
     return c.json({ entry: row ? entryView(row, await ticketOf(c.env.DB, row.created_at)) : null }, 201);
@@ -6583,16 +6769,30 @@ function registerQueue(app) {
         return fail(c, card.status, card.code, card.message);
       loyaltyCustomerId = card.card?.id ?? null;
     }
+    let deviceId = row.device_id;
+    if (body.deviceId !== undefined) {
+      const device = await deviceFor(c.env.DB, body.deviceId);
+      if (!device.ok)
+        return fail(c, 400, device.code, device.message);
+      deviceId = device.device?.id ?? null;
+    }
     await c.env.DB.prepare(`UPDATE queue_entries
           SET name = ?, phone = ?, party_size = ?, notes = ?,
-              loyalty_customer_id = ?, updated_at = ?
-        WHERE id = ? AND status = 'waiting'`).bind(draft.draft.name, draft.draft.phone, draft.draft.partySize, draft.draft.notes, loyaltyCustomerId, nowIso(), id).run();
-    await audit(c, "queue.update", "queue_entries", id, { name: row.name, phone: row.phone, partySize: Number(row.party_size), notes: row.notes }, {
+              loyalty_customer_id = ?, device_id = ?, updated_at = ?
+        WHERE id = ? AND status = 'waiting'`).bind(draft.draft.name, draft.draft.phone, draft.draft.partySize, draft.draft.notes, loyaltyCustomerId, deviceId, nowIso(), id).run();
+    await audit(c, "queue.update", "queue_entries", id, {
+      name: row.name,
+      phone: row.phone,
+      partySize: Number(row.party_size),
+      notes: row.notes,
+      device: row.device_label
+    }, {
       name: draft.draft.name,
       phone: draft.draft.phone,
       partySize: draft.draft.partySize,
       notes: draft.draft.notes,
-      loyalty: loyaltyCustomerId
+      loyalty: loyaltyCustomerId,
+      device: deviceId
     });
     const updated = await c.env.DB.prepare(`${baseSelect2} WHERE q.id = ?`).bind(id).first();
     return c.json({
@@ -6663,11 +6863,11 @@ function registerStaffAdmin(app) {
     if (!canManage(c.get("staff")))
       return fail(c, 403, "role", "Only an admin can see staff.");
     const now = nowIso();
-    const rows = await c.env.DB.prepare(`${staffSelect}
+    const rows2 = await c.env.DB.prepare(`${staffSelect}
         WHERE s.deleted_at IS NULL
         ORDER BY CASE s.role WHEN 'superadmin' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END,
                  s.full_name COLLATE NOCASE`).bind(now).all();
-    return c.json({ staff: (rows.results ?? []).map((row) => staffView(row, now)) });
+    return c.json({ staff: (rows2.results ?? []).map((row) => staffView(row, now)) });
   });
   app.post("/api/admin/staff", async (c) => {
     const actor = c.get("staff");
@@ -6905,7 +7105,8 @@ var productView = (row) => ({
   name: row.name,
   priceMinor: row.price_minor,
   available: Boolean(row.available),
-  categoryId: row.category_id
+  categoryId: row.category_id,
+  category: row.category ?? ""
 });
 function registerMenu(app) {
   app.get("/api/admin/menu", async (c) => {
@@ -6914,17 +7115,17 @@ function registerMenu(app) {
     const [settings, categories, products] = await Promise.all([
       getSettings(c.env.DB),
       c.env.DB.prepare("SELECT id, name, name_en, kind, active, sort_order FROM product_categories ORDER BY sort_order, name").all(),
-      c.env.DB.prepare(`SELECT id, category_id, name, price_minor, available, sort_order
-           FROM products
-          WHERE deleted_at IS NULL
-          ORDER BY sort_order, name COLLATE NOCASE`).all()
+      c.env.DB.prepare(`SELECT p.id, p.category_id, p.name, p.price_minor, p.available, p.sort_order,
+                c.name AS category
+           FROM products p
+           JOIN product_categories c ON c.id = p.category_id
+          WHERE p.deleted_at IS NULL
+          ORDER BY p.sort_order, p.name COLLATE NOCASE`).all()
     ]);
-    const byCategory = new Map;
-    for (const product of products.results ?? []) {
-      const list = byCategory.get(product.category_id) ?? [];
-      list.push(productView(product));
-      byCategory.set(product.category_id, list);
-    }
+    const rows2 = products.results ?? [];
+    const counts = new Map;
+    for (const product of rows2)
+      counts.set(product.category_id, (counts.get(product.category_id) ?? 0) + 1);
     return c.json({
       categories: (categories.results ?? []).map((category) => ({
         id: category.id,
@@ -6932,13 +7133,37 @@ function registerMenu(app) {
         nameEn: category.name_en,
         kind: category.kind,
         active: Boolean(category.active),
-        products: byCategory.get(category.id) ?? []
+        count: counts.get(category.id) ?? 0
       })),
+      products: rows2.map(productView),
       currency: {
         symbol: settings?.currency_symbol ?? "ل.س",
         decimals: settings?.currency_decimals ?? 0
       }
     });
+  });
+  app.patch("/api/admin/menu/order", async (c) => {
+    if (!canManage(c.get("staff")))
+      return fail(c, 403, "role", "Only an admin can reorder menu items.");
+    const body = await c.req.json().catch(() => null);
+    const ids = Array.isArray(body?.ids) ? body.ids : null;
+    if (!ids || ids.length > 500 || ids.some((id) => typeof id !== "string"))
+      return fail(c, 400, "order", "Send the item ids in their new order.");
+    const current = await c.env.DB.prepare(`SELECT id, name FROM products
+        WHERE deleted_at IS NULL
+        ORDER BY sort_order, name COLLATE NOCASE`).all();
+    const rows2 = current.results ?? [];
+    if (!rows2.length)
+      return fail(c, 404, "menu", "The menu has no items yet.");
+    const known = new Set(rows2.map((row) => row.id));
+    const seen = new Set(ids);
+    if (seen.size !== ids.length || ids.length !== rows2.length || !ids.every((id) => known.has(id)))
+      return fail(c, 409, "order", "The menu changed. Reload it and try again.");
+    const now = nowIso();
+    await c.env.DB.batch(ids.map((id, index) => c.env.DB.prepare("UPDATE products SET sort_order = ?, updated_at = ? WHERE id = ?").bind(index, now, id)));
+    const nameOf = new Map(rows2.map((row) => [row.id, row.name]));
+    await audit(c, "menu.reorder", "products", "menu", { order: rows2.map((row) => row.name) }, { order: ids.map((id) => nameOf.get(id)) });
+    return c.json({ ok: true });
   });
   app.post("/api/admin/products", async (c) => {
     if (!canManage(c.get("staff")))
@@ -6962,7 +7187,7 @@ function registerMenu(app) {
     await c.env.DB.prepare(`INSERT INTO products
          (id, category_id, name, price_minor, available, taxable, sort_order, created_at, updated_at)
        VALUES (?, ?, ?, ?, ?, 1,
-         (SELECT COALESCE(MAX(sort_order), 0) + 1 FROM products WHERE category_id = ?), ?, ?)`).bind(id, categoryId, name, priceMinor, available, categoryId, now, now).run();
+         (SELECT COALESCE(MAX(sort_order), 0) + 1 FROM products WHERE deleted_at IS NULL), ?, ?)`).bind(id, categoryId, name, priceMinor, available, now, now).run();
     await audit(c, "product.create", "products", id, null, {
       name,
       categoryId,
@@ -7120,12 +7345,8 @@ async function board(db, staff, settings) {
     db.prepare(`SELECT p.id, p.name, p.price_minor, p.category_id, c.name AS category
            FROM products p
            JOIN product_categories c ON c.id = p.category_id
-           LEFT JOIN (SELECT product_id, SUM(qty) AS qty
-                        FROM order_items
-                       WHERE product_id IS NOT NULL AND status = 'active'
-                       GROUP BY product_id) sold ON sold.product_id = p.id
           WHERE p.available = 1 AND p.deleted_at IS NULL AND c.active = 1
-          ORDER BY c.sort_order, COALESCE(sold.qty, 0) DESC, p.sort_order, p.name COLLATE NOCASE`).all(),
+          ORDER BY p.sort_order, p.name COLLATE NOCASE`).all(),
     db.prepare(`SELECT id, name, zone FROM cafe_tables
           WHERE deleted_at IS NULL AND active = 1 ORDER BY sort_order, name`).all(),
     db.prepare(`SELECT COUNT(*) AS n FROM receipts WHERE kind = 'order' AND seq_date = ?`).bind(today).first()
@@ -7136,25 +7357,25 @@ async function board(db, staff, settings) {
     list.push(item);
     byOrder.set(item.order_id, list);
   }
-  const coupons = await Promise.all((openOrders.results ?? []).map((order) => activeCoupon(db, order.id)));
+  const coupons = await Promise.all((openOrders.results ?? []).map((order2) => activeCoupon(db, order2.id)));
   return {
-    orders: (openOrders.results ?? []).map((order, index) => ({
-      id: order.id,
-      kind: order.kind,
-      status: order.status,
-      tableId: order.table_id,
-      tableName: order.table_name,
-      createdAt: order.created_at,
-      settledAt: order.settled_at,
-      createdBy: order.created_by_name,
-      itemsCount: (byOrder.get(order.id) ?? []).filter((item) => item.status === "active").length,
-      subtotalMinor: order.subtotal_minor,
-      discountMinor: order.order_discount_minor,
-      taxMinor: order.tax_minor,
-      totalMinor: order.total_minor,
-      paidMinor: order.paid_minor,
-      coupon: coupons[index] ? { code: coupons[index].code, amountMinor: order.order_discount_minor } : null,
-      items: (byOrder.get(order.id) ?? []).map(itemView2)
+    orders: (openOrders.results ?? []).map((order2, index) => ({
+      id: order2.id,
+      kind: order2.kind,
+      status: order2.status,
+      tableId: order2.table_id,
+      tableName: order2.table_name,
+      createdAt: order2.created_at,
+      settledAt: order2.settled_at,
+      createdBy: order2.created_by_name,
+      itemsCount: (byOrder.get(order2.id) ?? []).filter((item) => item.status === "active").length,
+      subtotalMinor: order2.subtotal_minor,
+      discountMinor: order2.order_discount_minor,
+      taxMinor: order2.tax_minor,
+      totalMinor: order2.total_minor,
+      paidMinor: order2.paid_minor,
+      coupon: coupons[index] ? { code: coupons[index].code, amountMinor: order2.order_discount_minor } : null,
+      items: (byOrder.get(order2.id) ?? []).map(itemView2)
     })),
     recent: (recent.results ?? []).map((row) => ({
       receiptId: row.receipt_id,
@@ -7220,10 +7441,10 @@ function registerOrders(app) {
     const settings = await getSettings(c.env.DB);
     if (!settings)
       return fail(c, 503, "settings", "Settings are missing.");
-    const order = await loadOrder(c.env.DB, c.req.param("id"));
-    if (!order)
+    const order2 = await loadOrder(c.env.DB, c.req.param("id"));
+    if (!order2)
       return fail(c, 404, "order", "Order not found.");
-    if (order.status !== "open")
+    if (order2.status !== "open")
       return fail(c, 409, "order_closed", "This order is closed.");
     const body = await c.req.json().catch(() => null);
     const qty = Number(body?.qty ?? 1);
@@ -7262,10 +7483,10 @@ function registerOrders(app) {
           unit_price_minor, line_discount_minor, line_total_minor, note,
           status, added_by, created_at, updated_at)
        SELECT ?, ?, COALESCE(MAX(seq), 0) + 1, ?, ?, ?, ?, ?, 0, ?, ?, 'active', ?, ?, ?
-         FROM order_items WHERE order_id = ?`).bind(id, order.id, productId, name, category, qty, price, price * qty, note, staff.id, now, now, order.id).run();
-    await refreshOrderCoupon(c.env.DB, order.id, localDate(settings));
+         FROM order_items WHERE order_id = ?`).bind(id, order2.id, productId, name, category, qty, price, price * qty, note, staff.id, now, now, order2.id).run();
+    await refreshOrderCoupon(c.env.DB, order2.id, localDate(settings));
     await audit(c, "order.item_add", "order_items", id, null, {
-      orderId: order.id,
+      orderId: order2.id,
       name,
       qty,
       unitPriceMinor: price
@@ -7278,14 +7499,14 @@ function registerOrders(app) {
     const settings = await getSettings(c.env.DB);
     if (!settings)
       return fail(c, 503, "settings", "Settings are missing.");
-    const order = await loadOrder(c.env.DB, c.req.param("id"));
-    if (!order)
+    const order2 = await loadOrder(c.env.DB, c.req.param("id"));
+    if (!order2)
       return fail(c, 404, "order", "Order not found.");
-    if (order.status !== "open")
+    if (order2.status !== "open")
       return fail(c, 409, "order_closed", "This order is closed.");
     const itemId = c.req.param("itemId");
     const item = await c.env.DB.prepare(`SELECT id, status, name_snapshot, line_total_minor
-         FROM order_items WHERE id = ? AND order_id = ?`).bind(itemId, order.id).first();
+         FROM order_items WHERE id = ? AND order_id = ?`).bind(itemId, order2.id).first();
     if (!item)
       return fail(c, 404, "item", "Item not found.");
     if (item.status === "void")
@@ -7298,7 +7519,7 @@ function registerOrders(app) {
     const now = nowIso();
     await c.env.DB.prepare(`UPDATE order_items SET status = 'void', voided_by = ?, voided_at = ?, void_reason = ?,
          approval_by = ?, updated_at = ? WHERE id = ?`).bind(c.get("staff").id, now, reason, approval.approvedBy, now, itemId).run();
-    await refreshOrderCoupon(c.env.DB, order.id, localDate(settings));
+    await refreshOrderCoupon(c.env.DB, order2.id, localDate(settings));
     await audit(c, "order.item_void", "order_items", itemId, { status: "active" }, {
       status: "void",
       reason,
@@ -7312,22 +7533,22 @@ function registerOrders(app) {
     const settings = await getSettings(c.env.DB);
     if (!settings)
       return fail(c, 503, "settings", "Settings are missing.");
-    const order = await loadOrder(c.env.DB, c.req.param("id"));
-    if (!order)
+    const order2 = await loadOrder(c.env.DB, c.req.param("id"));
+    if (!order2)
       return fail(c, 404, "order", "Order not found.");
-    if (order.status !== "open")
+    if (order2.status !== "open")
       return fail(c, 409, "order_closed", "This order is closed.");
     const body = await c.req.json().catch(() => null);
     const code = typeof body?.code === "string" ? body.code.trim() : "";
     if (!code)
       return fail(c, 400, "coupon_code", "Enter the coupon code.");
-    const existing = await activeCoupon(c.env.DB, order.id);
+    const existing = await activeCoupon(c.env.DB, order2.id);
     if (existing)
       return fail(c, 409, "coupon_applied", "This order already has a coupon; remove it first.");
     const coupon = await loadCouponByCode(c.env.DB, code);
     if (!coupon)
       return fail(c, 404, "coupon_invalid", "No coupon matches that code.");
-    const evaluation = await evaluateOrderCoupon(c.env.DB, coupon, order.id, localDate(settings));
+    const evaluation = await evaluateOrderCoupon(c.env.DB, coupon, order2.id, localDate(settings));
     if (!evaluation.ok)
       return fail(c, 409, evaluation.error.code, evaluation.error.message);
     const redemptionId = crypto.randomUUID();
@@ -7335,12 +7556,12 @@ function registerOrders(app) {
     await c.env.DB.batch([
       c.env.DB.prepare(`INSERT INTO coupon_redemptions
            (id, coupon_id, order_id, amount_minor, lines_json, redeemed_by, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`).bind(redemptionId, coupon.id, order.id, evaluation.amountMinor, JSON.stringify(evaluation.lines), c.get("staff").id, now),
+         VALUES (?, ?, ?, ?, ?, ?, ?)`).bind(redemptionId, coupon.id, order2.id, evaluation.amountMinor, JSON.stringify(evaluation.lines), c.get("staff").id, now),
       c.env.DB.prepare("UPDATE coupons SET used_count = used_count + 1 WHERE id = ?").bind(coupon.id),
-      c.env.DB.prepare("UPDATE orders SET order_discount_minor = ?, updated_at = ? WHERE id = ?").bind(evaluation.amountMinor, now, order.id)
+      c.env.DB.prepare("UPDATE orders SET order_discount_minor = ?, updated_at = ? WHERE id = ?").bind(evaluation.amountMinor, now, order2.id)
     ]);
-    await recomputeOrder(c.env.DB, order.id);
-    await audit(c, "coupon.redeem", "orders", order.id, null, {
+    await recomputeOrder(c.env.DB, order2.id);
+    await audit(c, "coupon.redeem", "orders", order2.id, null, {
       couponId: coupon.id,
       code: coupon.code,
       amountMinor: evaluation.amountMinor
@@ -7351,18 +7572,18 @@ function registerOrders(app) {
     const settings = await getSettings(c.env.DB);
     if (!settings)
       return fail(c, 503, "settings", "Settings are missing.");
-    const order = await loadOrder(c.env.DB, c.req.param("id"));
-    if (!order)
+    const order2 = await loadOrder(c.env.DB, c.req.param("id"));
+    if (!order2)
       return fail(c, 404, "order", "Order not found.");
-    if (order.status !== "open")
+    if (order2.status !== "open")
       return fail(c, 409, "order_closed", "This order is closed.");
-    const applied = await activeCoupon(c.env.DB, order.id);
+    const applied = await activeCoupon(c.env.DB, order2.id);
     if (!applied)
       return fail(c, 404, "coupon", "This order has no coupon.");
     await releaseRedemption(c.env.DB, applied.redemption_id, applied.id);
-    await c.env.DB.prepare("UPDATE orders SET order_discount_minor = 0, updated_at = ? WHERE id = ?").bind(nowIso(), order.id).run();
-    await recomputeOrder(c.env.DB, order.id);
-    await audit(c, "coupon.remove", "orders", order.id, { code: applied.code }, null);
+    await c.env.DB.prepare("UPDATE orders SET order_discount_minor = 0, updated_at = ? WHERE id = ?").bind(nowIso(), order2.id).run();
+    await recomputeOrder(c.env.DB, order2.id);
+    await audit(c, "coupon.remove", "orders", order2.id, { code: applied.code }, null);
     return c.json({ board: await board(c.env.DB, c.get("staff"), settings) });
   });
   app.post("/api/orders/:id/settle", async (c) => {
@@ -7370,19 +7591,19 @@ function registerOrders(app) {
     const settings = await getSettings(c.env.DB);
     if (!settings)
       return fail(c, 503, "settings", "Settings are missing.");
-    const order = await loadOrder(c.env.DB, c.req.param("id"));
-    if (!order)
+    const order2 = await loadOrder(c.env.DB, c.req.param("id"));
+    if (!order2)
       return fail(c, 404, "order", "Order not found.");
-    if (order.status !== "open")
+    if (order2.status !== "open")
       return fail(c, 409, "order_closed", "This order is already closed.");
-    await refreshOrderCoupon(c.env.DB, order.id, localDate(settings));
-    const fresh = await loadOrder(c.env.DB, order.id);
+    await refreshOrderCoupon(c.env.DB, order2.id, localDate(settings));
+    const fresh = await loadOrder(c.env.DB, order2.id);
     if (!fresh)
       return fail(c, 404, "order", "Order not found.");
     const body = await c.req.json().catch(() => null);
     const rawTenders = Array.isArray(body?.payments) ? body.payments : null;
     const itemsResult = await c.env.DB.prepare(`SELECT seq, name_snapshot, qty, unit_price_minor, line_total_minor
-         FROM order_items WHERE order_id = ? AND status = 'active' ORDER BY seq`).bind(order.id).all();
+         FROM order_items WHERE order_id = ? AND status = 'active' ORDER BY seq`).bind(order2.id).all();
     const items = (itemsResult.results ?? []).map((item) => ({
       seq: item.seq,
       name: item.name_snapshot,
@@ -7489,27 +7710,27 @@ function registerOrders(app) {
     };
     const statements = [
       c.env.DB.prepare(`UPDATE orders SET status = 'settled', settled_at = ?, paid_minor = ?,
-           total_minor = ?, updated_at = ? WHERE id = ?`).bind(now, totalMinor, totalMinor, now, order.id),
+           total_minor = ?, updated_at = ? WHERE id = ?`).bind(now, totalMinor, totalMinor, now, order2.id),
       c.env.DB.prepare(`INSERT INTO receipts
            (id, kind, number, seq_date, seq_no, order_id, subtotal_minor,
             item_discount_minor, order_discount_minor, tax_minor, total_minor,
             paid_minor, refund_minor, currency, payload_json, issued_by, issued_at,
             loyalty_customer_id, loyalty_discount_minor, loyalty_reward_used)
-         VALUES (?, 'order', ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)`).bind(receiptId, seq.number, seq.seqDate, seq.seqNo, order.id, fresh.subtotal_minor, fresh.order_discount_minor, fresh.tax_minor, totalMinor, totalMinor, settings.currency, JSON.stringify(payload), staff.id, now, ticket?.customerId ?? null, loyaltyDiscount, ticket?.rewardUsed ?? 0)
+         VALUES (?, 'order', ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)`).bind(receiptId, seq.number, seq.seqDate, seq.seqNo, order2.id, fresh.subtotal_minor, fresh.order_discount_minor, fresh.tax_minor, totalMinor, totalMinor, settings.currency, JSON.stringify(payload), staff.id, now, ticket?.customerId ?? null, loyaltyDiscount, ticket?.rewardUsed ?? 0)
     ];
     if (ticket)
-      statements.push(...loyaltyStatements(c.env.DB, ticket, receiptId, now, { orderId: order.id }));
+      statements.push(...loyaltyStatements(c.env.DB, ticket, receiptId, now, { orderId: order2.id }));
     for (const tender of tenders)
       statements.push(c.env.DB.prepare(`INSERT INTO payments
              (id, order_id, amount_minor, direction, kind, method, reference, taken_by, created_at)
-           VALUES (?, ?, ?, 1, 'settle', ?, ?, ?, ?)`).bind(tender.id, order.id, tender.amountMinor, tender.method, tender.reference, staff.id, now));
+           VALUES (?, ?, ?, 1, 'settle', ?, ?, ?, ?)`).bind(tender.id, order2.id, tender.amountMinor, tender.method, tender.reference, staff.id, now));
     try {
       await c.env.DB.batch(statements);
     } catch (error) {
       console.error("order settle failed", error);
       return fail(c, 409, "settle", "Could not settle the order. Please retry.");
     }
-    await audit(c, "order.settle", "orders", order.id, null, {
+    await audit(c, "order.settle", "orders", order2.id, null, {
       totalMinor,
       payments: tenders.map((tender) => ({
         method: tender.method,
@@ -7537,45 +7758,84 @@ function registerOrders(app) {
     const settings = await getSettings(c.env.DB);
     if (!settings)
       return fail(c, 503, "settings", "Settings are missing.");
-    const order = await loadOrder(c.env.DB, c.req.param("id"));
-    if (!order)
+    const order2 = await loadOrder(c.env.DB, c.req.param("id"));
+    if (!order2)
       return fail(c, 404, "order", "Order not found.");
-    if (order.status !== "open")
+    if (order2.status !== "open")
       return fail(c, 409, "order_closed", "This order is already closed.");
     const body = await c.req.json().catch(() => null);
     const reason = typeof body?.reason === "string" && body.reason.trim() ? body.reason.trim().slice(0, 200) : null;
-    const approval = await requireApproval(c, Number(order.total_minor ?? 0), body?.approvalSecret);
+    const approval = await requireApproval(c, Number(order2.total_minor ?? 0), body?.approvalSecret);
     if (!approval.ok)
       return approval.response;
-    const applied = await activeCoupon(c.env.DB, order.id);
+    const applied = await activeCoupon(c.env.DB, order2.id);
     if (applied)
       await releaseRedemption(c.env.DB, applied.redemption_id, applied.id);
     const now = nowIso();
     await c.env.DB.batch([
       c.env.DB.prepare(`UPDATE orders SET status = 'void', voided_at = ?, void_reason = ?,
-           order_discount_minor = 0, updated_at = ? WHERE id = ?`).bind(now, reason, now, order.id),
+           order_discount_minor = 0, updated_at = ? WHERE id = ?`).bind(now, reason, now, order2.id),
       c.env.DB.prepare(`UPDATE order_items SET status = 'void', voided_at = ?, voided_by = ?,
            void_reason = COALESCE(void_reason, ?), approval_by = ?, updated_at = ?
-         WHERE order_id = ? AND status = 'active'`).bind(now, c.get("staff").id, reason ?? "order void", approval.approvedBy, now, order.id)
+         WHERE order_id = ? AND status = 'active'`).bind(now, c.get("staff").id, reason ?? "order void", approval.approvedBy, now, order2.id)
     ]);
-    await audit(c, "order.void", "orders", order.id, { status: "open" }, {
+    await audit(c, "order.void", "orders", order2.id, { status: "open" }, {
       status: "void",
       reason,
-      totalMinor: order.total_minor,
+      totalMinor: order2.total_minor,
       approvedBy: approval.approvedBy
     });
     return c.json({ board: await board(c.env.DB, c.get("staff"), settings) });
   });
 }
 
+// src/worker/loyaltyDelete.ts
+function loyaltyCardRestoreStatements(db, snapshot) {
+  const statements = [];
+  if (!snapshot?.card?.id)
+    return statements;
+  statements.push(insertRow(db, "loyalty_customers", snapshot.card));
+  for (const entry of snapshot.ledger ?? [])
+    statements.push(insertRow(db, "loyalty_ledger", entry));
+  return statements;
+}
+function registerLoyaltyDelete(app) {
+  app.delete("/api/loyalty/customers/:id", async (c) => {
+    if (c.get("staff").role !== "superadmin")
+      return fail(c, 403, "role", "Only the owner can delete a loyalty card.");
+    const id = c.req.param("id");
+    const card = await c.env.DB.prepare("SELECT * FROM loyalty_customers WHERE id = ?").bind(id).first();
+    if (!card)
+      return fail(c, 404, "loyalty_card", "Loyalty card not found.");
+    const body = await c.req.json().catch(() => null);
+    const reason = typeof body?.reason === "string" && body.reason.trim() ? body.reason.trim().slice(0, 200) : null;
+    const ledger = await c.env.DB.prepare("SELECT * FROM loyalty_ledger WHERE customer_id = ? ORDER BY created_at").bind(id).all();
+    const snapshot = {
+      reason,
+      card,
+      ledger: ledger.results ?? []
+    };
+    try {
+      await c.env.DB.batch([
+        c.env.DB.prepare("UPDATE bookings SET loyalty_customer_id = NULL WHERE loyalty_customer_id = ?").bind(id),
+        c.env.DB.prepare("UPDATE play_sessions SET loyalty_customer_id = NULL WHERE loyalty_customer_id = ?").bind(id),
+        c.env.DB.prepare("UPDATE receipts SET loyalty_customer_id = NULL WHERE loyalty_customer_id = ?").bind(id),
+        c.env.DB.prepare("UPDATE queue_entries SET loyalty_customer_id = NULL WHERE loyalty_customer_id = ?").bind(id),
+        c.env.DB.prepare("DELETE FROM loyalty_ledger WHERE customer_id = ?").bind(id),
+        c.env.DB.prepare("DELETE FROM loyalty_customers WHERE id = ?").bind(id)
+      ]);
+    } catch (error) {
+      console.error("loyalty card delete failed", error);
+      return fail(c, 409, "loyalty_card", "Could not delete the loyalty card. Please retry.");
+    }
+    await audit(c, "loyalty.card_delete", "loyalty_customers", id, snapshot, null);
+    return c.json({ removed: true, name: card.name, cardCode: card.card_code });
+  });
+}
+
 // src/worker/reports.ts
 var DAY_MS = 86400000;
 var num = (value) => Number(value ?? 0);
-function shiftDate(date, days) {
-  const at = new Date(`${date}T12:00:00Z`);
-  at.setUTCDate(at.getUTCDate() + days);
-  return at.toISOString().slice(0, 10);
-}
 function resolveRange(settings, preset, from, to) {
   const today = localDate(settings);
   if (preset === "today")
@@ -7842,7 +8102,7 @@ function registerDeviceLog(app) {
     if (c.get("staff").role !== "superadmin")
       return fail(c, 403, "role", "Only the owner can read the sign-in log.");
     const now = nowIso();
-    const rows = await c.env.DB.prepare(`SELECT ss.id, ss.staff_id, ss.device_id, ss.ip, ss.user_agent, ss.created_at,
+    const rows2 = await c.env.DB.prepare(`SELECT ss.id, ss.staff_id, ss.device_id, ss.ip, ss.user_agent, ss.created_at,
               ss.last_seen_at, ss.expires_at, ss.revoked_at,
               s.full_name, s.role,
               (SELECT COUNT(*) FROM staff_sessions prev
@@ -7854,7 +8114,7 @@ function registerDeviceLog(app) {
         ORDER BY ss.created_at DESC
         LIMIT 200`).all();
     return c.json({
-      entries: (rows.results ?? []).map((row) => ({
+      entries: (rows2.results ?? []).map((row) => ({
         id: row.id,
         staffName: row.full_name,
         role: row.role,
@@ -7897,18 +8157,14 @@ var UNDOABLE = new Set([
   "product.delete",
   "coupon.delete",
   "device.remove",
-  "table.remove"
+  "table.remove",
+  "loyalty.card_delete"
 ]);
-function shiftDate2(date, days) {
-  const at = new Date(`${date}T12:00:00Z`);
-  at.setUTCDate(at.getUTCDate() + days);
-  return at.toISOString().slice(0, 10);
-}
-function parsed(raw) {
-  if (!raw)
+function parsed(raw2) {
+  if (!raw2)
     return null;
   try {
-    return JSON.parse(raw);
+    return JSON.parse(raw2);
   } catch {
     return null;
   }
@@ -7928,7 +8184,7 @@ function registerAuditLog(app) {
     const action = (c.req.query("action") ?? "").trim().slice(0, 80);
     const q = (c.req.query("q") ?? "").trim().slice(0, 80);
     const today = localDate(settings);
-    const from = shiftDate2(today, -(days - 1));
+    const from = shiftDate(today, -(days - 1));
     const startIso = dayStart(settings, from).toISOString();
     const endIso = new Date(dayStart(settings, today).getTime() + DAY_MS2).toISOString();
     const where = ["a.created_at >= ?", "a.created_at < ?"];
@@ -7938,10 +8194,10 @@ function registerAuditLog(app) {
       binds.push(`%${action}%`);
     }
     if (q) {
-      where.push("(a.entity_id LIKE ? OR a.action LIKE ?)");
-      binds.push(`%${q}%`, `%${q}%`);
+      where.push("(a.entity_id LIKE ? OR a.action LIKE ? OR s.full_name LIKE ?)");
+      binds.push(`%${q}%`, `%${q}%`, `%${q}%`);
     }
-    const rows = await c.env.DB.prepare(`SELECT a.id, a.action, a.entity_type, a.entity_id, a.before_json,
+    const rows2 = await c.env.DB.prepare(`SELECT a.id, a.action, a.entity_type, a.entity_id, a.before_json,
               a.after_json, a.actor_role, a.created_at, a.undone_at,
               s.full_name AS actor_name
          FROM audit_log a
@@ -7954,7 +8210,8 @@ function registerAuditLog(app) {
       from,
       to: today,
       timezone: settings.timezone,
-      entries: (rows.results ?? []).map((row) => {
+      currency: { symbol: settings.currency_symbol, decimals: settings.currency_decimals },
+      entries: (rows2.results ?? []).map((row) => {
         const before = parsed(row.before_json);
         const restorable = (() => {
           if (row.action === "booking.delete")
@@ -7963,6 +8220,8 @@ function registerAuditLog(app) {
             return Boolean(before?.receipts?.length);
           if (row.action === "staff.delete")
             return Boolean(before?.id);
+          if (row.action === "loyalty.card_delete")
+            return Boolean(before?.card?.id);
           return true;
         })();
         return {
@@ -8022,6 +8281,14 @@ function registerAuditLog(app) {
           return fail(c, 409, "undo_conflict", "That booking code is now used by another booking.");
       }
       statements.push(...receiptRestoreStatements(c.env.DB, snapshot));
+    } else if (row.action === "loyalty.card_delete") {
+      const snapshot = before;
+      if (!snapshot?.card?.id)
+        return fail(c, 409, "undo_data", "This entry has no card to restore.");
+      const clash = await c.env.DB.prepare("SELECT 1 AS n FROM loyalty_customers WHERE id = ? OR card_code = ?").bind(snapshot.card.id, snapshot.card.card_code).first();
+      if (clash)
+        return fail(c, 409, "undo_conflict", "That card code is now used by another card.");
+      statements.push(...loyaltyCardRestoreStatements(c.env.DB, snapshot));
     } else if (row.action === "staff.delete") {
       const snapshot = before;
       if (!snapshot?.id)
@@ -8136,8 +8403,8 @@ function registerBackup(app) {
     const tables = {};
     const counts = {};
     for (const table of BACKUP_TABLES) {
-      const rows = await c.env.DB.prepare(`SELECT * FROM ${quote(table)}`).all();
-      tables[table] = rows.results ?? [];
+      const rows2 = await c.env.DB.prepare(`SELECT * FROM ${quote(table)}`).all();
+      tables[table] = rows2.results ?? [];
       counts[table] = tables[table].length;
     }
     return c.json({
@@ -8171,12 +8438,12 @@ function registerBackup(app) {
       return fail(c, 400, "backup_owner", "The backup does not contain your owner account; restore refused.");
     let totalRows = 0;
     for (const table of BACKUP_TABLES) {
-      const rows = data.tables[table];
-      if (rows == null)
+      const rows2 = data.tables[table];
+      if (rows2 == null)
         continue;
-      if (!Array.isArray(rows))
+      if (!Array.isArray(rows2))
         return fail(c, 400, "backup", `Table ${table} is not a list.`);
-      totalRows += rows.length;
+      totalRows += rows2.length;
     }
     if (totalRows > MAX_RESTORE_ROWS)
       return fail(c, 413, "too_large", "This backup is too large for the in-portal restore; use the command-line restore.");
@@ -8187,16 +8454,16 @@ function registerBackup(app) {
     for (const table of [...BACKUP_TABLES].reverse())
       statements.push(c.env.DB.prepare(`DELETE FROM ${quote(table)}`));
     for (const table of BACKUP_TABLES) {
-      const rows = data.tables[table];
-      if (!Array.isArray(rows) || rows.length === 0)
+      const rows2 = data.tables[table];
+      if (!Array.isArray(rows2) || rows2.length === 0)
         continue;
       const columns = await columnsOf(c.env.DB, table);
       if (!columns.length)
         return fail(c, 400, "backup", `Unknown table ${table}.`);
-      for (const raw of rows) {
-        if (!raw || typeof raw !== "object")
+      for (const raw2 of rows2) {
+        if (!raw2 || typeof raw2 !== "object")
           return fail(c, 400, "backup", `A row in ${table} is not an object.`);
-        const row = raw;
+        const row = raw2;
         for (const column of STAFF_REFS[table] ?? []) {
           const value = row[column];
           if (value == null || staffIds.has(String(value)))
@@ -8301,10 +8568,10 @@ function deviceCookie(id, signature, request) {
   ].join("; ");
 }
 async function deviceIdFrom(c) {
-  const raw = readCookie(c.req.raw, COOKIE2);
-  if (!raw)
+  const raw2 = readCookie(c.req.raw, COOKIE2);
+  if (!raw2)
     return null;
-  const [id, signature] = raw.split(".");
+  const [id, signature] = raw2.split(".");
   if (!id || !signature)
     return null;
   if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id))
@@ -8359,7 +8626,7 @@ async function staffCount(c) {
   return Number(row?.n ?? 0);
 }
 function createApp() {
-  const app = new Hono2;
+  const app = new Hono3;
   app.get("/api/health", async (c) => {
     try {
       await ensureSchema(c.env.DB);
@@ -8588,6 +8855,7 @@ function createApp() {
   registerOrders(app);
   registerCoupons(app);
   registerLoyalty(app);
+  registerLoyaltyDelete(app);
   registerReports(app);
   registerDeviceLog(app);
   registerAuditLog(app);
@@ -8629,8 +8897,8 @@ function pgFormat(format) {
   return out;
 }
 function rewritePragma(sql) {
-  return sql.replace(/pragma_table_info\s*\(\s*'((?:[^']|'')*)'\s*\)/gi, (_match, raw) => {
-    const table = raw.replace(/''/g, "'").replace(/'/g, "''");
+  return sql.replace(/pragma_table_info\s*\(\s*'((?:[^']|'')*)'\s*\)/gi, (_match, raw2) => {
+    const table = raw2.replace(/''/g, "'").replace(/'/g, "''");
     return `(SELECT column_name AS name,
        CASE data_type
          WHEN 'bigint' THEN 'INTEGER'
@@ -8664,13 +8932,13 @@ function rewriteScalarMaxMin(sql) {
   let out = "";
   let index = 0;
   while (index < sql.length) {
-    const match = /^(MAX|MIN)\s*\(/i.exec(sql.slice(index));
-    if (!match) {
+    const match2 = /^(MAX|MIN)\s*\(/i.exec(sql.slice(index));
+    if (!match2) {
       out += sql[index];
       index += 1;
       continue;
     }
-    const open = index + match[0].length - 1;
+    const open = index + match2[0].length - 1;
     let depth = 0;
     let close = open;
     let scalar = false;
@@ -8686,7 +8954,7 @@ function rewriteScalarMaxMin(sql) {
         scalar = true;
     }
     if (scalar)
-      out += `${match[1].toUpperCase() === "MAX" ? "GREATEST" : "LEAST"}${sql.slice(open, close + 1)}`;
+      out += `${match2[1].toUpperCase() === "MAX" ? "GREATEST" : "LEAST"}${sql.slice(open, close + 1)}`;
     else
       out += sql.slice(index, close + 1);
     index = close + 1;
@@ -8697,13 +8965,13 @@ function rewriteGroupConcat(sql) {
   let out = "";
   let index = 0;
   while (index < sql.length) {
-    const match = /^GROUP_CONCAT\s*\(/i.exec(sql.slice(index));
-    if (!match) {
+    const match2 = /^GROUP_CONCAT\s*\(/i.exec(sql.slice(index));
+    if (!match2) {
       out += sql[index];
       index += 1;
       continue;
     }
-    const open = index + match[0].length - 1;
+    const open = index + match2[0].length - 1;
     let depth = 0;
     let close = open;
     let separator = -1;
@@ -8820,7 +9088,7 @@ function toPostgres(sql) {
     out = out.replace(/\s+STRICT\s*$/i, "").replace(/\bREAL\b/gi, "double precision");
   }
   out = out.replace(/\s+COLLATE\s+NOCASE\b/gi, "");
-  out = out.replace(/\bDROP\s+TABLE\s+(IF\s+EXISTS\s+)?("[^"]+"|\w+)(?!\s+CASCADE)/gi, (match) => `${match} CASCADE`);
+  out = out.replace(/\bDROP\s+TABLE\s+(IF\s+EXISTS\s+)?("[^"]+"|\w+)(?!\s+CASCADE)/gi, (match2) => `${match2} CASCADE`);
   out = out.replace(/SELECT\s+name\s+FROM\s+sqlite_master[\s\S]*$/i, () => tableListSql());
   out = rewritePragma(out);
   out = rewriteStrftime(out);
@@ -9115,45 +9383,6 @@ function connectionStringFrom(env) {
   }
   return null;
 }
-function connectionVariable(env) {
-  return CONNECTION_VARS.find((name) => Boolean(env[name]?.trim())) ?? null;
-}
-function withoutSecrets(text) {
-  return text.replace(/postgres(?:ql)?:\/\/[^\s"']+/gi, "postgres://…").replace(/\b(password|passwd|pwd)\s*[=:]\s*\S+/gi, "$1=…").slice(0, 300);
-}
-function describeError(error) {
-  if (error instanceof Error) {
-    const code = error.code;
-    return {
-      ...typeof code === "string" ? { code } : {},
-      message: withoutSecrets(error.message || error.name)
-    };
-  }
-  return { message: withoutSecrets(String(error)) };
-}
-async function healthDetails(env) {
-  const name = connectionVariable(process.env);
-  const raw = name ? (process.env[name] ?? "").trim() : "";
-  const target = { var: name, present: presentDbVariables() };
-  if (raw) {
-    try {
-      const url = new URL(raw);
-      target.host = url.hostname;
-      target.port = url.port || "5432";
-      target.tls = sslFor(raw) === false ? "off" : "on";
-      target.pooler = /pooler\.supabase\.com$/.test(url.hostname);
-    } catch {
-      target.host = "unparsable";
-    }
-  }
-  try {
-    await ensureSchema(env.DB);
-    return { ...target, schema: "ready" };
-  } catch (error) {
-    console.error("health details: schema check failed", error);
-    return { ...target, schema: "error", reason: describeError(error) };
-  }
-}
 var cached = null;
 function runtimeEnv() {
   if (cached)
@@ -9215,13 +9444,7 @@ var entry_default = {
       return json({ error: "server_unconfigured", message: reason }, 503);
     }
     try {
-      const response = await app.fetch(restorePath(request), env);
-      if (new URL(request.url).pathname === "/api/health" && response.ok) {
-        const body = await response.clone().json().catch(() => null);
-        if (body?.db === "error")
-          return json({ ...body, ...await healthDetails(env) }, response.status);
-      }
-      return response;
+      return await app.fetch(restorePath(request), env);
     } catch (error) {
       console.error("portal request failed", error);
       return json({ error: "server_error", message: "The server could not complete this request." }, 500);
@@ -9229,6 +9452,6 @@ var entry_default = {
   }
 };
 export {
-  connectionStringFrom,
-  entry_default as default
+  entry_default as default,
+  connectionStringFrom
 };

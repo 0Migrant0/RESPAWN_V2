@@ -535,8 +535,13 @@ export function registerStage4(app: Hono<AppContext>) {
     }
     try {
       await c.env.DB.batch(statements)
-    } catch {
-      return fail(c, 409, 'booking', 'Could not save the booking. Check the slot and devices.')
+    } catch (error) {
+      // Only a booking code already in use is the desk's problem; anything else
+      // is this server's, and blaming the slot hides the cause.
+      if (/UNIQUE constraint|duplicate key/i.test(String(error)))
+        return fail(c, 409, 'booking', 'Could not save the booking. Check the slot and devices.')
+      console.error('booking create failed', error)
+      return fail(c, 500, 'server', 'The booking could not be saved. Please try again.')
     }
     await audit(c, 'booking.create', 'bookings', id, null, {
       code,
@@ -674,8 +679,11 @@ export function registerStage4(app: Hono<AppContext>) {
     }
     try {
       await c.env.DB.batch(statements)
-    } catch {
-      return fail(c, 409, 'booking', 'Could not save the booking. Check the slot and devices.')
+    } catch (error) {
+      if (/UNIQUE constraint|duplicate key/i.test(String(error)))
+        return fail(c, 409, 'booking', 'Could not save the booking. Check the slot and devices.')
+      console.error('booking update failed', error)
+      return fail(c, 500, 'server', 'The booking could not be saved. Please try again.')
     }
     await audit(c, 'booking.update', 'bookings', id, row, {
       customerName,

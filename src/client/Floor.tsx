@@ -454,15 +454,11 @@ function DeviceCard({
 
 function TableCard({
   table,
-  symbol,
-  decimals,
   now,
   onStart,
   onOpenSession,
 }: {
   table: TableView
-  symbol: string
-  decimals: number
   now: number
   onStart: () => void
   onOpenSession: (id: string) => void
@@ -715,8 +711,6 @@ export function FloorView({ onOpenSession }: { onOpenSession: (id: string) => vo
                   <TableCard
                     key={table.id}
                     table={table}
-                    symbol={data.currencySymbol}
-                    decimals={data.currencyDecimals}
                     now={now}
                     onStart={() => setStarting({ tableId: table.id })}
                     onOpenSession={onOpenSession}

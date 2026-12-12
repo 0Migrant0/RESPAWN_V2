@@ -5,17 +5,10 @@ import type { Hono } from 'hono'
 import { canManage, fail, type AppContext } from './context'
 import { getSettings, type SettingsRow } from './db'
 import { dayStart, isDate } from './bookings'
-import { localDate } from './billing'
+import { localDate, shiftDate } from './billing'
 
 const DAY_MS = 86_400_000
 const num = (value: unknown) => Number(value ?? 0)
-
-/** Move a YYYY-MM-DD business date by whole days without leaving UTC. */
-function shiftDate(date: string, days: number): string {
-  const at = new Date(`${date}T12:00:00Z`)
-  at.setUTCDate(at.getUTCDate() + days)
-  return at.toISOString().slice(0, 10)
-}
 
 function resolveRange(settings: SettingsRow, preset: string, from: string, to: string) {
   const today = localDate(settings)

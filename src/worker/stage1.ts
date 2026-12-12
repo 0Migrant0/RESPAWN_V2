@@ -758,6 +758,7 @@ export function registerStage1(app: Hono<AppContext>) {
       headers: {
         'Content-Type': object.httpMetadata?.contentType || 'image/png',
         'Cache-Control': 'private, no-store',
+        'X-Content-Type-Options': 'nosniff',
       },
     })
   })

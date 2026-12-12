@@ -6,9 +6,8 @@
 // of D1 and a database-backed store in place of R2.
 import { createApp } from '../worker/app'
 import type { Env } from '../worker/auth'
-import { ensureSchema } from '../worker/db'
 import { PgDatabase } from '../worker/pg/database'
-import { createPoolRunner, sslFor } from '../worker/pg/driver'
+import { createPoolRunner } from '../worker/pg/driver'
 import { PgFiles } from '../worker/pg/files'
 
 const app = createApp()
@@ -49,61 +48,6 @@ export function connectionStringFrom(env: Record<string, string | undefined>): s
     if (value) return value
   }
   return null
-}
-
-/** The variable that is actually in use, so a wrong one can be spotted by name. */
-function connectionVariable(env: Record<string, string | undefined>): string | null {
-  return CONNECTION_VARS.find((name) => Boolean(env[name]?.trim())) ?? null
-}
-
-/** A message that may quote a URL never leaves the process: the password is in it. */
-function withoutSecrets(text: string): string {
-  return text
-    .replace(/postgres(?:ql)?:\/\/[^\s"']+/gi, 'postgres://…')
-    .replace(/\b(password|passwd|pwd)\s*[=:]\s*\S+/gi, '$1=…')
-    .slice(0, 300)
-}
-
-function describeError(error: unknown): { code?: string; message: string } {
-  if (error instanceof Error) {
-    const code = (error as Error & { code?: unknown }).code
-    return {
-      ...(typeof code === 'string' ? { code } : {}),
-      message: withoutSecrets(error.message || error.name),
-    }
-  }
-  return { message: withoutSecrets(String(error)) }
-}
-
-/**
- * A failed health probe says only that the database is not usable. The same
- * answer, with the variable in use, the host it points at and the driver's own
- * error, is what makes a deployment fixable from outside: it never contains the
- * connection string, only its shape.
- */
-async function healthDetails(env: Env): Promise<Record<string, unknown>> {
-  const name = connectionVariable(process.env)
-  const raw = name ? (process.env[name] ?? '').trim() : ''
-  const target: Record<string, unknown> = { var: name, present: presentDbVariables() }
-  if (raw) {
-    try {
-      const url = new URL(raw)
-      target.host = url.hostname
-      target.port = url.port || '5432'
-      target.tls = sslFor(raw) === false ? 'off' : 'on'
-      // A pooler is reachable over IPv4; Supabase's direct host is IPv6-only.
-      target.pooler = /pooler\.supabase\.com$/.test(url.hostname)
-    } catch {
-      target.host = 'unparsable'
-    }
-  }
-  try {
-    await ensureSchema(env.DB)
-    return { ...target, schema: 'ready' }
-  } catch (error) {
-    console.error('health details: schema check failed', error)
-    return { ...target, schema: 'error', reason: describeError(error) }
-  }
 }
 
 let cached: Env | null = null
@@ -182,15 +126,9 @@ export default {
       return json({ error: 'server_unconfigured', message: reason }, 503)
     }
     try {
-      const response = await app.fetch(restorePath(request), env)
-      if (new URL(request.url).pathname === '/api/health' && response.ok) {
-        const body = (await response.clone().json().catch(() => null)) as {
-          db?: string
-        } | null
-        if (body?.db === 'error')
-          return json({ ...body, ...(await healthDetails(env)) }, response.status)
-      }
-      return response
+      // The health answer stays generic: the database host, port and driver
+      // error belong in the worker log, not in a public reply.
+      return await app.fetch(restorePath(request), env)
     } catch (error) {
       console.error('portal request failed', error)
       return json({ error: 'server_error', message: 'The server could not complete this request.' }, 500)
