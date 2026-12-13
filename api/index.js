@@ -5360,6 +5360,17 @@ function registerStage2(app) {
         loyaltyCustomerId = seated.loyalty_customer_id;
       }
     }
+    const pickedBookingId = typeof body?.bookingId === "string" && body.bookingId ? body.bookingId : null;
+    if (pickedBookingId && !bookingId) {
+      const picked = await c.env.DB.prepare(`SELECT id, customer_name, loyalty_customer_id, status FROM bookings WHERE id = ?`).bind(pickedBookingId).first();
+      if (!picked)
+        return fail(c, 404, "booking", "Booking not found.");
+      if (picked.status !== "pending" && picked.status !== "confirmed")
+        return fail(c, 409, "transition", "That booking is already seated or closed.");
+      bookingId = picked.id;
+      seatedName = picked.customer_name;
+      loyaltyCustomerId = picked.loyalty_customer_id;
+    }
     const loyaltyCode = normalizeCard(body?.loyaltyCode);
     if (loyaltyCode) {
       if (!program.enabled)
@@ -5411,6 +5422,9 @@ function registerStage2(app) {
       statements.push(c.env.DB.prepare(`UPDATE queue_entries
               SET status = 'seated', session_id = ?, seated_at = ?, updated_at = ?
             WHERE id = ? AND status = 'waiting'`).bind(sessionId, now, now, queued.id));
+    if (pickedBookingId)
+      statements.push(c.env.DB.prepare(`UPDATE bookings SET status = 'seated', updated_at = ?
+            WHERE id = ? AND status IN ('pending', 'confirmed')`).bind(now, pickedBookingId));
     for (const deviceId of deviceIds)
       statements.push(c.env.DB.prepare(`INSERT INTO session_devices
              (id, session_id, device_id, hourly_rate_minor, added_at, added_by)

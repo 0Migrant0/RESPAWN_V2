@@ -328,6 +328,29 @@ export function registerStage2(app: Hono<AppContext>) {
         loyaltyCustomerId = seated.loyalty_customer_id
       }
     }
+    // The floor can seat a booking too: picking it in the start dialog links the
+    // booking to this session and marks it seated, so it leaves the bookings
+    // list exactly as it does when the desk seats it from the booking page.
+    const pickedBookingId =
+      typeof body?.bookingId === 'string' && body.bookingId ? body.bookingId : null
+    if (pickedBookingId && !bookingId) {
+      const picked = await c.env.DB.prepare(
+        `SELECT id, customer_name, loyalty_customer_id, status FROM bookings WHERE id = ?`,
+      )
+        .bind(pickedBookingId)
+        .first<{
+          id: string
+          customer_name: string
+          loyalty_customer_id: string | null
+          status: string
+        }>()
+      if (!picked) return fail(c, 404, 'booking', 'Booking not found.')
+      if (picked.status !== 'pending' && picked.status !== 'confirmed')
+        return fail(c, 409, 'transition', 'That booking is already seated or closed.')
+      bookingId = picked.id
+      seatedName = picked.customer_name
+      loyaltyCustomerId = picked.loyalty_customer_id
+    }
     const loyaltyCode = normalizeCard(body?.loyaltyCode)
     if (loyaltyCode) {
       if (!program.enabled)
@@ -429,6 +452,15 @@ export function registerStage2(app: Hono<AppContext>) {
               SET status = 'seated', session_id = ?, seated_at = ?, updated_at = ?
             WHERE id = ? AND status = 'waiting'`,
         ).bind(sessionId, now, now, queued.id),
+      )
+    // The booking is seated in the same batch as the session it opened: either
+    // both land or neither does.
+    if (pickedBookingId)
+      statements.push(
+        c.env.DB.prepare(
+          `UPDATE bookings SET status = 'seated', updated_at = ?
+            WHERE id = ? AND status IN ('pending', 'confirmed')`,
+        ).bind(now, pickedBookingId),
       )
     for (const deviceId of deviceIds)
       statements.push(
