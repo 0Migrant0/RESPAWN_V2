@@ -546,6 +546,15 @@ export type SalesReport = {
   items: { name: string; category: string | null; qty: number; amountMinor: number }[]
   daily: { date: string; revenueMinor: number; receipts: number }[]
   staff: { name: string; receipts: number; amountMinor: number }[]
+  /** Money per cashier who took it. It is a separate check, not part of the totals. */
+  cashiers: {
+    name: string
+    payments: number
+    collectedMinor: number
+    refundedMinor: number
+    netMinor: number
+    cashNetMinor: number
+  }[]
   bookings: {
     total: number
     completed: number
