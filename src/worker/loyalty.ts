@@ -489,7 +489,8 @@ export function registerLoyalty(app: Hono<AppContext>) {
       `SELECT * FROM loyalty_customers
         WHERE ? = '' OR name LIKE ? OR phone LIKE ? OR card_code LIKE ?
            OR name_key LIKE ?
-        ORDER BY last_visit_at DESC NULLS LAST, created_at DESC
+        ORDER BY stamps DESC, lifetime_stamps DESC,
+                 last_visit_at DESC NULLS LAST, created_at DESC
         LIMIT 60`,
     )
       .bind(query, like, like, like, nameLike)

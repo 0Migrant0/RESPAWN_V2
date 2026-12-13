@@ -3160,7 +3160,8 @@ function registerLoyalty(app) {
     const rows = await c.env.DB.prepare(`SELECT * FROM loyalty_customers
         WHERE ? = '' OR name LIKE ? OR phone LIKE ? OR card_code LIKE ?
            OR name_key LIKE ?
-        ORDER BY last_visit_at DESC NULLS LAST, created_at DESC
+        ORDER BY stamps DESC, lifetime_stamps DESC,
+                 last_visit_at DESC NULLS LAST, created_at DESC
         LIMIT 60`).bind(query, like, like, like, nameLike).all();
     const totals = await c.env.DB.prepare(`SELECT COUNT(*) AS cards,
               COALESCE(SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END), 0) AS active,

@@ -69,13 +69,17 @@ export function LoyaltyView({ canManage, isOwner }: { canManage: boolean; isOwne
     setNotice('')
     try {
       await loader.run('جارٍ إصدار البطاقة…', async () => {
-        await api('/api/loyalty/customers', {
-          method: 'POST',
-          body: JSON.stringify({ name: form.name, phone: form.phone }),
-        })
+        const created = await api<{ customer: { id: string } | null }>(
+          '/api/loyalty/customers',
+          {
+            method: 'POST',
+            body: JSON.stringify({ name: form.name, phone: form.phone }),
+          },
+        )
         setForm({ name: '', phone: '' })
-        const refreshed = await load(query)
-        if (refreshed.customers[0]) await open(refreshed.customers[0].id)
+        await load(query)
+        // The list is sorted by points, so the new card is not the first one.
+        if (created.customer) await open(created.customer.id)
       }, { note: `نصدر بطاقة باسم ${form.name}.` })
       setNotice('أُصدرت البطاقة. اربطها بحجز أو بجلسة العميل ليبدأ جمع النقاط.')
     } catch (e) {
@@ -237,6 +241,7 @@ export function LoyaltyView({ canManage, isOwner }: { canManage: boolean; isOwne
             <h3>البطاقات</h3>
             <span className="pill">{board.customers.length}</span>
           </div>
+          <p className="muted tiny">الأعلى نقاطًا أولًا.</p>
           {board.customers.length === 0 ? (
             <p className="muted tiny">
               {query.trim() ? 'لا بطاقة تطابق البحث.' : 'لا بطاقات بعد — أصدر أول بطاقة من النموذج.'}
