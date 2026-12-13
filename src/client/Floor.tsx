@@ -182,6 +182,8 @@ function StartModal({
           ...(customerName.trim() ? { customerName: customerName.trim() } : {}),
           ...(loyaltyCode.trim() ? { loyaltyCode: loyaltyCode.trim() } : {}),
           ...(queueId ? { queueId } : {}),
+          // The booking is seated by this session, so it leaves the list.
+          ...(bookingId ? { bookingId } : {}),
         }),
       })
       onStarted(result.session.id)
