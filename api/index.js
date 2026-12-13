@@ -7897,6 +7897,7 @@ function registerReports(app) {
       daily,
       bookings,
       staff,
+      cashiers,
       coupons,
       loyalty,
       topCards,
@@ -7966,6 +7967,15 @@ function registerReports(app) {
             AND r.seq_date >= ? AND r.seq_date <= ?
           GROUP BY r.issued_by, s.full_name
           ORDER BY amount DESC`).bind(from, to).all(),
+      c.env.DB.prepare(`SELECT s.full_name AS name, COUNT(*) AS payments,
+                COALESCE(SUM(CASE WHEN p.direction = 1 THEN p.amount_minor ELSE 0 END), 0) AS collected,
+                COALESCE(SUM(CASE WHEN p.direction = -1 THEN p.amount_minor ELSE 0 END), 0) AS refunded,
+                COALESCE(SUM(CASE WHEN p.method = 'cash' THEN p.direction * p.amount_minor ELSE 0 END), 0) AS cash_net
+           FROM payments p
+           JOIN staff s ON s.id = p.taken_by
+          WHERE p.voided_at IS NULL AND p.created_at >= ? AND p.created_at < ?
+          GROUP BY p.taken_by, s.full_name
+          ORDER BY collected DESC`).bind(startIso, endIso).all(),
       c.env.DB.prepare(`SELECT COUNT(*) AS count, COALESCE(SUM(amount_minor), 0) AS amount
            FROM coupon_redemptions
           WHERE voided_at IS NULL AND created_at >= ? AND created_at < ?`).bind(startIso, endIso).first(),
@@ -8065,6 +8075,14 @@ function registerReports(app) {
         name: row.name,
         receipts: num(row.receipts),
         amountMinor: num(row.amount)
+      })),
+      cashiers: (cashiers.results ?? []).map((row) => ({
+        name: row.name,
+        payments: num(row.payments),
+        collectedMinor: num(row.collected),
+        refundedMinor: num(row.refunded),
+        netMinor: num(row.collected) - num(row.refunded),
+        cashNetMinor: num(row.cash_net)
       })),
       bookings: {
         total: [...bookingCounts.values()].reduce((sum, value) => sum + value, 0),

@@ -121,6 +121,16 @@ export function ReportsView() {
         amount(member.amountMinor),
       ]),
       [],
+      ['الكاشير', 'الدفعات', 'المحصّل', 'المسترد', 'الصافي', 'نقدًا'],
+      ...report.cashiers.map((cashier) => [
+        cashier.name,
+        cashier.payments,
+        amount(cashier.collectedMinor),
+        amount(cashier.refundedMinor),
+        amount(cashier.netMinor),
+        amount(cashier.cashNetMinor),
+      ]),
+      [],
       ['الجهاز', 'النوع', 'الجلسات', 'الدقائق', 'الإيراد'],
       ...report.usage.devices.map((device) => [
         device.label,
@@ -466,6 +476,49 @@ export function ReportsView() {
             )}
           </section>
 
+          <section className="card">
+            <div className="section-head">
+              <div>
+                <h3>الصندوق حسب الكاشير</h3>
+                <p className="muted tiny">
+                  المال الذي قبضه كل موظف باسمه أثناء تسجيل الدخول. هذا كشف منفصل لا يُضاف
+                  إلى إجمالي الإيراد. استخدمه آخر اليوم لتعرف كم يجب أن يكون مع كل كاشير.
+                </p>
+              </div>
+              <span className="pill">{report.cashiers.length}</span>
+            </div>
+            {report.cashiers.length ? (
+              <div className="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>الموظف</th>
+                      <th>الدفعات</th>
+                      <th>المحصّل</th>
+                      <th>المسترد</th>
+                      <th>الصافي</th>
+                      <th>نقدًا</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {report.cashiers.map((cashier) => (
+                      <tr key={cashier.name}>
+                        <td>{cashier.name}</td>
+                        <td dir="ltr">{cashier.payments}</td>
+                        <td dir="ltr">{fmt(cashier.collectedMinor)}</td>
+                        <td dir="ltr">{fmt(cashier.refundedMinor)}</td>
+                        <td dir="ltr">{fmt(cashier.netMinor)}</td>
+                        <td dir="ltr">{fmt(cashier.cashNetMinor)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <p className="muted tiny">لا دفعات في هذه الفترة.</p>
+            )}
+          </section>
+
           <div className="grid two">
             <section className="card">
               <div className="section-head">
@@ -620,6 +673,33 @@ export function ReportsView() {
                     <td>{member.name}</td>
                     <td dir="ltr">{member.receipts}</td>
                     <td dir="ltr">{fmt(member.amountMinor)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+
+          {report.cashiers.length > 0 && (
+            <table className="receipt-table">
+              <thead>
+                <tr>
+                  <th>الكاشير</th>
+                  <th>الدفعات</th>
+                  <th>المحصّل</th>
+                  <th>المسترد</th>
+                  <th>الصافي</th>
+                  <th>نقدًا</th>
+                </tr>
+              </thead>
+              <tbody>
+                {report.cashiers.map((cashier) => (
+                  <tr key={cashier.name}>
+                    <td>{cashier.name}</td>
+                    <td dir="ltr">{cashier.payments}</td>
+                    <td dir="ltr">{fmt(cashier.collectedMinor)}</td>
+                    <td dir="ltr">{fmt(cashier.refundedMinor)}</td>
+                    <td dir="ltr">{fmt(cashier.netMinor)}</td>
+                    <td dir="ltr">{fmt(cashier.cashNetMinor)}</td>
                   </tr>
                 ))}
               </tbody>
