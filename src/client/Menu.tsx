@@ -115,6 +115,7 @@ function ProductRow({
   symbol,
   dragging,
   editing,
+  reorder,
   onSaved,
   onEdit,
   onDragStart,
@@ -126,6 +127,7 @@ function ProductRow({
   symbol: string
   dragging: boolean
   editing: boolean
+  reorder: boolean
   onSaved: () => Promise<void>
   onEdit: () => void
   onDragStart: (event: React.PointerEvent<HTMLButtonElement>) => void
@@ -155,18 +157,20 @@ function ProductRow({
   return (
     <>
     <div className={dragging ? "row-line dragging" : "row-line"} data-id={product.id}>
-      <button
-        className="drag-handle"
-        type="button"
-        aria-label={`اسحب ${product.name} لتغيير ترتيبه`}
-        title="اضغط مطولًا واسحب لتغيير الترتيب"
-        onPointerDown={onDragStart}
-        onPointerMove={onDragMove}
-        onPointerUp={onDragEnd}
-        onPointerCancel={onDragEnd}
-      >
-        ⠿
-      </button>
+      {reorder && (
+        <button
+          className="drag-handle"
+          type="button"
+          aria-label={`اسحب ${product.name} لتغيير ترتيبه`}
+          title="اضغط مطولًا واسحب لتغيير الترتيب"
+          onPointerDown={onDragStart}
+          onPointerMove={onDragMove}
+          onPointerUp={onDragEnd}
+          onPointerCancel={onDragEnd}
+        >
+          ⠿
+        </button>
+      )}
       <div className="row-line-main">
         <strong className="row-line-name" title={product.name}>{product.name}</strong>
         <span className="row-line-meta">
@@ -206,6 +210,9 @@ export function MenuView() {
   const [busy, setBusy] = useState(false)
   const [form, setForm] = useState({ categoryId: '', name: '', price: '' })
   const [editingId, setEditingId] = useState('')
+  // The list only takes a new order in reorder mode, and it keeps the order on
+  // screen until the button saves it or the desk cancels.
+  const [reorder, setReorder] = useState(false)
   // The order on screen while a row is held, so the item moves under the
   // finger before it is saved.
   const [dragId, setDragId] = useState('')
@@ -213,6 +220,12 @@ export function MenuView() {
   // Keep the preview until the new order is loaded, so the rows never jump
   // back to the old order for a moment under the loader.
   const listRef = useRef<HTMLDivElement | null>(null)
+  // A held row follows the finger, and the page scrolls while the finger rests
+  // near the top or bottom edge. Without this the drag stops at the last row
+  // on the screen and never reaches the end of the list.
+  const dragRef = useRef('')
+  const pointerY = useRef(0)
+  const frame = useRef(0)
   const loader = useActionLoader()
 
   const load = useCallback(async () => {
@@ -227,6 +240,10 @@ export function MenuView() {
   useEffect(() => {
     load().catch((e) => setError(errorText(e)))
   }, [load])
+
+  useEffect(() => () => {
+    if (frame.current) cancelAnimationFrame(frame.current)
+  }, [])
 
   async function add(event: React.FormEvent) {
     event.preventDefault()
@@ -261,28 +278,22 @@ export function MenuView() {
         .filter((product): product is MenuProductRow => Boolean(product)))
     : products
 
-  function startDrag(event: React.PointerEvent<HTMLButtonElement>, id: string) {
-    event.preventDefault()
-    // Capture on the handle so the drag keeps working over the other rows.
-    event.currentTarget.setPointerCapture(event.pointerId)
-    setDragId(id)
-    setPreview(products.map((product) => product.id))
-    setError('')
-    setNotice('')
-  }
-
-  function moveDrag(event: React.PointerEvent<HTMLButtonElement>) {
-    if (!dragId || !listRef.current) return
-    const rows = Array.from(listRef.current.querySelectorAll<HTMLElement>('[data-id]'))
-    // The row under the finger decides where the held item goes.
+  // The row under the finger decides where the held item goes. The order on
+  // screen is read from the rows themselves, so a scroll frame and a pointer
+  // move always work on the current order.
+  function moveToPointer() {
+    const list = listRef.current
+    const id = dragRef.current
+    if (!id || !list) return
+    const rows = Array.from(list.querySelectorAll<HTMLElement>('[data-id]'))
     const hit = rows.find((row) => {
       const rect = row.getBoundingClientRect()
-      return event.clientY >= rect.top && event.clientY <= rect.bottom
+      return pointerY.current >= rect.top && pointerY.current <= rect.bottom
     })
     const overId = hit?.dataset.id
-    if (!overId || overId === dragId) return
-    const current = preview.length ? preview : products.map((product) => product.id)
-    const from = current.indexOf(dragId)
+    if (!overId || overId === id) return
+    const current = rows.map((row) => row.dataset.id ?? '')
+    const from = current.indexOf(id)
     const to = current.indexOf(overId)
     if (from < 0 || to < 0 || from === to) return
     const next = [...current]
@@ -291,23 +302,78 @@ export function MenuView() {
     setPreview(next)
   }
 
-  async function endDrag() {
-    const held = dragId
-    const next = preview
-    setDragId('')
-    if (!held || !next.length) {
-      setPreview([])
-      return
+  // Scroll while the finger stays near an edge, so the list keeps moving under
+  // it until the last row. The nearer the edge, the faster the scroll.
+  function scrollLoop() {
+    const viewport = window.innerHeight
+    const edge = 110
+    const y = pointerY.current
+    let delta = 0
+    if (y > viewport - edge) delta = Math.ceil((y - (viewport - edge)) / 4) + 3
+    else if (y < edge) delta = -(Math.ceil((edge - y) / 4) + 3)
+    if (delta) {
+      const before = window.scrollY
+      window.scrollBy(0, Math.max(-26, Math.min(26, delta)))
+      if (window.scrollY !== before) moveToPointer()
     }
+    frame.current = requestAnimationFrame(scrollLoop)
+  }
+
+  function startDrag(event: React.PointerEvent<HTMLButtonElement>, id: string) {
+    event.preventDefault()
+    // Capture on the handle so the drag keeps working over the other rows.
+    event.currentTarget.setPointerCapture(event.pointerId)
+    dragRef.current = id
+    pointerY.current = event.clientY
+    setDragId(id)
+    // A second drag must keep the changes of the first one. The preview only
+    // starts from the saved order once, on the first drag.
+    setPreview((current) => (current.length ? current : products.map((product) => product.id)))
+    setError('')
+    setNotice('')
+    if (!frame.current) frame.current = requestAnimationFrame(scrollLoop)
+  }
+
+  function moveDrag(event: React.PointerEvent<HTMLButtonElement>) {
+    pointerY.current = event.clientY
+    moveToPointer()
+  }
+
+  // Dropping a row only moves it on screen. The order is saved by the button.
+  function endDrag() {
+    dragRef.current = ''
+    setDragId('')
+    if (frame.current) {
+      cancelAnimationFrame(frame.current)
+      frame.current = 0
+    }
+  }
+
+  function startReorder() {
+    setError('')
+    setNotice('')
+    setPreview(products.map((product) => product.id))
+    setReorder(true)
+  }
+
+  function cancelReorder() {
+    endDrag()
+    setPreview([])
+    setReorder(false)
+  }
+
+  async function saveOrder() {
+    const next = preview
     const saved = products.map((product) => product.id)
-    if (next.every((id, index) => id === saved[index])) {
-      setPreview([])
+    setError('')
+    setNotice('')
+    if (!next.length || next.every((id, index) => id === saved[index])) {
+      cancelReorder()
+      setNotice('لم يتغير ترتيب الأصناف.')
       return
     }
     // Keep the preview until the new order is loaded, so the rows never jump
     // back to the old order for a moment under the loader.
-    setError('')
-    setNotice('')
     try {
       await loader.run(
         'جارٍ حفظ ترتيب الأصناف…',
@@ -321,6 +387,7 @@ export function MenuView() {
         },
         { note: 'نثبّت الترتيب الجديد في الطلبات والجلسات.', onDone: () => setPreview([]) },
       )
+      setReorder(false)
     } catch (e) {
       setError(errorText(e))
       await load()
@@ -344,8 +411,8 @@ export function MenuView() {
               يبقى في المنيو لكنه لا يظهر للموظفين داخل الجلسة.
             </p>
             <p className="muted tiny">
-              اضغط مطولًا على المقبض ⠿ واسحب الصنف لأعلى أو لأسفل. ترتيب واحد لكل المنيو، ويظهر بهذا
-              الترتيب في الطلبات والجلسات.
+              اضغط «تعديل الترتيب»، ثم اضغط مطولًا على المقبض ⠿ واسحب الصنف لأعلى أو لأسفل، ثم اضغط
+              «حفظ الترتيب». ترتيب واحد لكل المنيو، ويظهر بهذا الترتيب في الطلبات والجلسات.
             </p>
           </div>
           <span className="pill">{offered} متوفر من {products.length}</span>
@@ -396,8 +463,46 @@ export function MenuView() {
 
       <section className="card">
         <div className="section-head">
-          <h3>ترتيب الأصناف</h3>
-          <span className="pill">{shown.length} صنف</span>
+          <div>
+            <h3>ترتيب الأصناف</h3>
+            <p className="muted tiny">
+              {reorder
+                ? 'اسحب الأصناف من المقبض ⠿، ثم اضغط «حفظ الترتيب». لا يتغير الترتيب قبل الحفظ.'
+                : 'الترتيب يظهر كما يراه الموظف. اضغط «تعديل الترتيب» لتغييره.'}
+            </p>
+          </div>
+          <div className="row-line-actions">
+            <span className="pill">{shown.length} صنف</span>
+            {reorder ? (
+              <>
+                <button
+                  className="quiet tiny-btn"
+                  type="button"
+                  onClick={cancelReorder}
+                  disabled={loader.busy}
+                >
+                  إلغاء
+                </button>
+                <button
+                  className="primary tiny-btn"
+                  type="button"
+                  onClick={() => void saveOrder()}
+                  disabled={loader.busy}
+                >
+                  {loader.busy ? 'جارٍ الحفظ…' : 'حفظ الترتيب'}
+                </button>
+              </>
+            ) : (
+              <button
+                className="quiet tiny-btn"
+                type="button"
+                onClick={startReorder}
+                disabled={!products.length}
+              >
+                تعديل الترتيب
+              </button>
+            )}
+          </div>
         </div>
         <div className="menu-list" ref={listRef} aria-busy={loader.busy}>
           {shown.length ? (
@@ -409,11 +514,12 @@ export function MenuView() {
                 symbol={currency.symbol}
                 dragging={dragId === product.id}
                 editing={editingId === product.id}
+                reorder={reorder}
                 onSaved={load}
                 onEdit={() => setEditingId(product.id)}
                 onDragStart={(event) => startDrag(event, product.id)}
                 onDragMove={moveDrag}
-                onDragEnd={() => void endDrag()}
+                onDragEnd={endDrag}
               />
             ))
           ) : (
