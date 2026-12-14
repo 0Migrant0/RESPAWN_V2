@@ -13,14 +13,6 @@ const STATUS_AR: Record<BookingStatus, string> = {
   no_show: 'لم يحضر',
 }
 
-const FILTERS: { key: string; label: string }[] = [
-  { key: 'all', label: 'الكل' },
-  { key: 'live', label: 'قائمة' },
-  { key: 'completed', label: 'مكتملة' },
-  { key: 'cancelled', label: 'ملغاة' },
-  { key: 'no_show', label: 'لم تحضر' },
-]
-
 const timeShort = (iso: string): string => formatTime(iso)
 
 const dateFull = (iso: string): string =>
@@ -321,7 +313,9 @@ export function BookingsView({ isOwner = false }: { isOwner?: boolean }) {
   // phone in another zone still says yesterday, and the list would open on a
   // day whose bookings the floor has already moved past.
   const [date, setDate] = useState(businessDay())
-  const [filter, setFilter] = useState('all')
+  // The list narrows to one device, so the desk sees the bookings of the
+  // machine in front of the guest. An empty id means every device.
+  const [deviceFilter, setDeviceFilter] = useState('')
   const [data, setData] = useState<BookingList | null>(null)
   const [floor, setFloor] = useState<Floor | null>(null)
   const [error, setError] = useState('')
@@ -453,11 +447,12 @@ export function BookingsView({ isOwner = false }: { isOwner?: boolean }) {
 
   if (error && !data) return <p role="alert" className="error">{error}</p>
 
-  const bookings = (data?.bookings ?? []).filter((booking) => {
-    if (filter === 'all') return true
-    if (filter === 'live') return ['pending', 'confirmed', 'seated'].includes(booking.status)
-    return booking.status === filter
-  })
+  const filterDevices = (floor?.devices ?? []).filter(
+    (device) => device.status !== 'retired',
+  )
+  const bookings = (data?.bookings ?? []).filter(
+    (booking) => !deviceFilter || booking.deviceIds.includes(deviceFilter),
+  )
   const counts = data?.counts ?? { live: 0, cancelled: 0, no_show: 0, completed: 0 }
 
   return (
@@ -482,7 +477,7 @@ export function BookingsView({ isOwner = false }: { isOwner?: boolean }) {
         <div className="section-head bookings-toolbar">
           <div className="day-nav">
             <button className="quiet tiny-btn" onClick={() => setDate(shiftDay(date, -1))}>
-              → السابق
+              السابق
             </button>
             <input
               type="date"
@@ -492,7 +487,7 @@ export function BookingsView({ isOwner = false }: { isOwner?: boolean }) {
               aria-label="يوم الحجوزات"
             />
             <button className="quiet tiny-btn" onClick={() => setDate(shiftDay(date, 1))}>
-              التالي ←
+              التالي
             </button>
             <button className="quiet tiny-btn" onClick={() => setDate(businessDay())}>
               اليوم
@@ -507,13 +502,19 @@ export function BookingsView({ isOwner = false }: { isOwner?: boolean }) {
           </button>
         </div>
         <div className="chips">
-          {FILTERS.map((option) => (
+          <button
+            className={!deviceFilter ? 'chip-filter active' : 'chip-filter'}
+            onClick={() => setDeviceFilter('')}
+          >
+            الكل
+          </button>
+          {filterDevices.map((device) => (
             <button
-              key={option.key}
-              className={filter === option.key ? 'chip-filter active' : 'chip-filter'}
-              onClick={() => setFilter(option.key)}
+              key={device.id}
+              className={deviceFilter === device.id ? 'chip-filter active' : 'chip-filter'}
+              onClick={() => setDeviceFilter(deviceFilter === device.id ? '' : device.id)}
             >
-              {option.label}
+              {device.label}
             </button>
           ))}
           <span className="muted tiny">
@@ -525,7 +526,11 @@ export function BookingsView({ isOwner = false }: { isOwner?: boolean }) {
       {bookings.length === 0 ? (
         <section className="card empty">
           <h3>لا حجوزات في هذا اليوم</h3>
-          <p className="muted">أضف حجزًا ليظهر على الصالة مباشرة مع الوقت واسم العميل.</p>
+          <p className="muted">
+            {deviceFilter
+              ? 'لا حجوزات على هذا الجهاز في هذا اليوم. اضغط «الكل» لترى كل الأجهزة.'
+              : 'أضف حجزًا ليظهر على الصالة مباشرة مع الوقت واسم العميل.'}
+          </p>
         </section>
       ) : (
         <div className="booking-list">
