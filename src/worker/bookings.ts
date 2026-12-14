@@ -33,6 +33,37 @@ const TARGET: Record<string, BookingStatus> = {
   cancel: 'cancelled',
 }
 
+/**
+ * A booking that ended this long ago was never seated, so it is dead: the guest
+ * did not come and the slot has passed. The desk should not keep reading it.
+ */
+const EXPIRE_AFTER_MS = 3 * 3600_000
+
+/**
+ * Erase the bookings that ended more than three hours ago and never started
+ * their visit. They hold no session, so they only own their device links and
+ * their payments. Returns how many bookings went away.
+ */
+export async function purgeExpiredBookings(db: D1Database): Promise<number> {
+  const cutoff = new Date(Date.now() - EXPIRE_AFTER_MS).toISOString()
+  const stale = await db
+    .prepare(
+      `SELECT id FROM bookings
+        WHERE status IN ('pending','confirmed') AND ends_at < ?`,
+    )
+    .bind(cutoff)
+    .all<{ id: string }>()
+  const ids = (stale.results ?? []).map((row) => row.id)
+  if (!ids.length) return 0
+  const marks = ids.map(() => '?').join(',')
+  await db.batch([
+    db.prepare(`DELETE FROM booking_devices WHERE booking_id IN (${marks})`).bind(...ids),
+    db.prepare(`DELETE FROM payments WHERE booking_id IN (${marks})`).bind(...ids),
+    db.prepare(`DELETE FROM bookings WHERE id IN (${marks})`).bind(...ids),
+  ])
+  return ids.length
+}
+
 type BookingRow = {
   id: string
   code: string
@@ -322,6 +353,13 @@ export function registerStage4(app: Hono<AppContext>) {
     let where = ''
     const binds: unknown[] = []
 
+    // Old bookings that never started their visit leave the list on their own.
+    try {
+      await purgeExpiredBookings(c.env.DB)
+    } catch (error) {
+      console.error('booking purge failed', error)
+    }
+
     if (dateParam) {
       if (!isDate(dateParam)) return fail(c, 400, 'date', 'Use a YYYY-MM-DD date.')
       const start = dayStart(settings, dateParam)
@@ -332,6 +370,9 @@ export function registerStage4(app: Hono<AppContext>) {
       where = `WHERE b.status IN ('pending','confirmed','seated') AND b.ends_at >= ?`
       binds.push(new Date(Date.now() - 2 * 3600_000).toISOString())
     }
+    // A seated booking is a visit: it runs on the floor now, so the bookings
+    // list drops it instead of showing the same guest twice.
+    if (status !== 'seated') where += ` AND b.status <> 'seated'`
     if (status && status !== 'all') {
       if (!['pending', 'confirmed', 'seated', 'completed', 'cancelled', 'no_show'].includes(status))
         return fail(c, 400, 'status', 'Unknown booking status.')
@@ -352,9 +393,11 @@ export function registerStage4(app: Hono<AppContext>) {
     const todayStart = dayStart(settings, today)
     const countsStart = dateParam ? dayStart(settings, dateParam) : todayStart
     const countsEnd = new Date(countsStart.getTime() + 86_400_000)
+    // «حجز قائم» counts the bookings the list still shows, so a seated visit is
+    // not counted twice: it belongs to the floor.
     const counts = await c.env.DB.prepare(
       `SELECT
-         SUM(CASE WHEN status IN ('pending','confirmed','seated') THEN 1 ELSE 0 END) AS live,
+         SUM(CASE WHEN status IN ('pending','confirmed') THEN 1 ELSE 0 END) AS live,
          SUM(CASE WHEN status = 'cancelled' THEN 1 ELSE 0 END) AS cancelled,
          SUM(CASE WHEN status = 'no_show' THEN 1 ELSE 0 END) AS no_show,
          SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS completed
