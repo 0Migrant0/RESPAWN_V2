@@ -581,8 +581,11 @@ td[dir="ltr"], th[dir="ltr"] { text-align: end; }
 .booking-call { color: #8ab8ff; text-decoration: none; }
 
 .bookings-toolbar { flex-wrap: wrap; gap: 12px; }
-.day-nav { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.day-nav input[type="date"] { width: auto; }
+/* The day filter keeps one row on every phone: the date field takes the space
+   that is left, and the buttons keep their size. */
+.day-nav { display: flex; align-items: center; gap: 8px; flex-wrap: nowrap; min-width: 0; }
+.day-nav input[type="date"] { width: auto; flex: 1 1 120px; min-width: 0; }
+.day-nav .tiny-btn { flex: 0 0 auto; white-space: nowrap; }
 .chip-filter { border: 1px solid var(--line); background: rgba(255, 255, 255, 0.03); color: #c4d2e4; border-radius: 999px; padding: 5px 12px; font-size: 12px; cursor: pointer; font-family: inherit; }
 .chip-filter.active { border-color: rgba(53, 182, 255, 0.55); background: rgba(53, 182, 255, 0.16); color: #dff1ff; }
 .booking-list { display: flex; flex-direction: column; gap: 10px; }
@@ -850,6 +853,10 @@ td[dir="ltr"], th[dir="ltr"] { text-align: end; }
   input:not([type="checkbox"]):not([type="radio"]) { min-height: 44px; }
   .tiny-btn { padding: 10px 12px; font-size: 12px; }
 
+  /* The day row and «حجز جديد» each take a full line on a phone, so the
+     button does not leave a wide empty gap beside it. */
+  .bookings-toolbar .primary { flex: 1 1 100%; }
+
   .floor-grid { grid-template-columns: 1fr; }
   /* A long attention label wraps under the device name instead of widening the tile. */
   .table-tile header { flex-wrap: wrap; align-items: flex-start; gap: 6px; }
@@ -883,8 +890,9 @@ td[dir="ltr"], th[dir="ltr"] { text-align: end; }
   .row-line .pill { font-size: 10px; padding: 2px 6px; }
   .row-line-id, .row-line-when, .row-line-live { display: none; }
   .menu-add .input, .menu-add .select, .menu-add .product-price, .menu-add .primary { flex: 1 1 100%; }
-  .day-nav { width: 100%; }
-  .day-nav input[type="date"] { flex: 1 1 140px; min-width: 0; max-width: 100%; }
+  .day-nav { width: 100%; gap: 6px; }
+  .day-nav .tiny-btn { padding: 10px 8px; font-size: 11px; }
+  .day-nav input[type="date"] { flex: 1 1 120px; min-width: 0; max-width: 100%; padding: 0 8px; }
   .check-grid label { min-height: 40px; align-items: center; }
   .check-grid, .loyalty-list, .card-field-list, .sidebar nav { overscroll-behavior: contain; }
   .coupon-apply { display: flex; flex-direction: column; align-items: stretch; gap: 10px; }
