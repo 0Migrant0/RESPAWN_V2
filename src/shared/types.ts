@@ -522,7 +522,16 @@ export type Coupon = {
 
 export type SalesReport = {
   cafeName: string
-  range: { from: string; to: string; days: number; preset: string }
+  range: {
+    /** Business dates (YYYY-MM-DD) of both edges. */
+    from: string
+    to: string
+    /** The edges as the report shows them: a date, or a date with the café clock time. */
+    fromText: string
+    toText: string
+    days: number
+    preset: string
+  }
   today: string
   timezone: string
   generatedAt: string

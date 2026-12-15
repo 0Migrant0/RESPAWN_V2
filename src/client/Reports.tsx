@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import type { SalesReport } from '../shared/types'
-import { api, errorText, formatDateTime, METHOD_AR, money } from './lib'
+import { api, businessDay, errorText, formatDateTime, METHOD_AR, money } from './lib'
 
 const PRESETS: { key: string; label: string }[] = [
   { key: 'today', label: 'اليوم' },
@@ -34,14 +34,12 @@ export function ReportsView() {
     try {
       const params = new URLSearchParams({ preset: nextPreset })
       if (nextPreset === 'custom') {
-        if (!nextFrom || !nextTo) throw new Error('اختر تاريخ البداية والنهاية.')
+        if (!nextFrom || !nextTo) throw new Error('اختر تاريخ ووقت البداية والنهاية.')
         params.set('from', nextFrom)
         params.set('to', nextTo)
       }
       const result = await api<SalesReport>(`/api/reports/sales?${params.toString()}`)
       setReport(result)
-      setFrom(result.range.from)
-      setTo(result.range.to)
     } catch (e) {
       setError(errorText(e))
     } finally {
@@ -55,7 +53,10 @@ export function ReportsView() {
 
   function choose(key: string) {
     setPreset(key)
-    if (key !== 'custom') void load(key)
+    if (key === 'custom') {
+      if (!from) setFrom(`${report?.range.from ?? businessDay()}T00:00`)
+      if (!to) setTo(`${report?.range.to ?? businessDay()}T23:59`)
+    } else void load(key)
   }
 
   function exportCsv() {
@@ -64,7 +65,7 @@ export function ReportsView() {
     const amount = (minor: number) => (minor / 10 ** decimals).toFixed(decimals)
     const rows: (string | number)[][] = [
       ['تقرير مبيعات', report.cafeName],
-      ['الفترة', report.range.from, report.range.to],
+      ['الفترة', report.range.fromText, report.range.toText],
       ['أُنشئ', stamp(report.generatedAt), report.timezone],
       [],
       ['المؤشر', 'القيمة'],
@@ -200,7 +201,7 @@ export function ReportsView() {
           ))}
           {report && (
             <span className="muted tiny">
-              <span dir="ltr">{report.range.from} → {report.range.to}</span> · {report.range.days} يوم
+              <span dir="ltr">{report.range.fromText} → {report.range.toText}</span> · {report.range.days} يوم
             </span>
           )}
         </div>
@@ -209,17 +210,19 @@ export function ReportsView() {
           <div className="inline-form" style={{ marginTop: 12, marginBottom: 0 }}>
             <input
               className="input"
-              type="date"
+              type="datetime-local"
+              step={60}
               dir="ltr"
-              aria-label="من تاريخ"
+              aria-label="من تاريخ ووقت"
               value={from}
               onChange={(e) => setFrom(e.target.value)}
             />
             <input
               className="input"
-              type="date"
+              type="datetime-local"
+              step={60}
               dir="ltr"
-              aria-label="إلى تاريخ"
+              aria-label="إلى تاريخ ووقت"
               value={to}
               onChange={(e) => setTo(e.target.value)}
             />
@@ -596,7 +599,7 @@ export function ReportsView() {
             </div>
             <div className="receipt-meta">
               <strong>تقرير مبيعات</strong>
-              <span dir="ltr">{report.range.from} → {report.range.to}</span>
+              <span dir="ltr">{report.range.fromText} → {report.range.toText}</span>
               <span>{stamp(report.generatedAt)}</span>
             </div>
           </header>
