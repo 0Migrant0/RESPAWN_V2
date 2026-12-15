@@ -18,6 +18,33 @@ function resolveRange(settings: SettingsRow, preset: string, from: string, to: s
   return { from, to }
 }
 
+const LOCAL_DATETIME = /^(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2})$/
+
+/** The café instant of a local date and clock time, across a DST change too. */
+function wallInstant(settings: SettingsRow, day: string, hour: number, minute: number): Date {
+  const [year, month, date] = day.split('-').map(Number)
+  const guess = Date.UTC(year, month - 1, date, hour, minute)
+  const offsetAt = (at: Date) => {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: settings.timezone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    }).formatToParts(at)
+    const get = (type: string) => Number(parts.find((part) => part.type === type)?.value ?? 0)
+    return (
+      Date.UTC(get('year'), get('month') - 1, get('day'), get('hour') % 24, get('minute'), get('second')) -
+      Math.floor(at.getTime() / 1000) * 1000
+    )
+  }
+  const first = new Date(guess - offsetAt(new Date(guess)))
+  return new Date(guess - offsetAt(first))
+}
+
 export function registerReports(app: Hono<AppContext>) {
   app.get('/api/reports/sales', async (c) => {
     if (!canManage(c.get('staff')))
@@ -29,21 +56,58 @@ export function registerReports(app: Hono<AppContext>) {
     const today = localDate(settings)
     const rawFrom = (c.req.query('from') ?? '').trim()
     const rawTo = (c.req.query('to') ?? '').trim() || today
+    let from: string
+    let to: string
+    let fromText: string
+    let toText: string
+    let start: Date
+    let end: Date
     if (preset === 'custom') {
-      if (!isDate(rawFrom) || !isDate(rawTo))
-        return fail(c, 400, 'range', 'Use YYYY-MM-DD dates for a custom range.')
+      // A custom edge is a day or a day with a clock time in the café zone.
+      const parse = (raw: string) => {
+        if (isDate(raw)) return { day: raw, clock: '', exact: null as Date | null }
+        const match = LOCAL_DATETIME.exec(raw)
+        if (!match) return null
+        const [, day, hh, mm] = match
+        const hour = Number(hh)
+        const minute = Number(mm)
+        if (hour > 23 || minute > 59) return null
+        return { day, clock: ` ${hh}:${mm}`, exact: wallInstant(settings, day, hour, minute) }
+      }
+      const edgeFrom = parse(rawFrom)
+      const edgeTo = parse(rawTo)
+      if (!edgeFrom || !edgeTo)
+        return fail(c, 400, 'range', 'Use YYYY-MM-DD or YYYY-MM-DDTHH:MM for a custom range.')
+      from = edgeFrom.day
+      to = edgeTo.day
+      fromText = `${edgeFrom.day}${edgeFrom.clock}`
+      toText = `${edgeTo.day}${edgeTo.clock}`
+      start = edgeFrom.exact ?? dayStart(settings, from)
+      // A typed time counts to its own instant; a bare date counts the whole day.
+      end = edgeTo.exact
+        ? new Date(edgeTo.exact.getTime() + 1)
+        : new Date(dayStart(settings, to).getTime() + DAY_MS)
+      if (end.getTime() <= start.getTime())
+        return fail(c, 400, 'range', 'The end must be after the start.')
+    } else {
+      const range = resolveRange(settings, preset, rawFrom, rawTo)
+      from = range.from
+      to = range.to
+      fromText = from
+      toText = to
+      if (!isDate(from) || !isDate(to))
+        return fail(c, 400, 'range', 'Use YYYY-MM-DD dates.')
+      if (to < from)
+        return fail(c, 400, 'range', 'The end date must be on or after the start date.')
+      start = dayStart(settings, from)
+      end = new Date(dayStart(settings, to).getTime() + DAY_MS)
     }
-    const { from, to } = resolveRange(settings, preset, rawFrom, rawTo)
-    if (!isDate(from) || !isDate(to))
-      return fail(c, 400, 'range', 'Use YYYY-MM-DD dates.')
-    if (to < from)
-      return fail(c, 400, 'range', 'The end date must be on or after the start date.')
     const days =
       Math.round((dayStart(settings, to).getTime() - dayStart(settings, from).getTime()) / DAY_MS) + 1
     if (days > 366) return fail(c, 400, 'range', 'Choose a range of a year or less.')
 
-    const startIso = dayStart(settings, from).toISOString()
-    const endIso = new Date(dayStart(settings, to).getTime() + DAY_MS).toISOString()
+    const startIso = start.toISOString()
+    const endIso = end.toISOString()
     const generatedAt = new Date().toISOString()
 
     const [
@@ -89,10 +153,10 @@ export function registerReports(app: Hono<AppContext>) {
         `SELECT kind, COUNT(*) AS count, COALESCE(SUM(total_minor), 0) AS total
            FROM receipts
           WHERE voided_at IS NULL AND kind IN ('session','order')
-            AND seq_date >= ? AND seq_date <= ?
+            AND issued_at >= ? AND issued_at < ?
           GROUP BY kind`,
       )
-        .bind(from, to)
+        .bind(startIso, endIso)
         .all<{ kind: string; count: number; total: number }>(),
       c.env.DB.prepare(
         `SELECT method, COUNT(*) AS count,
@@ -142,11 +206,11 @@ export function registerReports(app: Hono<AppContext>) {
         `SELECT seq_date AS date, COUNT(*) AS receipts, COALESCE(SUM(total_minor), 0) AS total
            FROM receipts
           WHERE voided_at IS NULL AND kind IN ('session','order')
-            AND seq_date >= ? AND seq_date <= ?
+            AND issued_at >= ? AND issued_at < ?
           GROUP BY seq_date
           ORDER BY seq_date`,
       )
-        .bind(from, to)
+        .bind(startIso, endIso)
         .all<{ date: string; receipts: number; total: number }>(),
       c.env.DB.prepare(
         `SELECT status, COUNT(*) AS count FROM bookings
@@ -161,11 +225,11 @@ export function registerReports(app: Hono<AppContext>) {
            FROM receipts r
            JOIN staff s ON s.id = r.issued_by
           WHERE r.voided_at IS NULL AND r.kind IN ('session','order')
-            AND r.seq_date >= ? AND r.seq_date <= ?
+            AND r.issued_at >= ? AND r.issued_at < ?
           GROUP BY r.issued_by, s.full_name
           ORDER BY amount DESC`,
       )
-        .bind(from, to)
+        .bind(startIso, endIso)
         .all<{ name: string; receipts: number; amount: number }>(),
       // Money by the hand that took it: payments carry the signed-in cashier in
       // taken_by, so this reads differently from the receipts by issuer above.
@@ -203,9 +267,9 @@ export function registerReports(app: Hono<AppContext>) {
            (SELECT COUNT(*) FROM loyalty_ledger
              WHERE kind = 'redeem' AND created_at >= ? AND created_at < ?) AS rewards_redeemed,
            (SELECT COALESCE(SUM(loyalty_discount_minor), 0) FROM receipts
-             WHERE voided_at IS NULL AND seq_date >= ? AND seq_date <= ?) AS discount`,
+             WHERE voided_at IS NULL AND issued_at >= ? AND issued_at < ?) AS discount`,
       )
-        .bind(startIso, endIso, startIso, endIso, startIso, endIso, startIso, endIso, from, to)
+        .bind(startIso, endIso, startIso, endIso, startIso, endIso, startIso, endIso, startIso, endIso)
         .first<{
           cards: number
           new_cards: number
@@ -287,7 +351,7 @@ export function registerReports(app: Hono<AppContext>) {
 
     return c.json({
       cafeName: settings.cafe_name,
-      range: { from, to, days, preset },
+      range: { from, to, fromText, toText, days, preset },
       today,
       timezone: settings.timezone,
       generatedAt,
