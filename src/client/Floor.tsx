@@ -397,7 +397,10 @@ function DeviceCard({
     >
       <header>
         <div>
-          <strong dir="ltr">{device.label}</strong>
+          <span className="device-name-line">
+            <strong dir="ltr">{device.label}</strong>
+            {live?.customerName && <span className="sitting-name">{live.customerName}</span>}
+          </span>
           <small>{device.typeCode}</small>
         </div>
         <span className={live ? (live.attention ? 'pill warn' : 'pill on') : available ? 'pill' : 'pill warn'}>

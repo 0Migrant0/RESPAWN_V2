@@ -275,6 +275,8 @@ td[dir="ltr"], th[dir="ltr"] { text-align: end; }
 .table-tile.inactive { opacity: 0.6; }
 .table-tile header { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
 .table-tile header strong { display: block; font-size: 15px; }
+.device-name-line { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+.sitting-name { color: #c4d2e4; font-size: 13px; }
 .table-tile header small { color: var(--muted); font-size: 11px; }
 .ribbon { position: absolute; top: 10px; inset-inline-end: -30px; transform: rotate(35deg); background: #24303f; color: #9fb0c6; font-size: 9px; letter-spacing: 1px; padding: 3px 34px; }
 
