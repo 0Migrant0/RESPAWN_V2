@@ -288,10 +288,12 @@ export async function liveBookingsByTable(
   fromIso: string,
   limitPerTable = 3,
 ): Promise<Map<string, ReturnType<typeof bookingView>[]>> {
+  // A seated booking is a live visit now: it leaves the bookings list and the
+  // floor strips, so the guest is not shown twice under the same device or table.
   const rows = await db
     .prepare(
       `${baseSelect}
-        WHERE b.status IN ('pending','confirmed','seated') AND b.ends_at >= ?
+        WHERE b.status IN ('pending','confirmed') AND b.ends_at >= ?
         ORDER BY b.starts_at`,
     )
     .bind(fromIso)
@@ -316,7 +318,7 @@ export async function liveBookingsByDevice(
   const rows = await db
     .prepare(
       `${baseSelect}
-        WHERE b.status IN ('pending','confirmed','seated') AND b.ends_at >= ?
+        WHERE b.status IN ('pending','confirmed') AND b.ends_at >= ?
         ORDER BY b.starts_at`,
     )
     .bind(fromIso)
