@@ -28,6 +28,7 @@ export type ManagedStaff = {
 
 export type LoginLogEntry = {
   id: string
+  staffId: string
   staffName: string
   role: Role
   /** Signed id the server sets in an HttpOnly cookie; browsers expose no MAC. */
