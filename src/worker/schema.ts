@@ -1117,6 +1117,24 @@ schemaMigrations.push({
   },
 })
 
+// A booking can be paid at the desk or left unpaid. Unpaid bookings remind the
+// desk when their session starts. Existing bookings start unpaid.
+schemaMigrations.push({
+  version: '0015',
+  apply: async (db) => {
+    const column = await db
+      .prepare(
+        `SELECT COUNT(*) AS n FROM pragma_table_info('bookings')
+          WHERE name = 'is_paid'`,
+      )
+      .first<{ n: number }>()
+    if (Number(column?.n ?? 0) > 0) return
+    await db
+      .prepare('ALTER TABLE bookings ADD COLUMN is_paid INTEGER NOT NULL DEFAULT 0')
+      .run()
+  },
+})
+
 export const seedVersion = '0002'
 
 /** The default settings row; OR IGNORE keeps whatever an owner has saved. */

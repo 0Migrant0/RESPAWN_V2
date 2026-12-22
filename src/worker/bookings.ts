@@ -77,6 +77,7 @@ type BookingRow = {
   source: BookingSource
   expected_guests: number
   notes: string | null
+  is_paid: number
   created_by: string
   created_by_name: string
   created_at: string
@@ -92,7 +93,7 @@ type BookingRow = {
 
 const baseSelect = `
   SELECT b.id, b.code, b.customer_name, b.customer_phone, b.table_id, b.starts_at, b.ends_at,
-         b.status, b.source, b.expected_guests, b.notes, b.created_by, b.created_at,
+         b.status, b.source, b.expected_guests, b.notes, b.is_paid, b.created_by, b.created_at,
          b.cancelled_at, b.cancel_reason, b.loyalty_customer_id,
          ct.name AS table_name, s.full_name AS created_by_name,
          lc.card_code AS loyalty_card_code, lc.name AS loyalty_customer_name,
@@ -123,6 +124,7 @@ export const bookingView = (row: BookingRow, now: number) => ({
   source: row.source,
   expectedGuests: row.expected_guests,
   notes: row.notes,
+  isPaid: Boolean(row.is_paid),
   devices: row.device_labels ? row.device_labels.split('، ') : [],
   // Two devices can carry the same label, so edits go by id, not by label.
   deviceIds: row.device_ids ? row.device_ids.split(',') : [],
@@ -431,6 +433,7 @@ export function registerStage4(app: Hono<AppContext>) {
     const customerName = typeof body.customerName === 'string' ? body.customerName.trim() : ''
     const customerPhone = typeof body.customerPhone === 'string' ? body.customerPhone.trim() : ''
     const notes = typeof body.notes === 'string' ? body.notes.trim() : ''
+    const isPaid = body.isPaid === true
     const source: BookingSource = SOURCES.includes(body.source) ? body.source : 'phone'
     const expectedGuests = Number(body.expectedGuests ?? 1)
     const durationMinutes = Number(body.durationMinutes)
@@ -527,6 +530,7 @@ export function registerStage4(app: Hono<AppContext>) {
           'source',
           'expected_guests',
           'notes',
+          'is_paid',
           'created_by',
           'created_at',
           'updated_at',
@@ -544,6 +548,7 @@ export function registerStage4(app: Hono<AppContext>) {
           source,
           expectedGuests,
           notes || null,
+          isPaid ? 1 : 0,
           staff.id,
           now,
           now,
@@ -595,6 +600,7 @@ export function registerStage4(app: Hono<AppContext>) {
       startIso,
       endIso,
       status,
+      isPaid,
       deviceIds,
       loyalty: card
         ? { cardCode: card.card_code, stamp: stamped }
@@ -624,6 +630,7 @@ export function registerStage4(app: Hono<AppContext>) {
     const customerPhone =
       typeof body.customerPhone === 'string' ? body.customerPhone.trim() : row.customer_phone ?? ''
     const notes = typeof body.notes === 'string' ? body.notes.trim() : row.notes ?? ''
+    const isPaid = typeof body.isPaid === 'boolean' ? body.isPaid : Boolean(row.is_paid)
     const source: BookingSource = SOURCES.includes(body.source) ? body.source : row.source
     const expectedGuests = Number(body.expectedGuests ?? row.expected_guests)
     const startDate =
@@ -696,7 +703,7 @@ export function registerStage4(app: Hono<AppContext>) {
       c.env.DB.prepare(
         `UPDATE bookings SET customer_name = ?, customer_phone = ?, table_id = ?,
            starts_at = ?, ends_at = ?, source = ?, expected_guests = ?, notes = ?,
-           loyalty_customer_id = ?, updated_at = ?
+           is_paid = ?, loyalty_customer_id = ?, updated_at = ?
          WHERE id = ?`,
       ).bind(
         customerName,
@@ -707,6 +714,7 @@ export function registerStage4(app: Hono<AppContext>) {
         source,
         expectedGuests,
         notes || null,
+        isPaid ? 1 : 0,
         loyaltyCustomerId,
         now,
         id,
@@ -736,6 +744,7 @@ export function registerStage4(app: Hono<AppContext>) {
       startIso,
       endIso,
       expectedGuests,
+      isPaid,
     })
     const updated = await c.env.DB.prepare(`${baseSelect} WHERE b.id = ?`)
       .bind(id)
