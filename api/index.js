@@ -2458,6 +2458,16 @@ schemaMigrations.push({
     await db.prepare("ALTER TABLE queue_entries ADD COLUMN device_id TEXT REFERENCES devices(id)").run();
   }
 });
+schemaMigrations.push({
+  version: "0015",
+  apply: async (db) => {
+    const column = await db.prepare(`SELECT COUNT(*) AS n FROM pragma_table_info('bookings')
+          WHERE name = 'is_paid'`).first();
+    if (Number(column?.n ?? 0) > 0)
+      return;
+    await db.prepare("ALTER TABLE bookings ADD COLUMN is_paid INTEGER NOT NULL DEFAULT 0").run();
+  }
+});
 var seedVersion = "0002";
 function defaultSettingsStatement(now) {
   return `INSERT OR IGNORE INTO settings
@@ -3446,7 +3456,7 @@ async function purgeExpiredBookings(db) {
 }
 var baseSelect = `
   SELECT b.id, b.code, b.customer_name, b.customer_phone, b.table_id, b.starts_at, b.ends_at,
-         b.status, b.source, b.expected_guests, b.notes, b.created_by, b.created_at,
+         b.status, b.source, b.expected_guests, b.notes, b.is_paid, b.created_by, b.created_at,
          b.cancelled_at, b.cancel_reason, b.loyalty_customer_id,
          ct.name AS table_name, s.full_name AS created_by_name,
          lc.card_code AS loyalty_card_code, lc.name AS loyalty_customer_name,
@@ -3474,6 +3484,7 @@ var bookingView = (row, now) => ({
   source: row.source,
   expectedGuests: row.expected_guests,
   notes: row.notes,
+  isPaid: Boolean(row.is_paid),
   devices: row.device_labels ? row.device_labels.split("، ") : [],
   deviceIds: row.device_ids ? row.device_ids.split(",") : [],
   devicesCount: Number(row.devices_count ?? 0),
@@ -3675,6 +3686,7 @@ function registerStage4(app) {
     const customerName = typeof body.customerName === "string" ? body.customerName.trim() : "";
     const customerPhone = typeof body.customerPhone === "string" ? body.customerPhone.trim() : "";
     const notes = typeof body.notes === "string" ? body.notes.trim() : "";
+    const isPaid = body.isPaid === true;
     const source = SOURCES.includes(body.source) ? body.source : "phone";
     const expectedGuests = Number(body.expectedGuests ?? 1);
     const durationMinutes = Number(body.durationMinutes);
@@ -3748,6 +3760,7 @@ function registerStage4(app) {
         "source",
         "expected_guests",
         "notes",
+        "is_paid",
         "created_by",
         "created_at",
         "updated_at",
@@ -3764,6 +3777,7 @@ function registerStage4(app) {
         source,
         expectedGuests,
         notes || null,
+        isPaid ? 1 : 0,
         staff.id,
         now,
         now,
@@ -3800,6 +3814,7 @@ function registerStage4(app) {
       startIso,
       endIso,
       status,
+      isPaid,
       deviceIds,
       loyalty: card ? { cardCode: card.card_code, stamp: stamped } : null
     });
@@ -3822,6 +3837,7 @@ function registerStage4(app) {
     const customerName = typeof body.customerName === "string" ? body.customerName.trim() : row.customer_name;
     const customerPhone = typeof body.customerPhone === "string" ? body.customerPhone.trim() : row.customer_phone ?? "";
     const notes = typeof body.notes === "string" ? body.notes.trim() : row.notes ?? "";
+    const isPaid = typeof body.isPaid === "boolean" ? body.isPaid : Boolean(row.is_paid);
     const source = SOURCES.includes(body.source) ? body.source : row.source;
     const expectedGuests = Number(body.expectedGuests ?? row.expected_guests);
     const startDate = typeof body.startsAt === "string" ? new Date(body.startsAt) : new Date(row.starts_at);
@@ -3877,8 +3893,8 @@ function registerStage4(app) {
     const statements = [
       c.env.DB.prepare(`UPDATE bookings SET customer_name = ?, customer_phone = ?, table_id = ?,
            starts_at = ?, ends_at = ?, source = ?, expected_guests = ?, notes = ?,
-           loyalty_customer_id = ?, updated_at = ?
-         WHERE id = ?`).bind(customerName, customerPhone || null, tableId, startIso, endIso, source, expectedGuests, notes || null, loyaltyCustomerId, now, id)
+           is_paid = ?, loyalty_customer_id = ?, updated_at = ?
+         WHERE id = ?`).bind(customerName, customerPhone || null, tableId, startIso, endIso, source, expectedGuests, notes || null, isPaid ? 1 : 0, loyaltyCustomerId, now, id)
     ];
     if (deviceIds) {
       statements.push(c.env.DB.prepare("DELETE FROM booking_devices WHERE booking_id = ?").bind(id));
@@ -3899,7 +3915,8 @@ function registerStage4(app) {
       tableId,
       startIso,
       endIso,
-      expectedGuests
+      expectedGuests,
+      isPaid
     });
     const updated = await c.env.DB.prepare(`${baseSelect} WHERE b.id = ?`).bind(id).first();
     return c.json({ booking: updated ? bookingView(updated, Date.now()) : null });
@@ -5488,12 +5505,14 @@ function registerStage2(app) {
     const id = c.req.param("id");
     const row = await c.env.DB.prepare(`SELECT ps.*, ct.name AS table_name, s.full_name AS staff_name,
               lc.card_code AS loyalty_card_code, lc.name AS loyalty_customer_name,
+              b.code AS booking_code, b.is_paid AS booking_is_paid,
               (SELECT GROUP_CONCAT(d.label, ' + ')
                  FROM session_devices sd JOIN devices d ON d.id = sd.device_id
                 WHERE sd.session_id = ps.id) AS device_names
          FROM play_sessions ps
          LEFT JOIN cafe_tables ct ON ct.id = ps.table_id
          LEFT JOIN loyalty_customers lc ON lc.id = ps.loyalty_customer_id
+         LEFT JOIN bookings b ON b.id = ps.booking_id
          JOIN staff s ON s.id = ps.opened_by
         WHERE ps.id = ?`).bind(id).first();
     if (!row)
@@ -5567,7 +5586,8 @@ function registerStage2(app) {
         endedAt: row.ended_at,
         openedBy: row.staff_name,
         billedMinutes: row.billed_minutes,
-        attention: row.status === "open" && settings ? sessionAttention(settings, { started_at: row.started_at, planned_end_at: row.planned_end_at }, new Date) : null
+        attention: row.status === "open" && settings ? sessionAttention(settings, { started_at: row.started_at, planned_end_at: row.planned_end_at }, new Date) : null,
+        booking: row.booking_id ? { code: row.booking_code ?? "", isPaid: Boolean(row.booking_is_paid) } : null
       },
       devices: (devices.results ?? []).map((device) => ({
         id: device.id,
@@ -5840,7 +5860,7 @@ function registerStage2(app) {
       return fail(c, 400, "minutes", "Add between 15 and 240 minutes.");
     const now = Date.now();
     const planned = session.planned_end_at ? new Date(session.planned_end_at).getTime() : NaN;
-    const base = Number.isFinite(planned) && planned > now ? planned : now;
+    const base = Number.isFinite(planned) ? planned : now;
     const started = new Date(session.started_at).getTime();
     const limit = started + settings.max_session_minutes * 60000;
     const next = base + minutes * 60000;

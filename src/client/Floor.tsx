@@ -122,6 +122,7 @@ function StartModal({
   const [queueId, setQueueId] = useState('')
   const [bookings, setBookings] = useState<Booking[]>([])
   const [bookingId, setBookingId] = useState('')
+  const pickedBooking = bookings.find((booking) => booking.id === bookingId)
   const [customerName, setCustomerName] = useState('')
   // A table session is for order items alone; devices always start their own sessions.
   const canStart = tableMode || selected.length > 0
@@ -347,6 +348,12 @@ function StartModal({
               ))}
             </select>
           </div>
+        )}
+        {pickedBooking && !pickedBooking.isPaid && (
+          <p className="attention-banner overdue" role="alert" style={{ marginBottom: 14 }}>
+            <strong>تنبيه:</strong> الحجز {pickedBooking.code} غير مدفوع بعد. حصّل المبلغ عند البدء
+            أو عند إغلاق الجلسة.
+          </p>
         )}
         {loyaltyEnabled && (
           <CustomerCardField

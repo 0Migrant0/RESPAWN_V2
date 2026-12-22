@@ -76,6 +76,7 @@ function Form({
   const [phone, setPhone] = useState(initial?.customerPhone ?? '')
   const [loyaltyCode, setLoyaltyCode] = useState(initial?.loyaltyCard?.cardCode ?? '')
   const [notes, setNotes] = useState(initial?.notes ?? '')
+  const [isPaid, setIsPaid] = useState(initial?.isPaid ?? false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
 
@@ -96,6 +97,7 @@ function Form({
           startsAt: startsAt.toISOString(),
           durationMinutes: Number(duration),
           notes,
+          isPaid,
           deviceIds,
           ...(allowOverlap ? { allowOverlap: true } : {}),
         }
@@ -224,6 +226,17 @@ function Form({
                 onChange={(e) => setNotes(e.target.value)}
                 placeholder="مثال: قرب الشاشة، عيد ميلاد"
               />
+            </label>
+            <label className="f6">
+              الدفع
+              <select
+                className="select"
+                value={isPaid ? 'paid' : 'unpaid'}
+                onChange={(e) => setIsPaid(e.target.value === 'paid')}
+              >
+                <option value="unpaid">غير مدفوع بعد</option>
+                <option value="paid">مدفوع</option>
+              </select>
             </label>
           </div>
 
@@ -551,6 +564,7 @@ export function BookingsView({ isOwner = false }: { isOwner?: boolean }) {
                     {STATUS_AR[booking.status]}
                   </span>
                   {booking.isNow && <span className="pill on">الآن</span>}
+                  {!booking.isPaid && <span className="pill warn">غير مدفوع</span>}
                 </div>
                 <p className="booking-meta">
                   <span>{booking.tableName || 'أجهزة'}</span>
@@ -594,9 +608,6 @@ export function BookingsView({ isOwner = false }: { isOwner?: boolean }) {
                 )}
                 {['pending', 'confirmed'].includes(booking.status) && (
                   <>
-                    <button className="primary tiny-btn" disabled={busy === booking.id} onClick={() => void act(booking, 'seat')}>
-                      إجلاس
-                    </button>
                     <button className="quiet tiny-btn" disabled={busy === booking.id} onClick={() => void act(booking, 'no_show')}>
                       لم يحضر
                     </button>

@@ -38,6 +38,9 @@ type SessionRow = {
   loyalty_card_code: string | null
   loyalty_customer_name: string | null
   customer_name: string | null
+  booking_id: string | null
+  booking_code: string | null
+  booking_is_paid: number | null
 }
 
 async function recompute(db: D1Database, sessionId: string, orderId: string) {
@@ -516,12 +519,14 @@ export function registerStage2(app: Hono<AppContext>) {
     const row = await c.env.DB.prepare(
       `SELECT ps.*, ct.name AS table_name, s.full_name AS staff_name,
               lc.card_code AS loyalty_card_code, lc.name AS loyalty_customer_name,
+              b.code AS booking_code, b.is_paid AS booking_is_paid,
               (SELECT GROUP_CONCAT(d.label, ' + ')
                  FROM session_devices sd JOIN devices d ON d.id = sd.device_id
                 WHERE sd.session_id = ps.id) AS device_names
          FROM play_sessions ps
          LEFT JOIN cafe_tables ct ON ct.id = ps.table_id
          LEFT JOIN loyalty_customers lc ON lc.id = ps.loyalty_customer_id
+         LEFT JOIN bookings b ON b.id = ps.booking_id
          JOIN staff s ON s.id = ps.opened_by
         WHERE ps.id = ?`,
     )
@@ -678,6 +683,9 @@ export function registerStage2(app: Hono<AppContext>) {
                 new Date(),
               )
             : null,
+        booking: row.booking_id
+          ? { code: row.booking_code ?? '', isPaid: Boolean(row.booking_is_paid) }
+          : null,
       },
       devices: (devices.results ?? []).map((device) => ({
         id: device.id,
@@ -1091,9 +1099,10 @@ export function registerStage2(app: Hono<AppContext>) {
     const planned = session.planned_end_at
       ? new Date(session.planned_end_at).getTime()
       : NaN
-    // An overdue session restarts its countdown from now: "one more hour" said
-    // at the desk means an hour from this moment, not an hour past the old end.
-    const base = Number.isFinite(planned) && planned > now ? planned : now
+    // Extra time always adds to the planned end, even when that end has passed:
+    // a session planned from 10 to 11 that gets one more hour ends at 12, not
+    // one hour after the desk asks. Without a valid plan, count from now.
+    const base = Number.isFinite(planned) ? planned : now
     const started = new Date(session.started_at).getTime()
     const limit = started + settings.max_session_minutes * 60_000
     const next = base + minutes * 60_000

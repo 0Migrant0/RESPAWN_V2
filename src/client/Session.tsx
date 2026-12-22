@@ -351,6 +351,12 @@ export function SessionView({
         </p>
       )}
 
+      {isOpen && session.booking && !session.booking.isPaid && (
+        <p className="attention-banner overdue" role="alert">
+          <strong>تنبيه:</strong> الحجز {session.booking.code} غير مدفوع بعد. حصّل المبلغ عند الإغلاق.
+        </p>
+      )}
+
       <div className="session-grid">
         <section className="card">
           <div className="section-head">

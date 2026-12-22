@@ -125,6 +125,8 @@ export type Booking = {
   source: 'walk_in' | 'phone' | 'online'
   expectedGuests: number
   notes: string | null
+  /** True when the booking is paid at the desk. Unpaid bookings add a warning at session start. */
+  isPaid: boolean
   /** Device labels, in the booking's order. */
   devices: string[]
   /** The same devices by id: labels can repeat, ids cannot. */
@@ -365,6 +367,8 @@ export type SessionDetail = {
     openedBy: string
     billedMinutes: number | null
     attention: SessionAttention | null
+    /** The booking this session belongs to, when there is one. */
+    booking: { code: string; isPaid: boolean } | null
   }
   devices: SessionDevice[]
   /** The coupon applied to this visit, when the cashier redeemed one. */
