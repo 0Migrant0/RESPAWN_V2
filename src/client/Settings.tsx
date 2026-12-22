@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import type { Catalog } from '../shared/types'
 import {
   api,
+  ApiError,
   errorText,
   loyaltyTriggerHelp,
   loyaltyTriggerTitle,
@@ -9,6 +10,9 @@ import {
   toMinor,
 } from './lib'
 import { useActionLoader } from './ActionLoader'
+
+// Matches the worker limit, so an oversized QR fails here before any upload.
+const QR_MAX_BYTES = 300 * 1024
 
 export function SettingsView({
   onSessionChanged,
@@ -149,16 +153,25 @@ export function SettingsView({
 
   async function uploadQr(file: File | null) {
     if (!file) return
-    setBusy(true)
     setError('')
     setSaved('')
+    if (file.size > QR_MAX_BYTES) {
+      const size = Math.ceil(file.size / 1024).toLocaleString('ar-SY')
+      setError(`حجم الصورة ${size} كيلوبايت، والحد الأقصى ٣٠٠ كيلوبايت. اختر صورة أصغر ثم ارفعها.`)
+      return
+    }
+    setBusy(true)
     const form = new FormData()
     form.append('file', file)
     try {
       const response = await fetch('/api/settings/ewallet-qr', { method: 'POST', body: form })
       const body = await response.json().catch(() => null)
       if (!response.ok)
-        throw new Error(body?.error?.message || 'تعذّر رفع الصورة.')
+        throw new ApiError(
+          body?.error?.message || 'تعذّر رفع الصورة.',
+          body?.error?.code || 'unknown',
+          body?.error?.details ?? null,
+        )
       setHasQr(true)
       setQrVersion((value) => value + 1)
       setSaved('تم رفع رمز QR.')

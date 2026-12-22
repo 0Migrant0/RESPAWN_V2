@@ -3428,6 +3428,22 @@ var TARGET = {
   no_show: "no_show",
   cancel: "cancelled"
 };
+var EXPIRE_AFTER_MS = 3 * 3600000;
+async function purgeExpiredBookings(db) {
+  const cutoff = new Date(Date.now() - EXPIRE_AFTER_MS).toISOString();
+  const stale = await db.prepare(`SELECT id FROM bookings
+        WHERE status IN ('pending','confirmed') AND ends_at < ?`).bind(cutoff).all();
+  const ids = (stale.results ?? []).map((row) => row.id);
+  if (!ids.length)
+    return 0;
+  const marks = ids.map(() => "?").join(",");
+  await db.batch([
+    db.prepare(`DELETE FROM booking_devices WHERE booking_id IN (${marks})`).bind(...ids),
+    db.prepare(`DELETE FROM payments WHERE booking_id IN (${marks})`).bind(...ids),
+    db.prepare(`DELETE FROM bookings WHERE id IN (${marks})`).bind(...ids)
+  ]);
+  return ids.length;
+}
 var baseSelect = `
   SELECT b.id, b.code, b.customer_name, b.customer_phone, b.table_id, b.starts_at, b.ends_at,
          b.status, b.source, b.expected_guests, b.notes, b.created_by, b.created_at,
@@ -3551,7 +3567,7 @@ async function conflict(db, deviceIds, startsAt, endsAt, excludeId) {
 }
 async function liveBookingsByTable(db, fromIso, limitPerTable = 3) {
   const rows = await db.prepare(`${baseSelect}
-        WHERE b.status IN ('pending','confirmed','seated') AND b.ends_at >= ?
+        WHERE b.status IN ('pending','confirmed') AND b.ends_at >= ?
         ORDER BY b.starts_at`).bind(fromIso).all();
   const now = Date.now();
   const grouped = new Map;
@@ -3567,7 +3583,7 @@ async function liveBookingsByTable(db, fromIso, limitPerTable = 3) {
 }
 async function liveBookingsByDevice(db, fromIso, limitPerDevice = 2) {
   const rows = await db.prepare(`${baseSelect}
-        WHERE b.status IN ('pending','confirmed','seated') AND b.ends_at >= ?
+        WHERE b.status IN ('pending','confirmed') AND b.ends_at >= ?
         ORDER BY b.starts_at`).bind(fromIso).all();
   const list = rows.results ?? [];
   if (!list.length)
@@ -3598,6 +3614,11 @@ function registerStage4(app) {
     const now = nowIso();
     let where = "";
     const binds = [];
+    try {
+      await purgeExpiredBookings(c.env.DB);
+    } catch (error) {
+      console.error("booking purge failed", error);
+    }
     if (dateParam) {
       if (!isDate(dateParam))
         return fail(c, 400, "date", "Use a YYYY-MM-DD date.");
@@ -3609,6 +3630,8 @@ function registerStage4(app) {
       where = `WHERE b.status IN ('pending','confirmed','seated') AND b.ends_at >= ?`;
       binds.push(new Date(Date.now() - 2 * 3600000).toISOString());
     }
+    if (status !== "seated")
+      where += ` AND b.status <> 'seated'`;
     if (status && status !== "all") {
       if (!["pending", "confirmed", "seated", "completed", "cancelled", "no_show"].includes(status))
         return fail(c, 400, "status", "Unknown booking status.");
@@ -3623,7 +3646,7 @@ function registerStage4(app) {
     const countsStart = dateParam ? dayStart(settings, dateParam) : todayStart;
     const countsEnd = new Date(countsStart.getTime() + 86400000);
     const counts = await c.env.DB.prepare(`SELECT
-         SUM(CASE WHEN status IN ('pending','confirmed','seated') THEN 1 ELSE 0 END) AS live,
+         SUM(CASE WHEN status IN ('pending','confirmed') THEN 1 ELSE 0 END) AS live,
          SUM(CASE WHEN status = 'cancelled' THEN 1 ELSE 0 END) AS cancelled,
          SUM(CASE WHEN status = 'no_show' THEN 1 ELSE 0 END) AS no_show,
          SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS completed
@@ -4034,6 +4057,10 @@ function sessionAttention(settings, session, now = new Date) {
 var QR_KEY = "settings/ewallet-qr";
 var QR_TYPES = new Set(["image/png", "image/jpeg", "image/webp"]);
 var QR_MAX = 300 * 1024;
+var qrUploadLimit = bodyLimit({
+  maxSize: QR_MAX + 8 * 1024,
+  onError: (c) => fail(c, 413, "file_size", "Keep the image under 300 KB.")
+});
 var ZONES = ["main", "vip", "outdoor", "counter"];
 var settingsView = (row) => ({
   cafeName: row.cafe_name,
@@ -4517,7 +4544,7 @@ function registerStage1(app) {
     await audit(c, "table.remove", "cafe_tables", id, before, null);
     return c.json({ removed: true });
   });
-  app.post("/api/settings/ewallet-qr", async (c) => {
+  app.post("/api/settings/ewallet-qr", qrUploadLimit, async (c) => {
     if (!canManage(c.get("staff")))
       return fail(c, 403, "role", "Only an admin can change the payment QR.");
     if (!c.env.FILES)
@@ -7861,6 +7888,27 @@ function resolveRange(settings, preset, from, to) {
     return { from: `${today.slice(0, 7)}-01`, to: today };
   return { from, to };
 }
+var LOCAL_DATETIME = /^(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2})$/;
+function wallInstant(settings, day, hour, minute) {
+  const [year, month, date] = day.split("-").map(Number);
+  const guess = Date.UTC(year, month - 1, date, hour, minute);
+  const offsetAt = (at) => {
+    const parts = new Intl.DateTimeFormat("en-US", {
+      timeZone: settings.timezone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hour12: false
+    }).formatToParts(at);
+    const get = (type) => Number(parts.find((part) => part.type === type)?.value ?? 0);
+    return Date.UTC(get("year"), get("month") - 1, get("day"), get("hour") % 24, get("minute"), get("second")) - Math.floor(at.getTime() / 1000) * 1000;
+  };
+  const first = new Date(guess - offsetAt(new Date(guess)));
+  return new Date(guess - offsetAt(first));
+}
 function registerReports(app) {
   app.get("/api/reports/sales", async (c) => {
     if (!canManage(c.get("staff")))
@@ -7872,20 +7920,56 @@ function registerReports(app) {
     const today = localDate(settings);
     const rawFrom = (c.req.query("from") ?? "").trim();
     const rawTo = (c.req.query("to") ?? "").trim() || today;
+    let from;
+    let to;
+    let fromText;
+    let toText;
+    let start;
+    let end;
     if (preset === "custom") {
-      if (!isDate(rawFrom) || !isDate(rawTo))
-        return fail(c, 400, "range", "Use YYYY-MM-DD dates for a custom range.");
+      const parse = (raw2) => {
+        if (isDate(raw2))
+          return { day: raw2, clock: "", exact: null };
+        const match2 = LOCAL_DATETIME.exec(raw2);
+        if (!match2)
+          return null;
+        const [, day, hh, mm] = match2;
+        const hour = Number(hh);
+        const minute = Number(mm);
+        if (hour > 23 || minute > 59)
+          return null;
+        return { day, clock: ` ${hh}:${mm}`, exact: wallInstant(settings, day, hour, minute) };
+      };
+      const edgeFrom = parse(rawFrom);
+      const edgeTo = parse(rawTo);
+      if (!edgeFrom || !edgeTo)
+        return fail(c, 400, "range", "Use YYYY-MM-DD or YYYY-MM-DDTHH:MM for a custom range.");
+      from = edgeFrom.day;
+      to = edgeTo.day;
+      fromText = `${edgeFrom.day}${edgeFrom.clock}`;
+      toText = `${edgeTo.day}${edgeTo.clock}`;
+      start = edgeFrom.exact ?? dayStart(settings, from);
+      end = edgeTo.exact ? new Date(edgeTo.exact.getTime() + 1) : new Date(dayStart(settings, to).getTime() + DAY_MS);
+      if (end.getTime() <= start.getTime())
+        return fail(c, 400, "range", "The end must be after the start.");
+    } else {
+      const range = resolveRange(settings, preset, rawFrom, rawTo);
+      from = range.from;
+      to = range.to;
+      fromText = from;
+      toText = to;
+      if (!isDate(from) || !isDate(to))
+        return fail(c, 400, "range", "Use YYYY-MM-DD dates.");
+      if (to < from)
+        return fail(c, 400, "range", "The end date must be on or after the start date.");
+      start = dayStart(settings, from);
+      end = new Date(dayStart(settings, to).getTime() + DAY_MS);
     }
-    const { from, to } = resolveRange(settings, preset, rawFrom, rawTo);
-    if (!isDate(from) || !isDate(to))
-      return fail(c, 400, "range", "Use YYYY-MM-DD dates.");
-    if (to < from)
-      return fail(c, 400, "range", "The end date must be on or after the start date.");
     const days = Math.round((dayStart(settings, to).getTime() - dayStart(settings, from).getTime()) / DAY_MS) + 1;
     if (days > 366)
       return fail(c, 400, "range", "Choose a range of a year or less.");
-    const startIso = dayStart(settings, from).toISOString();
-    const endIso = new Date(dayStart(settings, to).getTime() + DAY_MS).toISOString();
+    const startIso = start.toISOString();
+    const endIso = end.toISOString();
     const generatedAt = new Date().toISOString();
     const [
       sessions,
@@ -7921,8 +8005,8 @@ function registerReports(app) {
       c.env.DB.prepare(`SELECT kind, COUNT(*) AS count, COALESCE(SUM(total_minor), 0) AS total
            FROM receipts
           WHERE voided_at IS NULL AND kind IN ('session','order')
-            AND seq_date >= ? AND seq_date <= ?
-          GROUP BY kind`).bind(from, to).all(),
+            AND issued_at >= ? AND issued_at < ?
+          GROUP BY kind`).bind(startIso, endIso).all(),
       c.env.DB.prepare(`SELECT method, COUNT(*) AS count,
                 COALESCE(SUM(CASE WHEN direction = 1 THEN amount_minor
                                   ELSE -amount_minor END), 0) AS net
@@ -7954,9 +8038,9 @@ function registerReports(app) {
       c.env.DB.prepare(`SELECT seq_date AS date, COUNT(*) AS receipts, COALESCE(SUM(total_minor), 0) AS total
            FROM receipts
           WHERE voided_at IS NULL AND kind IN ('session','order')
-            AND seq_date >= ? AND seq_date <= ?
+            AND issued_at >= ? AND issued_at < ?
           GROUP BY seq_date
-          ORDER BY seq_date`).bind(from, to).all(),
+          ORDER BY seq_date`).bind(startIso, endIso).all(),
       c.env.DB.prepare(`SELECT status, COUNT(*) AS count FROM bookings
           WHERE starts_at >= ? AND starts_at < ?
           GROUP BY status`).bind(startIso, endIso).all(),
@@ -7965,9 +8049,9 @@ function registerReports(app) {
            FROM receipts r
            JOIN staff s ON s.id = r.issued_by
           WHERE r.voided_at IS NULL AND r.kind IN ('session','order')
-            AND r.seq_date >= ? AND r.seq_date <= ?
+            AND r.issued_at >= ? AND r.issued_at < ?
           GROUP BY r.issued_by, s.full_name
-          ORDER BY amount DESC`).bind(from, to).all(),
+          ORDER BY amount DESC`).bind(startIso, endIso).all(),
       c.env.DB.prepare(`SELECT s.full_name AS name, COUNT(*) AS payments,
                 COALESCE(SUM(CASE WHEN p.direction = 1 THEN p.amount_minor ELSE 0 END), 0) AS collected,
                 COALESCE(SUM(CASE WHEN p.direction = -1 THEN p.amount_minor ELSE 0 END), 0) AS refunded,
@@ -7993,7 +8077,7 @@ function registerReports(app) {
            (SELECT COUNT(*) FROM loyalty_ledger
              WHERE kind = 'redeem' AND created_at >= ? AND created_at < ?) AS rewards_redeemed,
            (SELECT COALESCE(SUM(loyalty_discount_minor), 0) FROM receipts
-             WHERE voided_at IS NULL AND seq_date >= ? AND seq_date <= ?) AS discount`).bind(startIso, endIso, startIso, endIso, startIso, endIso, startIso, endIso, from, to).first(),
+             WHERE voided_at IS NULL AND issued_at >= ? AND issued_at < ?) AS discount`).bind(startIso, endIso, startIso, endIso, startIso, endIso, startIso, endIso, startIso, endIso).first(),
       c.env.DB.prepare(`SELECT name, card_code, stamps, rewards, lifetime_stamps
            FROM loyalty_customers
           ORDER BY lifetime_stamps DESC, created_at
@@ -8033,7 +8117,7 @@ function registerReports(app) {
     const bookingCounts = new Map((bookings.results ?? []).map((row) => [row.status, num(row.count)]));
     return c.json({
       cafeName: settings.cafe_name,
-      range: { from, to, days, preset },
+      range: { from, to, fromText, toText, days, preset },
       today,
       timezone: settings.timezone,
       generatedAt,
@@ -8149,6 +8233,7 @@ function registerDeviceLog(app) {
     return c.json({
       entries: (rows2.results ?? []).map((row) => ({
         id: row.id,
+        staffId: row.staff_id,
         staffName: row.full_name,
         role: row.role,
         deviceId: row.device_id,
@@ -8681,6 +8766,8 @@ function createApp() {
   });
   app.use("/api/*", async (c, next) => {
     if (c.req.path === "/api/admin/restore")
+      return next();
+    if (c.req.path === "/api/settings/ewallet-qr" && c.req.method === "POST")
       return next();
     return smallBody(c, next);
   });

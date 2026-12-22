@@ -59,7 +59,7 @@ export function BackupView() {
       setFile({ name: chosen.name, backup })
       setNotice(`جاهز للاستعادة: ${rows} سجلًا من ${backup.exportedAt.slice(0, 10)}.`)
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'تعذّر قراءة الملف.')
+      setError(errorText(e))
       setFile(null)
     }
   }

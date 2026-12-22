@@ -10,7 +10,7 @@ export function loyaltyTriggerTitle(trigger: StampTrigger): string {
   return trigger === 'created' ? 'عند إنشاء الحجز' : 'عند الجلوس أو إتمام الحجز'
 }
 
-export function loyaltyTriggerRule(trigger: StampTrigger): string {
+function loyaltyTriggerRule(trigger: StampTrigger): string {
   return trigger === 'created'
     ? 'تبقى نقاط الحجز لو أُلغي بعد إنشائه أو لم يحضر'
     : 'الحجز الملغى أو الغائب لا يحتسب نقاطًا'
@@ -20,11 +20,6 @@ export function loyaltyTriggerHelp(trigger: StampTrigger): string {
   return trigger === 'created'
     ? `يحتسب الحجز نقاطه لحظة إنشائه، و${loyaltyTriggerRule(trigger)}. ${loyaltySessionStamp}`
     : `${loyaltyTriggerRule(trigger)} — النقاط عند الجلوس أو الإتمام فقط. ${loyaltySessionStamp}`
-}
-
-/** The points a visit is worth, as the desk explains them. */
-export function loyaltyPointsRule(program: LoyaltyProgram): string {
-  return `${program.pointsPerSession} نقاط لكل جلسة، ونقطة عن كل ساعة بعد الساعة الأولى.`
 }
 
 /** A span of minutes in the desk's words: «ساعة و٣٠ دقيقة». */
@@ -171,9 +166,11 @@ const AR_CODES: Record<string, string> = {
   audit: 'تعذّر قراءة سجل التدقيق.',
   auth: 'انتهت جلستك. سجّل الدخول من جديد.',
   backup: 'تعذّر إنشاء النسخة الاحتياطية.',
+  backup_fk: 'النسخة الاحتياطية تشير إلى حساب موظف غير موجود.',
   body: 'أرسل بيانات النموذج كاملة.',
   booking: 'تعذّر تنفيذ العملية على الحجز. تحقّق من الوقت والأجهزة.',
   booking_live: 'هذا الحجز عليه جلسة مفتوحة — أغلقها أولًا.',
+  booking_receipt: 'هذا الحجز أصبح جلسة لها فاتورة — احذف الفاتورة من شاشة «الفواتير».',
   cafe_name: 'أدخل اسم المقهى.',
   cancel: 'تعذّر إلغاء الحجز.',
   category: 'اختر صنفًا صحيحًا.',
@@ -184,6 +181,8 @@ const AR_CODES: Record<string, string> = {
   coupon: 'هذا الكوبون غير موجود.',
   coupon_code: 'أدخل رمز الكوبون.',
   credentials: 'بيانات الدخول غير صحيحة.',
+  cross_origin: 'رُفض الطلب من مصدر خارجي.',
+  currency: 'استخدم رمز عملة من ثلاثة أحرف مثل SYP.',
   currency_decimals: 'استخدم ٠ أو ١ أو ٢ منازل عشرية للعملة.',
   currency_symbol: 'أدخل رمز العملة.',
   customer: 'أدخل اسم العميل (حرفان على الأقل).',
@@ -199,11 +198,16 @@ const AR_CODES: Record<string, string> = {
   ewallet_address: 'أدخل عنوان المحفظة.',
   ewallet_name: 'أدخل اسم المحفظة.',
   file: 'تعذّرت معالجة الملف.',
+  file_size: 'اجعل حجم الصورة أقل من ٣٠٠ كيلوبايت.',
+  file_type: 'اختر صورة PNG أو JPEG أو WebP.',
   files: 'تعذّرت قراءة الملفات.',
   fixed: 'أدخل مبلغ خصم أكبر من صفر.',
   guests: 'عدد الأشخاص يجب أن يكون بين ١ و ٣٠.',
+  invalid_credentials: 'بيانات الدخول غير صحيحة.',
   item: 'هذا الصنف غير موجود.',
   label: 'أدخل اسمًا صحيحًا.',
+  label_taken: 'اسم الجهاز مستخدم بالفعل.',
+  locked: 'محاولات كثيرة. انتظر ١٥ دقيقة ثم حاول مجددًا.',
   max_uses: 'عدد الاستخدامات غير صحيح.',
   menu: 'تعذّر تحميل قائمة الأصناف.',
   method: 'اختر طريقة دفع.',
@@ -212,6 +216,7 @@ const AR_CODES: Record<string, string> = {
   min_subtotal: 'أدخل حدًا أدنى صحيحًا.',
   minutes: 'أدخل عدد دقائق صحيحًا.',
   name: 'هذا الاسم غير صالح.',
+  name_taken: 'اسم الطاولة مستخدم بالفعل.',
   not_found: 'العنصر المطلوب غير موجود.',
   notes: 'اجعل الملاحظة أقل من ٣٠٠ حرف.',
   order: 'هذا الطلب غير موجود.',
@@ -219,6 +224,8 @@ const AR_CODES: Record<string, string> = {
   past: 'اختر وقتًا ينتهي في المستقبل.',
   percent: 'النسبة يجب أن تكون بين ١ و ١٠٠.',
   phone: 'أدخل رقم هاتف صحيحًا.',
+  pin: 'الرمز (PIN) يجب أن يكون من ٤ إلى ٨ أرقام.',
+  planned: 'الوقت المخطط يجب أن يكون بين ١٥ و ١٤٤٠ دقيقة.',
   price: 'أدخل سعرًا صحيحًا.',
   product: 'هذا المنتج غير موجود.',
   qty: 'أدخل كمية صحيحة.',
@@ -245,6 +252,7 @@ const AR_CODES: Record<string, string> = {
   session_empty: 'لا يوجد في الجلسة ما يكفي للخصم.',
   session_open: 'هناك جلسة مفتوحة بالفعل.',
   settings: 'الإعدادات غير محفوظة بعد.',
+  setup_done: 'البوابة لديها مالك بالفعل.',
   settle: 'تعذّر تحصيل الجلسة.',
   staff: 'هذا الموظف غير موجود.',
   staff_delete: 'تعذّر حذف الموظف.',
@@ -252,8 +260,10 @@ const AR_CODES: Record<string, string> = {
   starts_at: 'اختر تاريخ الحجز ووقته.',
   status: 'حالة الحجز لا تسمح بهذا الإجراء.',
   table: 'هذه الطاولة غير موجودة.',
+  table_busy: 'هذه الطاولة عليها جلسة أو حجز قائم.',
   taken: 'هذه القيمة مستخدمة بالفعل.',
   target: 'العنصر المختار لم يعد موجودًا.',
+  timezone: 'استخدم منطقة زمنية صحيحة مثل Asia/Damascus.',
   too_large: 'الطلب أكبر من الحد المسموح.',
   transition: 'لا يمكن تنفيذ هذا الإجراء على حالة الحجز الحالية.',
   type: 'اختر نوعًا صحيحًا.',
@@ -262,6 +272,7 @@ const AR_CODES: Record<string, string> = {
   undo_done: 'تم التراجع من قبل.',
   undo_expired: 'انتهت مدة التراجع (٧ أيام).',
   undo_kind: 'نوع العملية لا يقبل التراجع.',
+  username: 'اسم المستخدم من ٣ إلى ٣٢ حرفًا إنجليزيًا صغيرًا أو رقمًا أو . أو - أو _.',
   username_taken: 'اسم المستخدم مستخدم بالفعل.',
   valid_from: 'استخدم تاريخ بداية صحيحًا.',
   valid_to: 'استخدم تاريخ نهاية صحيحًا.',
@@ -308,18 +319,6 @@ const AR_CODES: Record<string, string> = {
 }
 
 const AR_ERRORS: Record<string, string> = {
-  invalid_credentials: 'البريد أو كلمة المرور غير صحيحة.',
-  locked: 'محاولات كثيرة. انتظر ١٥ دقيقة ثم حاول مجددًا.',
-  cross_origin: 'رُفض الطلب من مصدر خارجي.',
-  setup_done: 'البوابة لديها مالك بالفعل.',
-  label_taken: 'اسم الجهاز مستخدم بالفعل.',
-  name_taken: 'اسم الطاولة مستخدم بالفعل.',
-  table_busy: 'هذه الطاولة عليها جلسة أو حجز قائم.',
-  timezone: 'استخدم منطقة زمنية صحيحة مثل Asia/Damascus.',
-  currency: 'استخدم رمز عملة من ثلاثة أحرف مثل SYP.',
-  file_type: 'اختر صورة PNG أو JPEG أو WebP.',
-  file_size: 'اجعل حجم الصورة أقل من ٣٠٠ كيلوبايت.',
-  role: 'هذه العملية للمشرف أو المالك فقط.',
   'failed to fetch': 'تعذّر الوصول إلى الخادم. تحقّق من الاتصال ثم أعد المحاولة.',
   networkerror: 'تعذّر الوصول إلى الخادم. تحقّق من الاتصال ثم أعد المحاولة.',
   'load failed': 'تعذّر الوصول إلى الخادم. تحقّق من الاتصال ثم أعد المحاولة.',

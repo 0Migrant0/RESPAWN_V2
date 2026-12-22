@@ -7,10 +7,12 @@ import type {
   FloorDevice,
   QueueBoard,
   SessionAttention,
+  SessionDetail,
   TableView,
 } from '../shared/types'
 import { CustomerCardField } from './CustomerCardField'
 import { CustomerNameField } from './CustomerNameField'
+import { CloseDialog } from './SessionPayments'
 import {
   api,
   bookedLeft,
@@ -366,6 +368,108 @@ function StartModal({
   )
 }
 
+/**
+ * Upcoming bookings under a tile, in the same two-line rows on devices and
+ * tables: the customer and the slot on top, the status under them. Each time
+ * is isolated so the Arabic AM/PM marker cannot reorder the range.
+ */
+function BookingStrip({
+  bookings,
+  now,
+  showPhone = false,
+}: {
+  bookings: Booking[]
+  now: number
+  showPhone?: boolean
+}) {
+  if (bookings.length === 0) return null
+  return (
+    <div className="booking-strip">
+      <span className="booking-strip-title">حجوزات قادمة</span>
+      {bookings.slice(0, 2).map((booking) => {
+        const day = bookingDay(booking.startsAt, now)
+        return (
+          <div key={booking.id} className={booking.isNow ? 'booking-line now' : 'booking-line'}>
+            <div className="booking-head">
+              <strong className="booking-name" title={booking.customerName}>
+                {booking.customerName}
+              </strong>
+              <span className={`booking-state status-${booking.status}`}>
+                {BOOKING_AR[booking.status]}
+              </span>
+            </div>
+            <div className="booking-when">
+              <span className="booking-slot">
+                <span className="booking-word">من</span>
+                <bdi>{timeShort(booking.startsAt)}</bdi>
+                <span className="booking-word">إلى</span>
+                <bdi>{timeShort(booking.endsAt)}</bdi>
+              </span>
+              {day && <span className="booking-day">{day}</span>}
+              {showPhone && booking.customerPhone && (
+                <a dir="ltr" href={`tel:${booking.customerPhone}`} className="booking-call">
+                  {booking.customerPhone}
+                </a>
+              )}
+            </div>
+          </div>
+        )
+      })}
+    </div>
+  )
+}
+
+/**
+ * Closes a session from its floor card: loads the session detail the close
+ * dialog needs, so the desk can close and bill without opening the session
+ * screen first.
+ */
+function CloseSessionDialog({
+  sessionId,
+  onClose,
+  onClosed,
+}: {
+  sessionId: string
+  onClose: () => void
+  onClosed: (receiptId: string) => void
+}) {
+  const [detail, setDetail] = useState<SessionDetail | null>(null)
+  const [error, setError] = useState('')
+
+  useEffect(() => {
+    let live = true
+    api<SessionDetail>(`/api/sessions/${sessionId}`)
+      .then((result) => {
+        if (live) setDetail(result)
+      })
+      .catch((e) => {
+        if (live) setError(errorText(e))
+      })
+    return () => {
+      live = false
+    }
+  }, [sessionId])
+
+  if (detail) return <CloseDialog detail={detail} onClose={onClose} onClosed={onClosed} />
+  return (
+    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="إغلاق الجلسة">
+      <div className="modal">
+        <div className="section-head">
+          <div>
+            <h3>إغلاق الجلسة</h3>
+            {error ? (
+              <p role="alert" className="error tiny">{error}</p>
+            ) : (
+              <p className="muted tiny">جارٍ تحميل الجلسة…</p>
+            )}
+          </div>
+          <button type="button" className="quiet tiny-btn" onClick={onClose}>إغلاق</button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
 function DeviceCard({
   device,
   symbol,
@@ -373,6 +477,7 @@ function DeviceCard({
   now,
   onStart,
   onOpenSession,
+  onCloseSession,
 }: {
   device: FloorDevice
   symbol: string
@@ -380,6 +485,7 @@ function DeviceCard({
   now: number
   onStart: (id: string) => void
   onOpenSession: (id: string) => void
+  onCloseSession: (id: string) => void
 }) {
   const live = device.session
   const available = device.status === 'available'
@@ -395,35 +501,48 @@ function DeviceCard({
         .filter(Boolean)
         .join(' ')}
     >
-      <header>
-        <div>
+      <header className="tile-head">
+        <div className="tile-title">
           <span className="device-name-line">
             <strong dir="ltr">{device.label}</strong>
             {live?.customerName && <span className="sitting-name">{live.customerName}</span>}
           </span>
-          <small>{device.typeCode}</small>
+          {device.typeCode !== device.label && <small dir="ltr">{device.typeCode}</small>}
         </div>
         <span className={live ? (live.attention ? 'pill warn' : 'pill on') : available ? 'pill' : 'pill warn'}>
           {live ? (live.attention ? ATTENTION_AR[live.attention] : 'جلسة جارية') : DEVICE_STATUS_AR[device.status]}
         </span>
       </header>
 
-      {live ? (
-        <div className="live-body">
-          <span className="clock-line">
-            <span className="clock small" dir="ltr">{elapsed(live.startedAt, now)}</span>
-            {slot && <BookedChips booked={slot.booked} left={slot.left} />}
-          </span>
-          {live.attention && <span className="attention-text">{ATTENTION_AR[live.attention]}</span>}
-          <button className="primary tiny-btn" onClick={() => onOpenSession(live.id)}>
-            فتح الجلسة
-          </button>
-        </div>
-      ) : (
-        <>
+      <div className="tile-body">
+        {live ? (
+          <>
+            <span className="clock-line">
+              <span className="clock small" dir="ltr">{elapsed(live.startedAt, now)}</span>
+              {slot && <BookedChips booked={slot.booked} left={slot.left} />}
+            </span>
+            {live.attention && <span className="attention-text">{ATTENTION_AR[live.attention]}</span>}
+          </>
+        ) : (
           <div className="device-card-meta">
             <span>{money(device.hourlyRateMinor, symbol, decimals)}/ساعة</span>
           </div>
+        )}
+      </div>
+
+      <BookingStrip bookings={device.bookings} now={now} />
+
+      <div className="tile-foot">
+        {live ? (
+          <div className="tile-actions">
+            <button className="primary tiny-btn" onClick={() => onOpenSession(live.id)}>
+              فتح الجلسة
+            </button>
+            <button className="quiet tiny-btn danger" onClick={() => onCloseSession(live.id)}>
+              إغلاق الجلسة
+            </button>
+          </div>
+        ) : (
           <button
             className="quiet start-btn"
             disabled={!available}
@@ -431,28 +550,8 @@ function DeviceCard({
           >
             {available ? 'بدء جلسة' : 'غير متاح'}
           </button>
-        </>
-      )}
-
-      {device.bookings.length > 0 && (
-        <div className="booking-strip">
-          {device.bookings.slice(0, 2).map((booking) => {
-            const day = bookingDay(booking.startsAt, now)
-            return (
-              <div key={booking.id} className={booking.isNow ? 'booking-line now' : 'booking-line'}>
-                <span dir="ltr" className="booking-slot">
-                  {timeShort(booking.startsAt)}–{timeShort(booking.endsAt)}
-                </span>
-                <strong>{booking.customerName}</strong>
-                <small>
-                  {BOOKING_AR[booking.status]}
-                  {day ? ` · ${day}` : ''}
-                </small>
-              </div>
-            )
-          })}
-        </div>
-      )}
+        )}
+      </div>
     </article>
   )
 }
@@ -462,11 +561,13 @@ function TableCard({
   now,
   onStart,
   onOpenSession,
+  onCloseSession,
 }: {
   table: TableView
   now: number
   onStart: () => void
   onOpenSession: (id: string) => void
+  onCloseSession: (id: string) => void
 }) {
   const booked = table.session ? bookedLeft(table.session, now) : null
   return (
@@ -481,8 +582,8 @@ function TableCard({
         .filter(Boolean)
         .join(' ')}
     >
-      <header>
-        <div>
+      <header className="tile-head">
+        <div className="tile-title">
           <strong>{table.name}</strong>
           <small>{table.seats} مقاعد</small>
         </div>
@@ -490,6 +591,8 @@ function TableCard({
           <span className={table.session.attention ? 'pill warn' : 'pill on'}>
             {table.session.attention ? ATTENTION_AR[table.session.attention] : 'جلسة جارية'}
           </span>
+        ) : !table.active ? (
+          <span className="pill">مغلقة</span>
         ) : table.reservedNow ? (
           <span className="pill warn">محجوز الآن</span>
         ) : table.bookings.length ? (
@@ -501,25 +604,40 @@ function TableCard({
         )}
       </header>
 
-      {table.session ? (
-        <div className="live-body">
-          <span className="clock-line">
-            <span className="clock small" dir="ltr">{elapsed(table.session.startedAt, now)}</span>
-            {booked && <BookedChips booked={booked.booked} left={booked.left} />}
-          </span>
-          {table.session.attention && (
-            <span className="attention-text">{ATTENTION_AR[table.session.attention]}</span>
-          )}
-          {table.reservedNow && (
-            <span className="booking-alert">حجز ينتظر الآن — راجع الحجوزات</span>
-          )}
-          <button className="primary tiny-btn" onClick={() => onOpenSession(table.session!.id)}>
-            فتح الجلسة
-          </button>
-        </div>
-      ) : (
-        <>
-          <p className="muted tiny">تخزّن الأصناف وتُصدر فاتورة بها.</p>
+      <div className="tile-body">
+        {table.session ? (
+          <>
+            <span className="clock-line">
+              <span className="clock small" dir="ltr">{elapsed(table.session.startedAt, now)}</span>
+              {booked && <BookedChips booked={booked.booked} left={booked.left} />}
+            </span>
+            {table.session.attention && (
+              <span className="attention-text">{ATTENTION_AR[table.session.attention]}</span>
+            )}
+            {table.reservedNow && (
+              <span className="booking-alert">حجز ينتظر الآن — راجع الحجوزات</span>
+            )}
+          </>
+        ) : (
+          <p className="muted tiny tile-note">
+            {table.active ? 'تخزّن الأصناف وتُصدر فاتورة بها.' : 'الطاولة مغلقة ولا تستقبل جلسات.'}
+          </p>
+        )}
+      </div>
+
+      <BookingStrip bookings={table.bookings} now={now} showPhone />
+
+      <div className="tile-foot">
+        {table.session ? (
+          <div className="tile-actions">
+            <button className="primary tiny-btn" onClick={() => onOpenSession(table.session!.id)}>
+              فتح الجلسة
+            </button>
+            <button className="quiet tiny-btn danger" onClick={() => onCloseSession(table.session!.id)}>
+              إغلاق الجلسة
+            </button>
+          </div>
+        ) : (
           <button
             className="quiet start-btn"
             disabled={!table.active}
@@ -527,42 +645,23 @@ function TableCard({
           >
             بدء جلسة طاولة
           </button>
-        </>
-      )}
-      {!table.active && !table.session && <span className="ribbon">مغلقة</span>}
-
-      {table.bookings.length > 0 && (
-        <div className="booking-strip">
-          {table.bookings.slice(0, 2).map((booking) => {
-            const day = bookingDay(booking.startsAt, now)
-            return (
-              <div key={booking.id} className={booking.isNow ? 'booking-line now' : 'booking-line'}>
-                <span dir="ltr" className="booking-slot">
-                  {timeShort(booking.startsAt)}–{timeShort(booking.endsAt)}
-                </span>
-                <strong>{booking.customerName}</strong>
-                <small>
-                  {BOOKING_AR[booking.status]}
-                  {day ? ` · ${day}` : ''}
-                </small>
-                {booking.customerPhone && (
-                  <a dir="ltr" href={`tel:${booking.customerPhone}`} className="booking-call">
-                    {booking.customerPhone}
-                  </a>
-                )}
-              </div>
-            )
-          })}
-        </div>
-      )}
+        )}
+      </div>
     </article>
   )
 }
 
-export function FloorView({ onOpenSession }: { onOpenSession: (id: string) => void }) {
+export function FloorView({
+  onOpenSession,
+  onReceipt,
+}: {
+  onOpenSession: (id: string) => void
+  onReceipt: (id: string) => void
+}) {
   const [data, setData] = useState<FloorData | null>(null)
   const [error, setError] = useState('')
   const [starting, setStarting] = useState<{ deviceIds?: string[]; tableId?: string } | null>(null)
+  const [closingId, setClosingId] = useState<string | null>(null)
   const [now, setNow] = useState(Date.now())
 
   useEffect(() => {
@@ -690,6 +789,7 @@ export function FloorView({ onOpenSession }: { onOpenSession: (id: string) => vo
                   now={now}
                   onStart={(deviceId) => setStarting({ deviceIds: [deviceId] })}
                   onOpenSession={onOpenSession}
+                  onCloseSession={setClosingId}
                 />
               ))}
             </div>
@@ -719,6 +819,7 @@ export function FloorView({ onOpenSession }: { onOpenSession: (id: string) => vo
                     now={now}
                     onStart={() => setStarting({ tableId: table.id })}
                     onOpenSession={onOpenSession}
+                    onCloseSession={setClosingId}
                   />
                 ))}
               </div>
@@ -746,6 +847,17 @@ export function FloorView({ onOpenSession }: { onOpenSession: (id: string) => vo
           onStarted={(id) => {
             setStarting(null)
             onOpenSession(id)
+          }}
+        />
+      )}
+
+      {closingId && (
+        <CloseSessionDialog
+          sessionId={closingId}
+          onClose={() => setClosingId(null)}
+          onClosed={(receiptId) => {
+            setClosingId(null)
+            onReceipt(receiptId)
           }}
         />
       )}

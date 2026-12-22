@@ -201,7 +201,6 @@ type NavItem = {
   key: string
   ar: string
   en: string
-  stage: number
   group: NavGroup
   roles?: Staff['role'][]
 }
@@ -218,21 +217,21 @@ const NAV_GROUPS: { key: NavGroup; ar: string }[] = [
 
 // Ordered by daily use: the floor first, then the back office, then owner-only records.
 const NAV: NavItem[] = [
-  { key: 'floor', ar: 'الصالة', en: 'Floor', stage: 1, group: 'ops' },
-  { key: 'orders', ar: 'الطلبات', en: 'Orders', stage: 2, group: 'ops' },
-  { key: 'queue', ar: 'الدور', en: 'Queue', stage: 4, group: 'ops' },
-  { key: 'loyalty', ar: 'الولاء', en: 'Loyalty', stage: 9, group: 'ops' },
-  { key: 'bookings', ar: 'الحجوزات', en: 'Bookings', stage: 4, group: 'ops' },
-  { key: 'receipts', ar: 'الفواتير', en: 'Receipts', stage: 3, group: 'ops' },
-  { key: 'admin', ar: 'الأجهزة', en: 'Devices', stage: 1, group: 'manage', roles: ['superadmin', 'admin'] },
-  { key: 'menu', ar: 'المنيو', en: 'Menu', stage: 2, group: 'manage', roles: ['superadmin', 'admin'] },
-  { key: 'coupons', ar: 'الكوبونات', en: 'Coupons', stage: 5, group: 'manage', roles: ['superadmin', 'admin'] },
-  { key: 'staff', ar: 'الموظفون', en: 'Staff', stage: 1, group: 'manage', roles: ['superadmin', 'admin'] },
-  { key: 'reports', ar: 'التقارير', en: 'Reports', stage: 7, group: 'manage', roles: ['superadmin', 'admin'] },
-  { key: 'settings', ar: 'الإعدادات', en: 'Settings', stage: 1, group: 'manage', roles: ['superadmin', 'admin'] },
-  { key: 'login-log', ar: 'سجل الدخول', en: 'Sign-ins', stage: 8, group: 'owner', roles: ['superadmin'] },
-  { key: 'audit', ar: 'سجل التدقيق', en: 'Audit', stage: 8, group: 'owner', roles: ['superadmin'] },
-  { key: 'backup', ar: 'النسخ الاحتياطي', en: 'Backup', stage: 8, group: 'owner', roles: ['superadmin'] },
+  { key: 'floor', ar: 'الصالة', en: 'Floor', group: 'ops' },
+  { key: 'orders', ar: 'الطلبات', en: 'Orders', group: 'ops' },
+  { key: 'queue', ar: 'الدور', en: 'Queue', group: 'ops' },
+  { key: 'loyalty', ar: 'الولاء', en: 'Loyalty', group: 'ops' },
+  { key: 'bookings', ar: 'الحجوزات', en: 'Bookings', group: 'ops' },
+  { key: 'receipts', ar: 'الفواتير', en: 'Receipts', group: 'ops' },
+  { key: 'admin', ar: 'الأجهزة', en: 'Devices', group: 'manage', roles: ['superadmin', 'admin'] },
+  { key: 'menu', ar: 'المنيو', en: 'Menu', group: 'manage', roles: ['superadmin', 'admin'] },
+  { key: 'coupons', ar: 'الكوبونات', en: 'Coupons', group: 'manage', roles: ['superadmin', 'admin'] },
+  { key: 'staff', ar: 'الموظفون', en: 'Staff', group: 'manage', roles: ['superadmin', 'admin'] },
+  { key: 'reports', ar: 'التقارير', en: 'Reports', group: 'manage', roles: ['superadmin', 'admin'] },
+  { key: 'settings', ar: 'الإعدادات', en: 'Settings', group: 'manage', roles: ['superadmin', 'admin'] },
+  { key: 'login-log', ar: 'سجل الدخول', en: 'Sign-ins', group: 'owner', roles: ['superadmin'] },
+  { key: 'audit', ar: 'سجل التدقيق', en: 'Audit', group: 'owner', roles: ['superadmin'] },
+  { key: 'backup', ar: 'النسخ الاحتياطي', en: 'Backup', group: 'owner', roles: ['superadmin'] },
 ]
 
 function Shell({
@@ -280,23 +279,6 @@ function Shell({
     startAtTop()
   }
   const current = NAV.find((item) => item.key === view) || NAV[0]
-  const built = [
-    'floor',
-    'admin',
-    'settings',
-    'bookings',
-    'queue',
-    'staff',
-    'menu',
-    'receipts',
-    'orders',
-    'coupons',
-    'loyalty',
-    'reports',
-    'login-log',
-    'audit',
-    'backup',
-  ]
 
   async function signOut() {
     setBusy(true)
@@ -361,7 +343,9 @@ function Shell({
           />
         ) : (
           <>
-            {view === 'floor' && <FloorView onOpenSession={openSession} />}
+            {view === 'floor' && (
+              <FloorView onOpenSession={openSession} onReceipt={openReceipt} />
+            )}
             {view === 'admin' && <AdminView />}
             {view === 'settings' && (
               <SettingsView
@@ -390,16 +374,6 @@ function Shell({
             {view === 'login-log' && <DeviceLogView />}
             {view === 'audit' && <AuditLogView />}
             {view === 'backup' && <BackupView />}
-            {!built.includes(view) && (
-              <section className="card empty">
-                <span className="stage">المرحلة {current.stage}</span>
-                <h3>{current.ar} تُبنى في المرحلة {current.stage}</h3>
-                <p className="muted">
-                  الأساس والصالة والجلسات وإدارة الأجهزة والإعدادات جاهزة. هذا القسم يصل في
-                  المرحلة {current.stage}.
-                </p>
-              </section>
-            )}
           </>
         )}
       </main>

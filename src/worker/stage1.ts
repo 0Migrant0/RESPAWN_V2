@@ -1,4 +1,5 @@
 import type { Hono } from 'hono'
+import { bodyLimit } from 'hono/body-limit'
 import { canManage, fail, nowIso, audit, type AppContext } from './context'
 import { getSettings, type SettingsRow } from './db'
 import { dayStart, liveBookingsByDevice, liveBookingsByTable, type BookingView } from './bookings'
@@ -8,6 +9,11 @@ import { sessionAttention } from './sessionAttention'
 const QR_KEY = 'settings/ewallet-qr'
 const QR_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp'])
 const QR_MAX = 300 * 1024
+// The multipart wrapper adds a few hundred bytes around the image itself.
+const qrUploadLimit = bodyLimit({
+  maxSize: QR_MAX + 8 * 1024,
+  onError: (c) => fail(c, 413, 'file_size', 'Keep the image under 300 KB.'),
+})
 
 const ZONES = ['main', 'vip', 'outdoor', 'counter'] as const
 
@@ -721,7 +727,7 @@ export function registerStage1(app: Hono<AppContext>) {
     return c.json({ removed: true })
   })
 
-  app.post('/api/settings/ewallet-qr', async (c) => {
+  app.post('/api/settings/ewallet-qr', qrUploadLimit, async (c) => {
     if (!canManage(c.get('staff')))
       return fail(c, 403, 'role', 'Only an admin can change the payment QR.')
     if (!c.env.FILES) return fail(c, 503, 'files', 'File storage is not configured.')

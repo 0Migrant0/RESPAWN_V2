@@ -40,6 +40,7 @@ export function registerDeviceLog(app: Hono<AppContext>) {
     return c.json({
       entries: (rows.results ?? []).map((row) => ({
         id: row.id,
+        staffId: row.staff_id,
         staffName: row.full_name,
         role: row.role,
         deviceId: row.device_id,

@@ -258,7 +258,7 @@ describe('portal on Postgres', () => {
       body: JSON.stringify({
         customerName: 'زبون تجريبي',
         customerPhone: '0999999999',
-        tableId: setup.tables[1]!.id,
+        deviceIds: [deviceId!],
         source: 'phone',
         durationMinutes: 60,
         startsAt: new Date(Date.now() + 3 * 86_400_000).toISOString(),
@@ -948,7 +948,7 @@ describe('portal on Postgres', () => {
       body: JSON.stringify({
         customerName: 'رامي الحجز',
         customerPhone: '0988777666',
-        tableId: setup.tables[2]!.id,
+        deviceIds: [await makeDevice('جهاز نقاط الحجز')],
         source: 'phone',
         durationMinutes: 90,
         startsAt: new Date(Date.now() + 4 * 86_400_000).toISOString(),

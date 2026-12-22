@@ -115,15 +115,3 @@ export async function requireApproval(
     response: fail(c, 403, 'approval_invalid', 'The owner password is not correct.'),
   }
 }
-
-/** True when this amount would need a second pair of eyes for this staff member. */
-export async function needsApproval(
-  c: Context<AppContext>,
-  amountMinor: number,
-): Promise<boolean> {
-  const staff = c.get('staff')
-  if (staff.role === 'superadmin') return false
-  const settings = await getSettings(c.env.DB)
-  const threshold = Number(settings?.approval_threshold_minor ?? 0)
-  return threshold > 0 && amountMinor >= threshold
-}

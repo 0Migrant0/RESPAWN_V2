@@ -144,9 +144,10 @@ export function createApp() {
     onError: (c) => fail(c, 413, 'too_large', 'Request is too large.'),
   })
   app.use('/api/*', async (c, next) => {
-    // A restore file is the one request that is legitimately large; the route
-    // checks its own size and only the owner can reach it.
+    // A restore file and a wallet QR image are the two requests that are
+    // legitimately larger than a JSON body; each route checks its own size.
     if (c.req.path === '/api/admin/restore') return next()
+    if (c.req.path === '/api/settings/ewallet-qr' && c.req.method === 'POST') return next()
     return smallBody(c, next)
   })
 
