@@ -1091,9 +1091,10 @@ export function registerStage2(app: Hono<AppContext>) {
     const planned = session.planned_end_at
       ? new Date(session.planned_end_at).getTime()
       : NaN
-    // An overdue session restarts its countdown from now: "one more hour" said
-    // at the desk means an hour from this moment, not an hour past the old end.
-    const base = Number.isFinite(planned) && planned > now ? planned : now
+    // Extra time always adds to the planned end, even when that end has passed:
+    // a session planned from 10 to 11 that gets one more hour ends at 12, not
+    // one hour after the desk asks. Without a valid plan, count from now.
+    const base = Number.isFinite(planned) ? planned : now
     const started = new Date(session.started_at).getTime()
     const limit = started + settings.max_session_minutes * 60_000
     const next = base + minutes * 60_000

@@ -5840,7 +5840,7 @@ function registerStage2(app) {
       return fail(c, 400, "minutes", "Add between 15 and 240 minutes.");
     const now = Date.now();
     const planned = session.planned_end_at ? new Date(session.planned_end_at).getTime() : NaN;
-    const base = Number.isFinite(planned) && planned > now ? planned : now;
+    const base = Number.isFinite(planned) ? planned : now;
     const started = new Date(session.started_at).getTime();
     const limit = started + settings.max_session_minutes * 60000;
     const next = base + minutes * 60000;
