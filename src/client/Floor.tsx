@@ -384,28 +384,33 @@ function BookingStrip({
   bookings,
   now,
   showPhone = false,
+  onPick,
 }: {
   bookings: Booking[]
   now: number
   showPhone?: boolean
+  onPick?: (booking: Booking) => void
 }) {
   if (bookings.length === 0) return null
   return (
     <div className="booking-strip">
-      <span className="booking-strip-title">حجوزات قادمة</span>
+      <span className="booking-strip-title">
+        {onPick ? 'حجوزات قادمة — اضغط على الحجز لبدء الجلسة' : 'حجوزات قادمة'}
+      </span>
       {bookings.slice(0, 2).map((booking) => {
         const day = bookingDay(booking.startsAt, now)
-        return (
-          <div key={booking.id} className={booking.isNow ? 'booking-line now' : 'booking-line'}>
-            <div className="booking-head">
+        const className = `booking-line${booking.isNow ? ' now' : ''}${onPick ? ' booking-line-btn' : ''}`
+        const content = (
+          <>
+            <span className="booking-head">
               <strong className="booking-name" title={booking.customerName}>
                 {booking.customerName}
               </strong>
               <span className={`booking-state status-${booking.status}`}>
                 {BOOKING_AR[booking.status]}
               </span>
-            </div>
-            <div className="booking-when">
+            </span>
+            <span className="booking-when">
               <span className="booking-slot">
                 <span className="booking-word">من</span>
                 <bdi>{timeShort(booking.startsAt)}</bdi>
@@ -418,7 +423,22 @@ function BookingStrip({
                   {booking.customerPhone}
                 </a>
               )}
-            </div>
+            </span>
+          </>
+        )
+        return onPick ? (
+          <button
+            key={booking.id}
+            type="button"
+            className={className}
+            onClick={() => onPick(booking)}
+            title="بدء الجلسة من هذا الحجز"
+          >
+            {content}
+          </button>
+        ) : (
+          <div key={booking.id} className={className}>
+            {content}
           </div>
         )
       })}
@@ -477,12 +497,98 @@ function CloseSessionDialog({
   )
 }
 
+function StartBookingDialog({
+  booking,
+  deviceId,
+  deviceLabel,
+  onClose,
+  onStarted,
+}: {
+  booking: Booking
+  deviceId: string
+  deviceLabel: string
+  onClose: () => void
+  onStarted: (id: string) => void
+}) {
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const deviceIds = booking.deviceIds.length ? booking.deviceIds : [deviceId]
+  const minutes = Math.round((Date.parse(booking.endsAt) - Date.parse(booking.startsAt)) / 60_000)
+
+  async function start() {
+    setBusy(true)
+    setError('')
+    try {
+      const result = await api<{ session: { id: string } }>('/api/sessions', {
+        method: 'POST',
+        body: JSON.stringify({
+          deviceIds,
+          ...(Number.isFinite(minutes) && minutes >= 15 ? { plannedMinutes: minutes } : {}),
+          customerName: booking.customerName,
+          bookingId: booking.id,
+        }),
+      })
+      onStarted(result.session.id)
+    } catch (e) {
+      setError(errorText(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="تأكيد بدء الجلسة">
+      <div className="modal">
+        <div className="section-head">
+          <div>
+            <h3>بدء الجلسة من الحجز</h3>
+            <p className="muted tiny">تأكد من بيانات الحجز قبل البدء.</p>
+          </div>
+          <button type="button" className="quiet tiny-btn" onClick={onClose} disabled={busy}>
+            إغلاق
+          </button>
+        </div>
+        <div className="stack" style={{ marginBottom: 14 }}>
+          <p>
+            <strong>{booking.customerName}</strong>
+          </p>
+          <p className="muted tiny">
+            الحجز {booking.code} · {booking.devices.length ? booking.devices.join('، ') : deviceLabel}
+          </p>
+          <p className="booking-slot" style={{ fontSize: 12 }}>
+            <span className="booking-word">من</span>
+            <bdi>{timeShort(booking.startsAt)}</bdi>
+            <span className="booking-word">إلى</span>
+            <bdi>{timeShort(booking.endsAt)}</bdi>
+          </p>
+        </div>
+        {!booking.isPaid && (
+          <p className="attention-banner overdue" role="alert" style={{ marginBottom: 14 }}>
+            <strong>تنبيه:</strong> الحجز {booking.code} غير مدفوع بعد. حصّل المبلغ عند البدء أو عند إغلاق
+            الجلسة.
+          </p>
+        )}
+        {error && <p role="alert" className="error">{error}</p>}
+        <div className="form-actions">
+          <button type="button" className="quiet" onClick={onClose} disabled={busy}>
+            إلغاء
+          </button>
+          <button type="button" className="primary" onClick={() => void start()} disabled={busy}>
+            {busy ? 'جارٍ البدء…' : 'تأكيد البدء'}
+          </button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
 function DeviceCard({
   device,
   symbol,
   decimals,
   now,
   onStart,
+  onStartBooking,
   onOpenSession,
   onCloseSession,
 }: {
@@ -491,6 +597,7 @@ function DeviceCard({
   decimals: number
   now: number
   onStart: (id: string) => void
+  onStartBooking: (booking: Booking, deviceId: string) => void
   onOpenSession: (id: string) => void
   onCloseSession: (id: string) => void
 }) {
@@ -536,7 +643,11 @@ function DeviceCard({
         )}
       </div>
 
-      <BookingStrip bookings={device.bookings} now={now} />
+      <BookingStrip
+        bookings={device.bookings}
+        now={now}
+        onPick={(booking) => onStartBooking(booking, device.id)}
+      />
 
       <div className="tile-foot">
         {live ? (
@@ -667,6 +778,11 @@ export function FloorView({
   const [data, setData] = useState<FloorData | null>(null)
   const [error, setError] = useState('')
   const [starting, setStarting] = useState<{ deviceIds?: string[]; tableId?: string } | null>(null)
+  const [startingBooking, setStartingBooking] = useState<{
+    booking: Booking
+    deviceId: string
+    deviceLabel: string
+  } | null>(null)
   const [closingId, setClosingId] = useState<string | null>(null)
   const [now, setNow] = useState(Date.now())
 
@@ -787,6 +903,10 @@ export function FloorView({
                 decimals={data.currencyDecimals}
                 now={now}
                 onStart={(deviceId) => setStarting({ deviceIds: [deviceId] })}
+                onStartBooking={(booking, deviceId) => {
+                  const device = devices.find((entry) => entry.id === deviceId)
+                  setStartingBooking({ booking, deviceId, deviceLabel: device?.label ?? deviceId })
+                }}
                 onOpenSession={onOpenSession}
                 onCloseSession={setClosingId}
               />
@@ -844,6 +964,19 @@ export function FloorView({
           onClose={() => setStarting(null)}
           onStarted={(id) => {
             setStarting(null)
+            onOpenSession(id)
+          }}
+        />
+      )}
+
+      {startingBooking && (
+        <StartBookingDialog
+          booking={startingBooking.booking}
+          deviceId={startingBooking.deviceId}
+          deviceLabel={startingBooking.deviceLabel}
+          onClose={() => setStartingBooking(null)}
+          onStarted={(id) => {
+            setStartingBooking(null)
             onOpenSession(id)
           }}
         />
