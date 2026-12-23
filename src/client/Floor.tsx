@@ -229,7 +229,7 @@ function StartModal({
                     />
                     <span>
                       <strong dir="ltr">{device.label}</strong>
-                      <small>{device.typeCode} · {money(device.hourlyRateMinor, symbol, decimals)}/h</small>
+                      <small>{money(device.hourlyRateMinor, symbol, decimals)}/h</small>
                     </span>
                   </label>
                 )
@@ -514,7 +514,6 @@ function DeviceCard({
             <strong dir="ltr">{device.label}</strong>
             {live?.customerName && <span className="sitting-name">{live.customerName}</span>}
           </span>
-          {device.typeCode !== device.label && <small dir="ltr">{device.typeCode}</small>}
         </div>
         <span className={live ? (live.attention ? 'pill warn' : 'pill on') : available ? 'pill' : 'pill warn'}>
           {live ? (live.attention ? ATTENTION_AR[live.attention] : 'جلسة جارية') : DEVICE_STATUS_AR[device.status]}
@@ -525,7 +524,7 @@ function DeviceCard({
         {live ? (
           <>
             <span className="clock-line">
-              <span className="clock small" dir="ltr">{elapsed(live.startedAt, now)}</span>
+              <span className="clock small clock-chip" dir="ltr">{elapsed(live.startedAt, now)}</span>
               {slot && <BookedChips booked={slot.booked} left={slot.left} />}
             </span>
             {live.attention && <span className="attention-text">{ATTENTION_AR[live.attention]}</span>}
@@ -701,12 +700,6 @@ export function FloorView({
     .flatMap((zone) => zone.tables)
     .filter((table) => table.active && !table.session)
     .map((table) => ({ id: table.id, name: table.name }))
-  const groups = new Map<string, FloorDevice[]>()
-  for (const device of devices) {
-    const list = groups.get(device.typeCode) ?? []
-    list.push(device)
-    groups.set(device.typeCode, list)
-  }
   const attention = new Map<string, { id: string; label: string; reason: SessionAttention }>()
   for (const device of devices) {
     const session = device.session
@@ -780,28 +773,26 @@ export function FloorView({
           <p className="muted">أضف الأجهزة من شاشة «الأجهزة» لتظهر هنا ويبدأ العمل.</p>
         </section>
       ) : (
-        [...groups.entries()].map(([typeCode, list]) => (
-          <section key={typeCode} className="zone">
-            <div className="zone-head">
-              <h3 dir="ltr">{typeCode}</h3>
-              <span className="muted tiny">{list.length} جهاز</span>
-            </div>
-            <div className="floor-grid">
-              {list.map((device) => (
-                <DeviceCard
-                  key={device.id}
-                  device={device}
-                  symbol={data.currencySymbol}
-                  decimals={data.currencyDecimals}
-                  now={now}
-                  onStart={(deviceId) => setStarting({ deviceIds: [deviceId] })}
-                  onOpenSession={onOpenSession}
-                  onCloseSession={setClosingId}
-                />
-              ))}
-            </div>
-          </section>
-        ))
+        <section className="zone">
+          <div className="zone-head">
+            <h3>الأجهزة</h3>
+            <span className="muted tiny">{devices.length} جهاز</span>
+          </div>
+          <div className="floor-grid">
+            {devices.map((device) => (
+              <DeviceCard
+                key={device.id}
+                device={device}
+                symbol={data.currencySymbol}
+                decimals={data.currencyDecimals}
+                now={now}
+                onStart={(deviceId) => setStarting({ deviceIds: [deviceId] })}
+                onOpenSession={onOpenSession}
+                onCloseSession={setClosingId}
+              />
+            ))}
+          </div>
+        </section>
       )}
 
       {tables > 0 && (

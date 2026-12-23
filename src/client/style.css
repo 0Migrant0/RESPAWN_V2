@@ -249,7 +249,7 @@ td[dir="ltr"], th[dir="ltr"] { text-align: end; }
 .zone-head { display: flex; align-items: baseline; gap: 10px; padding-inline-start: 2px; }
 .zone-head h3 { font-size: 14px; margin: 0; color: #d7e3f2; }
 
-.floor-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 12px; }
+.floor-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 12px; }
 /* One skeleton for every device and table card: header, body, optional
    booking strip, and the action pinned to the bottom edge. Cards in one row
    share a height, so their buttons line up even when only some have bookings. */
@@ -275,8 +275,13 @@ td[dir="ltr"], th[dir="ltr"] { text-align: end; }
 .table-tile header strong { display: block; font-size: 15px; line-height: 1.35; }
 .tile-title { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .table-tile header .pill { flex: none; }
-.device-name-line { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; min-width: 0; }
-.sitting-name { color: #c4d2e4; font-size: 12px; }
+.device-name-line { display: flex; flex-direction: row; align-items: center; flex-wrap: wrap; gap: 8px; min-width: 0; }
+.sitting-name {
+  color: #f2f8ff; font-size: 13px; font-weight: 700; line-height: 1.4;
+  padding: 1px 8px; border-radius: 999px;
+  border: 1px solid rgba(53, 182, 255, 0.4); background: rgba(53, 182, 255, 0.14);
+  overflow-wrap: anywhere; max-width: 100%;
+}
 .table-tile header small { color: var(--muted); font-size: 11px; }
 .tile-body { flex: 1 1 auto; display: flex; flex-direction: column; align-items: flex-start; gap: 8px; min-width: 0; width: 100%; }
 .tile-note { line-height: 1.55; }
@@ -471,7 +476,12 @@ td[dir="ltr"], th[dir="ltr"] { text-align: end; }
 /* The booked slot sits in the same row as the running clock: two chips of one
    style, each with its own holder colour. Same on the session head and tiles. */
 .clock-line { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-.clock-chips { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.clock-chips { display: inline-flex; flex-wrap: nowrap; align-items: center; gap: 6px; }
+.tile-body .clock-line { gap: 6px; flex-wrap: nowrap; }
+.tile-body .clock-chips { gap: 4px; }
+.tile-body .clock-chip { padding: 2px 7px; font-size: 10.5px; }
+.tile-body .clock.clock-chip { letter-spacing: 0; color: #e6f4ff; }
+.tile-body .clock-line .clock-chip { font-weight: 700; font-variant-numeric: tabular-nums; }
 .clock-chip {
   padding: 3px 9px; border-radius: 999px; white-space: nowrap;
   border: 1px solid rgba(53, 182, 255, 0.3); background: rgba(53, 182, 255, 0.12);
