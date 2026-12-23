@@ -267,7 +267,7 @@ async function conflict(
          FROM bookings b
          JOIN booking_devices bd ON bd.booking_id = b.id
          LEFT JOIN devices d ON d.id = bd.device_id
-        WHERE b.status IN ('pending','confirmed','seated')
+        WHERE b.status IN ('pending','confirmed')
           AND b.starts_at < ? AND b.ends_at > ?
           AND bd.device_id IN (${deviceIds.map(() => '?').join(',')})
           ${excludeId ? 'AND b.id <> ?' : ''}
