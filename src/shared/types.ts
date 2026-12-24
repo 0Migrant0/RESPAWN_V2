@@ -613,6 +613,8 @@ export type AuditEntry = {
   action: string
   entityType: string
   entityId: string
+  /** Names of the devices this activity touched, when any. */
+  devices: string[]
   before: unknown
   after: unknown
   /** The audit page may reverse this entry, for seven days after it happened. */

@@ -8310,6 +8310,54 @@ function parsed(raw2) {
 function withinWindow(createdAt, undoneAt) {
   return !undoneAt && Date.now() - Date.parse(createdAt) <= UNDO_WINDOW_MS;
 }
+var LOOKUP_CHUNK = 80;
+function chunk(items, size = LOOKUP_CHUNK) {
+  const groups = [];
+  for (let i = 0;i < items.length; i += size)
+    groups.push(items.slice(i, i + size));
+  return groups;
+}
+var DEVICE_KEY = /^device_?ids?$/i;
+function collectDeviceRefs(value, refs, depth = 0) {
+  if (!value || typeof value !== "object" || depth > 6)
+    return;
+  if (Array.isArray(value)) {
+    for (const item of value)
+      collectDeviceRefs(item, refs, depth + 1);
+    return;
+  }
+  for (const [key, item] of Object.entries(value)) {
+    if (DEVICE_KEY.test(key)) {
+      const ids = Array.isArray(item) ? item : [item];
+      for (const id of ids)
+        if (typeof id === "string" && id)
+          refs.ids.add(id);
+      continue;
+    }
+    if (key === "device" && item && typeof item === "object" && !Array.isArray(item)) {
+      const snapshot = item;
+      if (typeof snapshot.id === "string" && snapshot.id) {
+        refs.ids.add(snapshot.id);
+        if (typeof snapshot.label === "string" && snapshot.label)
+          refs.labels.set(snapshot.id, snapshot.label);
+      }
+      continue;
+    }
+    collectDeviceRefs(item, refs, depth + 1);
+  }
+}
+async function linkedDeviceIds(db, sql, ids) {
+  const links = [];
+  const unique2 = [...new Set(ids)];
+  for (const part of chunk(unique2)) {
+    const marks2 = part.map(() => "?").join(",");
+    const found = await db.prepare(sql.replace("$MARKS", marks2)).bind(...part).all();
+    for (const item of found.results ?? [])
+      if (item.device_id)
+        links.push({ ownerId: item.owner_id, deviceId: item.device_id });
+  }
+  return links;
+}
 function registerAuditLog(app) {
   app.get("/api/admin/audit", async (c) => {
     if (c.get("staff").role !== "superadmin")
@@ -8343,14 +8391,73 @@ function registerAuditLog(app) {
         WHERE ${where.join(" AND ")}
         ORDER BY a.created_at DESC
         LIMIT 300`).bind(...binds).all();
+    const raw2 = (rows2.results ?? []).map((row) => ({
+      row,
+      before: parsed(row.before_json),
+      after: parsed(row.after_json)
+    }));
+    const refsByEntry = new Map;
+    const refsOf = (id) => {
+      let refs = refsByEntry.get(id);
+      if (!refs) {
+        refs = { ids: new Set, labels: new Map };
+        refsByEntry.set(id, refs);
+      }
+      return refs;
+    };
+    for (const entry of raw2) {
+      const refs = refsOf(entry.row.id);
+      collectDeviceRefs(entry.before, refs);
+      collectDeviceRefs(entry.after, refs);
+      if (entry.row.entity_type === "devices" && entry.row.entity_id) {
+        refs.ids.add(entry.row.entity_id);
+        for (const snap of [entry.before, entry.after]) {
+          const data = snap;
+          if (data && typeof data.label === "string" && data.label)
+            refs.labels.set(entry.row.entity_id, data.label);
+          const device = data?.device;
+          if (device && typeof device.label === "string" && device.label)
+            refs.labels.set(entry.row.entity_id, device.label);
+        }
+      }
+    }
+    const entityIds = (type) => raw2.filter((entry) => entry.row.entity_type === type).map((entry) => entry.row.entity_id);
+    const links = [
+      ...await linkedDeviceIds(c.env.DB, "SELECT session_id AS owner_id, device_id FROM session_devices WHERE session_id IN ($MARKS)", entityIds("play_sessions")),
+      ...await linkedDeviceIds(c.env.DB, "SELECT id AS owner_id, device_id FROM session_devices WHERE id IN ($MARKS)", entityIds("session_devices")),
+      ...await linkedDeviceIds(c.env.DB, "SELECT booking_id AS owner_id, device_id FROM booking_devices WHERE booking_id IN ($MARKS)", entityIds("bookings")),
+      ...await linkedDeviceIds(c.env.DB, "SELECT id AS owner_id, device_id FROM queue_entries WHERE device_id IS NOT NULL AND id IN ($MARKS)", entityIds("queue_entries"))
+    ];
+    const entryOfLink = new Map;
+    for (const entry of raw2) {
+      const ids = entryOfLink.get(entry.row.entity_id);
+      if (ids)
+        ids.push(entry.row.id);
+      else
+        entryOfLink.set(entry.row.entity_id, [entry.row.id]);
+    }
+    for (const link of links) {
+      for (const entryId of entryOfLink.get(link.ownerId) ?? [])
+        refsOf(entryId).ids.add(link.deviceId);
+    }
+    const allDeviceIds = new Set;
+    for (const refs of refsByEntry.values())
+      for (const id of refs.ids)
+        allDeviceIds.add(id);
+    const labelById = new Map;
+    for (const part of chunk([...allDeviceIds])) {
+      const marks2 = part.map(() => "?").join(",");
+      const found = await c.env.DB.prepare(`SELECT id, label FROM devices WHERE id IN (${marks2})`).bind(...part).all();
+      for (const device of found.results ?? [])
+        labelById.set(device.id, device.label);
+    }
     return c.json({
       days,
       from,
       to: today,
       timezone: settings.timezone,
       currency: { symbol: settings.currency_symbol, decimals: settings.currency_decimals },
-      entries: (rows2.results ?? []).map((row) => {
-        const before = parsed(row.before_json);
+      entries: raw2.map(({ row, before, after }) => {
         const restorable = (() => {
           if (row.action === "booking.delete")
             return Boolean(before?.booking?.id);
@@ -8362,6 +8469,13 @@ function registerAuditLog(app) {
             return Boolean(before?.card?.id);
           return true;
         })();
+        const refs = refsByEntry.get(row.id);
+        const devices = [];
+        for (const id of refs?.ids ?? []) {
+          const label = labelById.get(id) ?? refs?.labels.get(id);
+          if (label && !devices.includes(label))
+            devices.push(label);
+        }
         return {
           id: row.id,
           actorName: row.actor_name,
@@ -8369,8 +8483,9 @@ function registerAuditLog(app) {
           action: row.action,
           entityType: row.entity_type,
           entityId: row.entity_id,
+          devices,
           before,
-          after: parsed(row.after_json),
+          after,
           createdAt: row.created_at,
           undoable: UNDOABLE.has(row.action) && withinWindow(row.created_at, row.undone_at) && restorable,
           undoneAt: row.undone_at
