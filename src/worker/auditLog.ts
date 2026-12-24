@@ -47,6 +47,65 @@ function withinWindow(createdAt: string, undoneAt: string | null): boolean {
   return !undoneAt && Date.now() - Date.parse(createdAt) <= UNDO_WINDOW_MS
 }
 
+/** SQLite has a limit on binds, so lookups go in small groups. */
+const LOOKUP_CHUNK = 80
+
+function chunk<T>(items: T[], size = LOOKUP_CHUNK): T[][] {
+  const groups: T[][] = []
+  for (let i = 0; i < items.length; i += size) groups.push(items.slice(i, i + size))
+  return groups
+}
+
+type DeviceRefs = { ids: Set<string>; labels: Map<string, string> }
+
+const DEVICE_KEY = /^device_?ids?$/i
+
+/** Find every device id inside an audit payload, and any label kept with it. */
+function collectDeviceRefs(value: unknown, refs: DeviceRefs, depth = 0): void {
+  if (!value || typeof value !== 'object' || depth > 6) return
+  if (Array.isArray(value)) {
+    for (const item of value) collectDeviceRefs(item, refs, depth + 1)
+    return
+  }
+  for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+    if (DEVICE_KEY.test(key)) {
+      const ids = Array.isArray(item) ? item : [item]
+      for (const id of ids) if (typeof id === 'string' && id) refs.ids.add(id)
+      continue
+    }
+    if (key === 'device' && item && typeof item === 'object' && !Array.isArray(item)) {
+      const snapshot = item as Record<string, unknown>
+      if (typeof snapshot.id === 'string' && snapshot.id) {
+        refs.ids.add(snapshot.id)
+        if (typeof snapshot.label === 'string' && snapshot.label)
+          refs.labels.set(snapshot.id, snapshot.label)
+      }
+      continue
+    }
+    collectDeviceRefs(item, refs, depth + 1)
+  }
+}
+
+/** Links from a record to the devices it used: session, booking and queue rows. */
+async function linkedDeviceIds(
+  db: D1Database,
+  sql: string,
+  ids: string[],
+): Promise<{ ownerId: string; deviceId: string }[]> {
+  const links: { ownerId: string; deviceId: string }[] = []
+  const unique = [...new Set(ids)]
+  for (const part of chunk(unique)) {
+    const marks = part.map(() => '?').join(',')
+    const found = await db
+      .prepare(sql.replace('$MARKS', marks))
+      .bind(...part)
+      .all<{ owner_id: string; device_id: string | null }>()
+    for (const item of found.results ?? [])
+      if (item.device_id) links.push({ ownerId: item.owner_id, deviceId: item.device_id })
+  }
+  return links
+}
+
 export function registerAuditLog(app: Hono<AppContext>) {
   app.get('/api/admin/audit', async (c) => {
     if (c.get('staff').role !== 'superadmin')
@@ -100,14 +159,94 @@ export function registerAuditLog(app: Hono<AppContext>) {
         actor_name: string | null
       }>()
 
+    const raw = (rows.results ?? []).map((row) => ({
+      row,
+      before: parsed(row.before_json),
+      after: parsed(row.after_json),
+    }))
+
+    // Each entry carries the names of the devices it touched, so the page can
+    // show them instead of a record number. The id can come from the payload,
+    // or from the session, booking or queue row the entry points to.
+    const refsByEntry = new Map<string, DeviceRefs>()
+    const refsOf = (id: string) => {
+      let refs = refsByEntry.get(id)
+      if (!refs) {
+        refs = { ids: new Set(), labels: new Map() }
+        refsByEntry.set(id, refs)
+      }
+      return refs
+    }
+    for (const entry of raw) {
+      const refs = refsOf(entry.row.id)
+      collectDeviceRefs(entry.before, refs)
+      collectDeviceRefs(entry.after, refs)
+      if (entry.row.entity_type === 'devices' && entry.row.entity_id) {
+        refs.ids.add(entry.row.entity_id)
+        for (const snap of [entry.before, entry.after]) {
+          const data = snap as Record<string, unknown> | null
+          if (data && typeof data.label === 'string' && data.label)
+            refs.labels.set(entry.row.entity_id, data.label)
+          const device = data?.device as Record<string, unknown> | undefined
+          if (device && typeof device.label === 'string' && device.label)
+            refs.labels.set(entry.row.entity_id, device.label)
+        }
+      }
+    }
+
+    const entityIds = (type: string) =>
+      raw.filter((entry) => entry.row.entity_type === type).map((entry) => entry.row.entity_id)
+    const links = [
+      ...(await linkedDeviceIds(
+        c.env.DB,
+        'SELECT session_id AS owner_id, device_id FROM session_devices WHERE session_id IN ($MARKS)',
+        entityIds('play_sessions'),
+      )),
+      ...(await linkedDeviceIds(
+        c.env.DB,
+        'SELECT id AS owner_id, device_id FROM session_devices WHERE id IN ($MARKS)',
+        entityIds('session_devices'),
+      )),
+      ...(await linkedDeviceIds(
+        c.env.DB,
+        'SELECT booking_id AS owner_id, device_id FROM booking_devices WHERE booking_id IN ($MARKS)',
+        entityIds('bookings'),
+      )),
+      ...(await linkedDeviceIds(
+        c.env.DB,
+        'SELECT id AS owner_id, device_id FROM queue_entries WHERE device_id IS NOT NULL AND id IN ($MARKS)',
+        entityIds('queue_entries'),
+      )),
+    ]
+    const entryOfLink = new Map<string, string[]>()
+    for (const entry of raw) {
+      const ids = entryOfLink.get(entry.row.entity_id)
+      if (ids) ids.push(entry.row.id)
+      else entryOfLink.set(entry.row.entity_id, [entry.row.id])
+    }
+    for (const link of links) {
+      for (const entryId of entryOfLink.get(link.ownerId) ?? [])
+        refsOf(entryId).ids.add(link.deviceId)
+    }
+
+    const allDeviceIds = new Set<string>()
+    for (const refs of refsByEntry.values()) for (const id of refs.ids) allDeviceIds.add(id)
+    const labelById = new Map<string, string>()
+    for (const part of chunk([...allDeviceIds])) {
+      const marks = part.map(() => '?').join(',')
+      const found = await c.env.DB.prepare(`SELECT id, label FROM devices WHERE id IN (${marks})`)
+        .bind(...part)
+        .all<{ id: string; label: string }>()
+      for (const device of found.results ?? []) labelById.set(device.id, device.label)
+    }
+
     return c.json({
       days,
       from,
       to: today,
       timezone: settings.timezone,
       currency: { symbol: settings.currency_symbol, decimals: settings.currency_decimals },
-      entries: (rows.results ?? []).map((row) => {
-        const before = parsed(row.before_json)
+      entries: raw.map(({ row, before, after }) => {
         // A delete can only be reversed while its snapshot is in the entry; a
         // missing snapshot means there is nothing to put back.
         const restorable = (() => {
@@ -121,6 +260,12 @@ export function registerAuditLog(app: Hono<AppContext>) {
             return Boolean((before as LoyaltyCardDeleteSnapshot | null)?.card?.id)
           return true
         })()
+        const refs = refsByEntry.get(row.id)
+        const devices: string[] = []
+        for (const id of refs?.ids ?? []) {
+          const label = labelById.get(id) ?? refs?.labels.get(id)
+          if (label && !devices.includes(label)) devices.push(label)
+        }
         return {
           id: row.id,
           actorName: row.actor_name,
@@ -128,8 +273,9 @@ export function registerAuditLog(app: Hono<AppContext>) {
           action: row.action,
           entityType: row.entity_type,
           entityId: row.entity_id,
+          devices,
           before,
-          after: parsed(row.after_json),
+          after,
           createdAt: row.created_at,
           undoable:
             UNDOABLE.has(row.action) && withinWindow(row.created_at, row.undone_at) && restorable,

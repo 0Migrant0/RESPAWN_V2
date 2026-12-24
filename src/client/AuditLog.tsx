@@ -383,6 +383,11 @@ export function AuditLogView() {
                       <span className="audit-dot"> · </span>
                       <span dir="ltr">{entry.entityId.slice(0, 8)}</span>
                     </span>
+                    {entry.devices.map((name) => (
+                      <span key={name} className="audit-device">
+                        الجهاز: <b>{name}</b>
+                      </span>
+                    ))}
                   </p>
                   {rows.length > 0 && (
                     <ul className="audit-changes">
