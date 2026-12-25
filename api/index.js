@@ -3686,7 +3686,9 @@ function registerStage4(app) {
     const customerName = typeof body.customerName === "string" ? body.customerName.trim() : "";
     const customerPhone = typeof body.customerPhone === "string" ? body.customerPhone.trim() : "";
     const notes = typeof body.notes === "string" ? body.notes.trim() : "";
-    const isPaid = body.isPaid === true;
+    if (typeof body.isPaid !== "boolean")
+      return fail(c, 400, "payment", "Choose whether the booking is paid or not.");
+    const isPaid = body.isPaid;
     const source = SOURCES.includes(body.source) ? body.source : "phone";
     const expectedGuests = Number(body.expectedGuests ?? 1);
     const durationMinutes = Number(body.durationMinutes);

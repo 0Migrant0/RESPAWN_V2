@@ -203,11 +203,6 @@ tbody tr:last-child td { border-bottom: 0; }
 .audit-main { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .audit-title { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
 .audit-title strong { font-size: 14px; }
-.audit-code {
-  font-family: ui-monospace, "SFMono-Regular", Menlo, monospace; font-size: 10.5px;
-  color: var(--muted); background: rgba(255, 255, 255, 0.04); border: 1px solid var(--line);
-  border-radius: 6px; padding: 1px 6px; direction: ltr;
-}
 .audit-meta { display: flex; flex-wrap: wrap; gap: 4px 10px; color: var(--muted); font-size: 12px; }
 .audit-actor { color: #d9e2ee; font-weight: 600; }
 .audit-role { color: #a9b8cc; }
@@ -1097,8 +1092,8 @@ button.signin-row:hover { border-color: rgba(53, 182, 255, 0.45); }
 }
 
 @media (max-width: 560px) {
-  /* One column: the tag and time make a header line, the undo button sits at
-     the end of the entry, and the raw action code leaves the phone. */
+  /* One column: the tag and time make a header line, and the undo button sits
+     at the end of the entry. */
   .audit-entry { grid-template-columns: minmax(0, 1fr) auto; gap: 10px; padding: 12px; }
   .audit-rail {
     grid-column: 1 / -1; flex-direction: row; align-items: center; justify-content: space-between;
@@ -1107,7 +1102,6 @@ button.signin-row:hover { border-color: rgba(53, 182, 255, 0.45); }
   .audit-main { grid-column: 1; }
   .audit-side { grid-column: 2; grid-row: 2; align-self: end; }
   .audit-title strong { font-size: 13.5px; }
-  .audit-code { display: none; }
   .audit-changes li { font-size: 10.5px; }
   .audit-head p { max-width: none; }
   .inline-form.audit-filters .input,
