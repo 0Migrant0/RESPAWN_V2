@@ -20,6 +20,8 @@ const ACTION_AR: Record<string, string> = {
   'session.cancel': 'إلغاء جلسة',
   'session.move': 'نقل جلسة',
   'session.device_add': 'إضافة جهاز للجلسة',
+  'session.extend': 'تمديد جلسة',
+  'session.customer_update': 'تعديل عميل الجلسة',
   'session.coupon': 'كوبون على جلسة',
   'session.coupon_remove': 'إزالة كوبون جلسة',
   'item.add': 'إضافة صنف',
@@ -30,6 +32,7 @@ const ACTION_AR: Record<string, string> = {
   'order.settle': 'تحصيل طلب',
   'order.void': 'إلغاء طلب',
   'coupon.redeem': 'استخدام كوبون',
+  'loyalty.adjust': 'تعديل نقاط ولاء',
   'coupon.remove': 'إزالة كوبون',
   'coupon.create': 'إضافة كوبون',
   'coupon.update': 'تعديل كوبون',
@@ -71,6 +74,8 @@ const ACTION_AR: Record<string, string> = {
   'session.revoke': 'إنهاء جلسة دخول',
   'order.create': 'إنشاء طلب',
   'queue.create': 'إضافة إلى الدور',
+  'queue.update': 'تعديل الدور',
+  'queue.seat': 'جلوس من الدور',
   'audit.undo': 'تراجع عن حركة',
 }
 
@@ -131,6 +136,7 @@ const ENTITY_AR: Record<string, string> = {
   tables: 'طاولة',
   cafe_tables: 'طاولة',
   staff_sessions: 'جلسة دخول',
+  session_devices: 'جهاز جلسة',
   settings: 'إعدادات',
   receipts: 'فاتورة',
   bookings: 'حجز',
@@ -369,9 +375,6 @@ function AuditDetail({ entry, currency, busy, isOwner, onClose, onUndo }: AuditD
           <div className="audit-popup-title">
             <span className={`audit-tag tone-${tone}`}>{TONE_AR[tone]}</span>
             <strong>{ACTION_AR[entry.action] || entry.action}</strong>
-            {ACTION_AR[entry.action] && (
-              <span className="audit-code" dir="ltr">{entry.action}</span>
-            )}
             {entry.undoneAt && <span className="pill warn">تم التراجع</span>}
           </div>
           <button type="button" className="quiet tiny-btn" onClick={onClose} disabled={busy}>
@@ -624,8 +627,8 @@ export function AuditLogView({ isOwner = false }: { isOwner?: boolean }) {
           </select>
           <input
             className="input ph-ar"
-            placeholder="بحث باسم الموظف أو معرّف السجل"
-            aria-label="بحث باسم الموظف أو معرّف السجل"
+            placeholder="بحث باسم الموظف"
+            aria-label="بحث باسم الموظف"
             value={q}
             onChange={(e) => setQ(e.target.value)}
           />
