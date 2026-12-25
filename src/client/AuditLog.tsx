@@ -52,9 +52,25 @@ const ACTION_AR: Record<string, string> = {
   'booking.create': 'إضافة حجز',
   'booking.update': 'تعديل حجز',
   'booking.status': 'تغيير حالة حجز',
+  'booking.confirm': 'تأكيد حجز',
+  'booking.seat': 'جلوس الحجز',
+  'booking.complete': 'إكمال حجز',
+  'booking.no_show': 'عدم حضور حجز',
+  'booking.cancel': 'إلغاء حجز',
   'booking.delete': 'حذف حجز نهائيًا',
+  'loyalty.card_new': 'إضافة بطاقة ولاء',
+  'loyalty.card_update': 'تعديل بطاقة ولاء',
   'loyalty.card_delete': 'حذف بطاقة ولاء',
+  'loyalty.settings': 'تعديل إعدادات الولاء',
   'menu.reorder': 'ترتيب أصناف المنيو',
+  'rates.update': 'تعديل الأسعار',
+  'type.create': 'إضافة نوع جهاز',
+  'device.retire': 'إيقاف جهاز',
+  'settings.qr': 'تحديث رمز QR',
+  'settings.qr_remove': 'إزالة رمز QR',
+  'session.revoke': 'إنهاء جلسة دخول',
+  'order.create': 'إنشاء طلب',
+  'queue.create': 'إضافة إلى الدور',
   'audit.undo': 'تراجع عن حركة',
 }
 
@@ -113,6 +129,8 @@ const ENTITY_AR: Record<string, string> = {
   devices: 'جهاز',
   device_types: 'نوع جهاز',
   tables: 'طاولة',
+  cafe_tables: 'طاولة',
+  staff_sessions: 'جلسة دخول',
   settings: 'إعدادات',
   receipts: 'فاتورة',
   bookings: 'حجز',
@@ -351,7 +369,9 @@ function AuditDetail({ entry, currency, busy, isOwner, onClose, onUndo }: AuditD
           <div className="audit-popup-title">
             <span className={`audit-tag tone-${tone}`}>{TONE_AR[tone]}</span>
             <strong>{ACTION_AR[entry.action] || entry.action}</strong>
-            <span className="audit-code" dir="ltr">{entry.action}</span>
+            {ACTION_AR[entry.action] && (
+              <span className="audit-code" dir="ltr">{entry.action}</span>
+            )}
             {entry.undoneAt && <span className="pill warn">تم التراجع</span>}
           </div>
           <button type="button" className="quiet tiny-btn" onClick={onClose} disabled={busy}>
