@@ -76,7 +76,11 @@ function Form({
   const [phone, setPhone] = useState(initial?.customerPhone ?? '')
   const [loyaltyCode, setLoyaltyCode] = useState(initial?.loyaltyCard?.cardCode ?? '')
   const [notes, setNotes] = useState(initial?.notes ?? '')
-  const [isPaid, setIsPaid] = useState(initial?.isPaid ?? false)
+  // The desk must say whether the booking is paid: a new booking starts with
+  // no choice, and an edit starts from the stored one.
+  const [payment, setPayment] = useState<'' | 'paid' | 'unpaid'>(
+    initial ? (initial.isPaid ? 'paid' : 'unpaid') : '',
+  )
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
 
@@ -84,6 +88,10 @@ function Form({
 
   async function submit(event: React.FormEvent) {
     event.preventDefault()
+    if (!payment) {
+      setError('اختر حالة الدفع: مدفوع أم غير مدفوع.')
+      return
+    }
     setBusy(true)
     setError('')
     try {
@@ -97,7 +105,7 @@ function Form({
           startsAt: startsAt.toISOString(),
           durationMinutes: Number(duration),
           notes,
-          isPaid,
+          isPaid: payment === 'paid',
           deviceIds,
           ...(allowOverlap ? { allowOverlap: true } : {}),
         }
@@ -231,9 +239,11 @@ function Form({
               الدفع
               <select
                 className="select"
-                value={isPaid ? 'paid' : 'unpaid'}
-                onChange={(e) => setIsPaid(e.target.value === 'paid')}
+                value={payment}
+                onChange={(e) => setPayment(e.target.value as '' | 'paid' | 'unpaid')}
+                required
               >
+                <option value="" disabled>اختر: مدفوع أم غير مدفوع؟</option>
                 <option value="unpaid">غير مدفوع بعد</option>
                 <option value="paid">مدفوع</option>
               </select>

@@ -258,6 +258,7 @@ describe('portal on Postgres', () => {
       body: JSON.stringify({
         customerName: 'زبون تجريبي',
         customerPhone: '0999999999',
+        isPaid: false,
         deviceIds: [deviceId!],
         source: 'phone',
         durationMinutes: 60,
@@ -948,6 +949,7 @@ describe('portal on Postgres', () => {
       body: JSON.stringify({
         customerName: 'رامي الحجز',
         customerPhone: '0988777666',
+        isPaid: false,
         deviceIds: [await makeDevice('جهاز نقاط الحجز')],
         source: 'phone',
         durationMinutes: 90,
