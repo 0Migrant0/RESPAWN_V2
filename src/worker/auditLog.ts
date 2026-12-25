@@ -1,8 +1,10 @@
-// Owner-only audit trail reader, and the undo that reverses a destructive
-// action for a week. Every mutation already writes audit_log; this file only
-// exposes it and puts back what one of those actions took away.
+// Audit trail reader for admins and the owner, and the owner-only undo that
+// reverses a destructive action for a week. Admins read the basic activity
+// (who, what, when, devices, session length); the stored before/after payloads
+// and the undo stay with the owner. Every mutation already writes audit_log;
+// this file only exposes it and puts back what one of those actions took away.
 import type { Hono } from 'hono'
-import { fail, type AppContext } from './context'
+import { canManage, fail, type AppContext } from './context'
 import { auditStatement, getSettings } from './db'
 import { dayStart } from './bookings'
 import { localDate, shiftDate } from './billing'
@@ -21,6 +23,8 @@ import type { StaffDeleteSnapshot } from './staffAdmin'
 const DAY_MS = 86_400_000
 /** A reversal is only safe while the rows around it still line up: one week. */
 const UNDO_WINDOW_MS = 7 * DAY_MS
+/** The trail keeps thirty full café days, then the rows are deleted for good. */
+const RETENTION_DAYS = 30
 
 /** The destructive actions the audit page can put back. */
 const UNDOABLE = new Set([
@@ -86,6 +90,43 @@ function collectDeviceRefs(value: unknown, refs: DeviceRefs, depth = 0): void {
   }
 }
 
+const SESSION_KEY = /^session_?id$/i
+
+/** Find every session id written inside an audit payload. */
+function collectSessionRefs(value: unknown, ids: Set<string>, depth = 0): void {
+  if (!value || typeof value !== 'object' || depth > 6) return
+  if (Array.isArray(value)) {
+    for (const item of value) collectSessionRefs(item, ids, depth + 1)
+    return
+  }
+  for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+    if (SESSION_KEY.test(key)) {
+      if (typeof item === 'string' && item) ids.add(item)
+      continue
+    }
+    collectSessionRefs(item, ids, depth + 1)
+  }
+}
+
+/** Links from a record to the session it belongs to. */
+async function linkedSessionIds(
+  db: D1Database,
+  sql: string,
+  ids: string[],
+): Promise<{ ownerId: string; sessionId: string }[]> {
+  const links: { ownerId: string; sessionId: string }[] = []
+  for (const part of chunk([...new Set(ids)])) {
+    const marks = part.map(() => '?').join(',')
+    const found = await db
+      .prepare(sql.replace('$MARKS', marks))
+      .bind(...part)
+      .all<{ owner_id: string; session_id: string | null }>()
+    for (const item of found.results ?? [])
+      if (item.session_id) links.push({ ownerId: item.owner_id, sessionId: item.session_id })
+  }
+  return links
+}
+
 /** Links from a record to the devices it used: session, booking and queue rows. */
 async function linkedDeviceIds(
   db: D1Database,
@@ -108,17 +149,24 @@ async function linkedDeviceIds(
 
 export function registerAuditLog(app: Hono<AppContext>) {
   app.get('/api/admin/audit', async (c) => {
-    if (c.get('staff').role !== 'superadmin')
-      return fail(c, 403, 'role', 'Only the owner can read the audit trail.')
+    if (!canManage(c.get('staff')))
+      return fail(c, 403, 'role', 'Only an admin can read the audit trail.')
+    const isOwner = c.get('staff').role === 'superadmin'
     const settings = await getSettings(c.env.DB)
     if (!settings) return fail(c, 503, 'settings', 'Settings are missing.')
 
     const rawDays = Number(c.req.query('days') ?? 1)
-    const days = Number.isInteger(rawDays) ? Math.min(90, Math.max(1, rawDays)) : 1
+    const days = Number.isInteger(rawDays) ? Math.min(RETENTION_DAYS, Math.max(1, rawDays)) : 1
     const action = (c.req.query('action') ?? '').trim().slice(0, 80)
     const q = (c.req.query('q') ?? '').trim().slice(0, 80)
 
     const today = localDate(settings)
+    // Records expire after thirty full café days. The cutoff is the start of the
+    // oldest kept day, so expiry moves by the calendar day, not by the hour.
+    const keepFrom = shiftDate(today, -RETENTION_DAYS)
+    await c.env.DB.prepare('DELETE FROM audit_log WHERE created_at < ?')
+      .bind(dayStart(settings, keepFrom).toISOString())
+      .run()
     const from = shiftDate(today, -(days - 1))
     const startIso = dayStart(settings, from).toISOString()
     const endIso = new Date(dayStart(settings, today).getTime() + DAY_MS).toISOString()
@@ -240,6 +288,128 @@ export function registerAuditLog(app: Hono<AppContext>) {
       for (const device of found.results ?? []) labelById.set(device.id, device.label)
     }
 
+    // The session behind each entry gives the popup its times and length.
+    const sessionsByEntry = new Map<string, Set<string>>()
+    const sessionsOf = (id: string) => {
+      let set = sessionsByEntry.get(id)
+      if (!set) {
+        set = new Set()
+        sessionsByEntry.set(id, set)
+      }
+      return set
+    }
+    for (const entry of raw) {
+      const set = sessionsOf(entry.row.id)
+      if (entry.row.entity_type === 'play_sessions' && entry.row.entity_id)
+        set.add(entry.row.entity_id)
+      collectSessionRefs(entry.before, set)
+      collectSessionRefs(entry.after, set)
+    }
+    const sessionLinks = [
+      ...(await linkedSessionIds(
+        c.env.DB,
+        'SELECT id AS owner_id, session_id FROM session_devices WHERE session_id IS NOT NULL AND id IN ($MARKS)',
+        entityIds('session_devices'),
+      )),
+      ...(await linkedSessionIds(
+        c.env.DB,
+        'SELECT id AS owner_id, session_id FROM orders WHERE session_id IS NOT NULL AND id IN ($MARKS)',
+        entityIds('orders'),
+      )),
+      ...(await linkedSessionIds(
+        c.env.DB,
+        'SELECT oi.id AS owner_id, o.session_id AS session_id FROM order_items oi JOIN orders o ON o.id = oi.order_id WHERE o.session_id IS NOT NULL AND oi.id IN ($MARKS)',
+        entityIds('order_items'),
+      )),
+      ...(await linkedSessionIds(
+        c.env.DB,
+        'SELECT id AS owner_id, session_id FROM payments WHERE session_id IS NOT NULL AND id IN ($MARKS)',
+        entityIds('payments'),
+      )),
+      ...(await linkedSessionIds(
+        c.env.DB,
+        'SELECT id AS owner_id, session_id FROM receipts WHERE session_id IS NOT NULL AND id IN ($MARKS)',
+        entityIds('receipts'),
+      )),
+      ...(await linkedSessionIds(
+        c.env.DB,
+        'SELECT id AS owner_id, session_id FROM coupon_redemptions WHERE session_id IS NOT NULL AND id IN ($MARKS)',
+        entityIds('coupon_redemptions'),
+      )),
+    ]
+    for (const link of sessionLinks) {
+      for (const entryId of entryOfLink.get(link.ownerId) ?? [])
+        sessionsOf(entryId).add(link.sessionId)
+    }
+
+    // The booking behind each booking entry gives the popup its start and end
+    // time, for admins as well as the owner.
+    type BookingTimes = { startsAt: string; endsAt: string }
+    const isoText = (value: unknown) => (typeof value === 'string' && value ? value : null)
+    const bookingTimesFrom = (value: unknown): BookingTimes | null => {
+      if (!value || typeof value !== 'object' || Array.isArray(value)) return null
+      const data = value as Record<string, unknown>
+      const nested =
+        data.booking && typeof data.booking === 'object' && !Array.isArray(data.booking)
+          ? (data.booking as Record<string, unknown>)
+          : null
+      const startsAt =
+        isoText(data.startIso) ??
+        isoText(data.startsAt) ??
+        isoText(data.starts_at) ??
+        isoText(nested?.starts_at) ??
+        isoText(nested?.startsAt)
+      const endsAt =
+        isoText(data.endIso) ??
+        isoText(data.endsAt) ??
+        isoText(data.ends_at) ??
+        isoText(nested?.ends_at) ??
+        isoText(nested?.endsAt)
+      return startsAt && endsAt ? { startsAt, endsAt } : null
+    }
+    const bookingTimesByEntry = new Map<string, BookingTimes>()
+    const missingBookingIds = new Set<string>()
+    for (const entry of raw) {
+      if (entry.row.entity_type !== 'bookings') continue
+      const times = bookingTimesFrom(entry.after) ?? bookingTimesFrom(entry.before)
+      if (times) bookingTimesByEntry.set(entry.row.id, times)
+      else if (entry.row.entity_id) missingBookingIds.add(entry.row.entity_id)
+    }
+    const bookingTimesById = new Map<string, BookingTimes>()
+    for (const part of chunk([...missingBookingIds])) {
+      const marks = part.map(() => '?').join(',')
+      const found = await c.env.DB.prepare(
+        `SELECT id, starts_at, ends_at FROM bookings WHERE id IN (${marks})`,
+      )
+        .bind(...part)
+        .all<{ id: string; starts_at: string; ends_at: string }>()
+      for (const booking of found.results ?? [])
+        bookingTimesById.set(booking.id, {
+          startsAt: booking.starts_at,
+          endsAt: booking.ends_at,
+        })
+    }
+
+    const allSessionIds = new Set<string>()
+    for (const set of sessionsByEntry.values()) for (const id of set) allSessionIds.add(id)
+    type SessionRow = {
+      id: string
+      started_at: string
+      ended_at: string | null
+      billed_minutes: number | null
+    }
+    const sessionById = new Map<string, SessionRow>()
+    for (const part of chunk([...allSessionIds])) {
+      const marks = part.map(() => '?').join(',')
+      const found = await c.env.DB.prepare(
+        `SELECT id, started_at, ended_at, billed_minutes FROM play_sessions WHERE id IN (${marks})`,
+      )
+        .bind(...part)
+        .all<SessionRow>()
+      for (const session of found.results ?? []) sessionById.set(session.id, session)
+    }
+    const nowMs = Date.now()
+
     return c.json({
       days,
       from,
@@ -266,6 +436,38 @@ export function registerAuditLog(app: Hono<AppContext>) {
           const label = labelById.get(id) ?? refs?.labels.get(id)
           if (label && !devices.includes(label)) devices.push(label)
         }
+        const sessionInfo = (() => {
+          for (const id of sessionsOf(row.id)) {
+            const found = sessionById.get(id)
+            if (!found) continue
+            const start = Date.parse(found.started_at)
+            if (Number.isNaN(start)) continue
+            const live = !found.ended_at
+            const end = found.ended_at ? Date.parse(found.ended_at) : NaN
+            const minutes = live
+              ? Math.max(0, Math.round((nowMs - start) / 60_000))
+              : found.billed_minutes ??
+                (Number.isNaN(end) ? 0 : Math.max(0, Math.round((end - start) / 60_000)))
+            return {
+              startedAt: found.started_at,
+              endedAt: found.ended_at,
+              minutes,
+              billedMinutes: found.billed_minutes,
+              live,
+            }
+          }
+          // A closed session removed by a delete still carries its billed length.
+          const data = after as Record<string, unknown> | null
+          if (row.action === 'session.close' && typeof data?.minutes === 'number')
+            return {
+              startedAt: null,
+              endedAt: null,
+              minutes: data.minutes,
+              billedMinutes: data.minutes,
+              live: false,
+            }
+          return null
+        })()
         return {
           id: row.id,
           actorName: row.actor_name,
@@ -274,11 +476,21 @@ export function registerAuditLog(app: Hono<AppContext>) {
           entityType: row.entity_type,
           entityId: row.entity_id,
           devices,
-          before,
-          after,
+          bookingInfo:
+            row.entity_type === 'bookings'
+              ? (bookingTimesByEntry.get(row.id) ?? bookingTimesById.get(row.entity_id) ?? null)
+              : null,
+          sessionInfo,
+          // Critical data is owner-only: admins get the activity without the
+          // stored payloads and cannot undo it.
+          before: isOwner ? before : null,
+          after: isOwner ? after : null,
           createdAt: row.created_at,
           undoable:
-            UNDOABLE.has(row.action) && withinWindow(row.created_at, row.undone_at) && restorable,
+            isOwner &&
+            UNDOABLE.has(row.action) &&
+            withinWindow(row.created_at, row.undone_at) &&
+            restorable,
           undoneAt: row.undone_at,
         }
       }),

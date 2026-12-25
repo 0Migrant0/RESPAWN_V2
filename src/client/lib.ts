@@ -502,6 +502,25 @@ export function formatStamp(value: string | Date, locale = 'en-GB'): string {
   })
 }
 
+/** Date and 12-hour clock time in the café's zone: «25/12/2026 · 3:00 م». */
+export function formatStamp12(value: string | Date): string {
+  const date = at(value)
+  if (Number.isNaN(date.getTime())) return '—'
+  const day = date.toLocaleDateString('en-GB', {
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+    timeZone: businessTimeZone,
+  })
+  const time = new Intl.DateTimeFormat('ar-SY-u-nu-latn', {
+    hour: 'numeric',
+    minute: '2-digit',
+    hour12: true,
+    timeZone: businessTimeZone,
+  }).format(date)
+  return `${day} · ${time}`
+}
+
 export function formatDay(
   value: string | Date,
   locale = 'ar-SY',

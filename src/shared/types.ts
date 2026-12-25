@@ -606,6 +606,20 @@ export type SalesReport = {
   }
 }
 
+export type AuditSessionInfo = {
+  startedAt: string | null
+  endedAt: string | null
+  /** Billed minutes once closed, or minutes elapsed so far while it is live. */
+  minutes: number
+  billedMinutes: number | null
+  live: boolean
+}
+
+export type AuditBookingInfo = {
+  startsAt: string
+  endsAt: string
+}
+
 export type AuditEntry = {
   id: string
   actorName: string | null
@@ -615,6 +629,10 @@ export type AuditEntry = {
   entityId: string
   /** Names of the devices this activity touched, when any. */
   devices: string[]
+  /** The booking time behind this activity, when there is one. */
+  bookingInfo: AuditBookingInfo | null
+  /** The session behind this activity, when there is one. */
+  sessionInfo: AuditSessionInfo | null
   before: unknown
   after: unknown
   /** The audit page may reverse this entry, for seven days after it happened. */

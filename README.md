@@ -233,6 +233,15 @@ Local data lives in `.wrangler/state`; delete `.wrangler/state/v3/d1` to start o
   browser's print-to-PDF, which works offline and in the Worker without extra dependencies.
 - `admin`/`superadmin` only; employees get `403`. The screen replaces the stage-7 placeholder.
 
+## Audit trail access
+
+- **Admins see basic activity** (`GET /api/admin/audit`, `src/client/AuditLog.tsx`): the
+  audit list, filters and the popup's activity info (who, what, when, devices, session
+  start/end and length) are open to `admin` and `superadmin`.
+- **Critical data is owner-only**: the stored before/after payloads are never sent to an
+  admin, and only `superadmin` can press «تراجع عن الحركة». Records still expire after
+  thirty full café days.
+
 ## Not built yet
 
 The shift screen and the per-tender Z-report. The events and shift screens were taken out of
