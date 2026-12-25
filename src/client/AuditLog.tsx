@@ -1,12 +1,11 @@
 import { useCallback, useEffect, useState } from 'react'
 import type { AuditEntry, AuditLogPage } from '../shared/types'
-import { api, errorText, formatStamp, money, ROLE_AR } from './lib'
+import { api, errorText, formatDay, formatStamp, formatStamp12, money, ROLE_AR, spanText } from './lib'
 
 const DAYS = [
   { value: 1, label: 'اليوم' },
   { value: 7, label: '٧ أيام' },
   { value: 30, label: '٣٠ يومًا' },
-  { value: 90, label: '٩٠ يومًا' },
 ]
 
 const ACTION_AR: Record<string, string> = {
@@ -153,6 +152,7 @@ const FIELD_AR: Record<string, string> = {
   booking: 'الحجز',
   order: 'الطلب',
   device: 'الجهاز',
+  deviceids: 'الأجهزة',
   entity: 'السجل',
   qty: 'الكمية',
   quantity: 'الكمية',
@@ -165,42 +165,112 @@ const FIELD_AR: Record<string, string> = {
   address: 'العنوان',
   seats: 'المقاعد',
   startsat: 'يبدأ',
+  endsat: 'ينتهي',
+  startiso: 'وقت البدء',
+  endiso: 'وقت الانتهاء',
   validto: 'ينتهي',
   maxuses: 'أقصى استخدامات',
   percent: 'النسبة',
   from: 'من',
   to: 'إلى',
+  mode: 'الطريقة',
+  timeminor: 'قيمة الوقت',
+  itemsminor: 'قيمة الأصناف',
+  paidminor: 'المدفوع',
+  balanceminor: 'المتبقي',
+  refundminor: 'الاسترداد',
+  totalminor: 'الإجمالي',
+  receiptid: 'الفاتورة',
+  bookingid: 'الحجز',
+  sessionid: 'الجلسة',
+  tableid: 'الطاولة',
+  queue: 'الطابور',
+  loyalty: 'الولاء',
+  stamp: 'النقاط',
+  issuedcard: 'بطاقة جديدة',
+  approvedby: 'اعتماد',
+  of: 'الحركة الأصلية',
+  entryid: 'رقم الحركة',
+  label: 'الاسم',
+  serial: 'الرقم التسلسلي',
+  typeid: 'نوع الجهاز',
+  zone: 'المنطقة',
+  expectedguests: 'عدد الضيوف',
+  ispaid: 'مدفوع',
 }
 
 /** The label under a stored field name, in the desk's words. */
 function fieldLabel(key: string): string {
+  const lower = key.toLowerCase()
+  if (FIELD_AR[lower]) return FIELD_AR[lower]
   const base = key
     .replace(/_(minor|id|at|json)$/i, '')
     .replace(/(Minor|Id|At|Json)$/, '')
     .toLowerCase()
-  return FIELD_AR[base] ?? FIELD_AR[key.toLowerCase()] ?? key
+  return FIELD_AR[base] ?? key
+}
+
+/** A dotted key path as desk labels: loyalty.cardCode → «الولاء / البطاقة». */
+function fieldPath(path: string): string {
+  return path
+    .split('.')
+    .map((part) => fieldLabel(part))
+    .join(' / ')
 }
 
 function isMoney(key: string): boolean {
   return /(_?minor)$/i.test(key)
 }
 
-type Change = { key: string; field: string; value: string }
+// Stored payloads keep dates as ISO text. Show them as a readable café date
+// and 12-hour clock so a raw «2026-12-25T12:00:00.000Z» never reaches the desk.
+const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/
+const ISO_STAMP = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}/
 
-// Only short, readable values become chips. A delete snapshot is a whole row,
-// so it is left out: the action name already says what was removed.
-function changes(
+function stampText(value: string): string | null {
+  if (ISO_STAMP.test(value) && !Number.isNaN(new Date(value).getTime()))
+    return formatStamp12(value)
+  if (ISO_DATE.test(value) && !Number.isNaN(new Date(value).getTime()))
+    return formatDay(value, 'en-GB', { day: '2-digit', month: '2-digit', year: 'numeric' })
+  return null
+}
+
+type DetailRow = { key: string; field: string; value: string }
+
+// Every value in a payload becomes one labelled row, nested parts included, so
+// the popup shows the whole record in a fixed, readable order.
+function detailRows(
   value: unknown,
   currency: AuditLogPage['currency'],
-  limit = 4,
-): Change[] {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return []
-  const rows: Change[] = []
+  prefix = '',
+  depth = 0,
+): DetailRow[] {
+  if (depth > 4) return []
+  if (Array.isArray(value)) {
+    if (value.length === 0) return []
+    if (value.every((item) => item == null || typeof item !== 'object')) {
+      return prefix
+        ? [{ key: prefix, field: fieldPath(prefix), value: value.map(String).join('، ') }]
+        : []
+    }
+    return value.flatMap((item, index) =>
+      item && typeof item === 'object'
+        ? detailRows(item, currency, prefix ? `${prefix}.${index + 1}` : String(index + 1), depth + 1)
+        : [],
+    )
+  }
+  if (!value || typeof value !== 'object') return []
+  const rows: DetailRow[] = []
   for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
-    if (item == null || item === '' || typeof item === 'object') continue
+    const path = prefix ? `${prefix}.${key}` : key
+    if (item == null || item === '') continue
+    if (typeof item === 'object') {
+      rows.push(...detailRows(item, currency, path, depth + 1))
+      continue
+    }
     rows.push({
-      key,
-      field: fieldLabel(key),
+      key: path,
+      field: fieldPath(path),
       value:
         typeof item === 'number' && isMoney(key)
           ? money(item, currency.symbol, currency.decimals)
@@ -208,20 +278,213 @@ function changes(
             ? item
               ? 'نعم'
               : 'لا'
-            : String(item).slice(0, 48),
+            : typeof item === 'string' && stampText(item)
+              ? (stampText(item) as string)
+              : String(item),
     })
-    if (rows.length === limit) break
   }
   return rows
 }
 
-export function AuditLogView() {
+type AuditDetailProps = {
+  entry: AuditEntry
+  currency: AuditLogPage['currency']
+  busy: boolean
+  isOwner: boolean
+  onClose: () => void
+  onUndo: (entry: AuditEntry) => void
+}
+
+function AuditDetail({ entry, currency, busy, isOwner, onClose, onUndo }: AuditDetailProps) {
+  const tone = toneOf(entry.action)
+  const after = detailRows(entry.after, currency)
+  const before = detailRows(entry.before, currency)
+  const booking = entry.bookingInfo
+  const bookingRows: DetailRow[] = booking
+    ? [
+        { key: 'booking-start', field: 'بداية الحجز', value: formatStamp12(booking.startsAt) },
+        { key: 'booking-end', field: 'نهاية الحجز', value: formatStamp12(booking.endsAt) },
+      ]
+    : []
+  const info = entry.sessionInfo
+  const sessionRows: DetailRow[] = info
+    ? [
+        ...(info.startedAt
+          ? [{ key: 'start', field: 'بداية الجلسة', value: formatStamp12(info.startedAt) }]
+          : []),
+        {
+          key: 'end',
+          field: 'نهاية الجلسة',
+          value: info.live
+            ? 'الجلسة مفتوحة الآن'
+            : info.endedAt
+              ? formatStamp12(info.endedAt)
+              : '—',
+        },
+        {
+          key: 'length',
+          field: info.live ? 'مدة الجلسة حتى الآن' : 'مدة الجلسة',
+          value: `${spanText(info.minutes)} (${info.minutes} دقيقة)`,
+        },
+        ...(info.billedMinutes != null && info.billedMinutes !== info.minutes
+          ? [
+              {
+                key: 'billed',
+                field: 'المدة المحتسبة',
+                value: `${spanText(info.billedMinutes)} (${info.billedMinutes} دقيقة)`,
+              },
+            ]
+          : []),
+      ]
+    : []
+
+  return (
+    <div
+      className="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label="تفاصيل الحركة"
+      onClick={onClose}
+    >
+      <div className="modal wide audit-popup" onClick={(event) => event.stopPropagation()}>
+        <div className="audit-popup-head">
+          <div className="audit-popup-title">
+            <span className={`audit-tag tone-${tone}`}>{TONE_AR[tone]}</span>
+            <strong>{ACTION_AR[entry.action] || entry.action}</strong>
+            <span className="audit-code" dir="ltr">{entry.action}</span>
+            {entry.undoneAt && <span className="pill warn">تم التراجع</span>}
+          </div>
+          <button type="button" className="quiet tiny-btn" onClick={onClose} disabled={busy}>
+            إغلاق
+          </button>
+        </div>
+
+        <section className="audit-section">
+          <h4>معلومات الحركة</h4>
+          <dl className="audit-info">
+            <div>
+              <dt>الوقت</dt>
+              <dd className="audit-when" dir="ltr">{formatStamp12(entry.createdAt)}</dd>
+            </div>
+            <div>
+              <dt>الموظف</dt>
+              <dd>{entry.actorName || '—'}</dd>
+            </div>
+            <div>
+              <dt>الدور</dt>
+              <dd>{ROLE_LABEL[entry.actorRole ?? 'null'] ?? entry.actorRole}</dd>
+            </div>
+            <div>
+              <dt>نوع السجل</dt>
+              <dd>{ENTITY_AR[entry.entityType] ?? entry.entityType}</dd>
+            </div>
+            {entry.devices.length > 0 && (
+              <div>
+                <dt>الأجهزة</dt>
+                <dd className="audit-popup-devices">
+                  {entry.devices.map((name) => (
+                    <span key={name} className="audit-device">{name}</span>
+                  ))}
+                </dd>
+              </div>
+            )}
+            <div>
+              <dt>الحالة</dt>
+              <dd>
+                {entry.undoneAt
+                  ? `تم التراجع عنه (${formatStamp12(entry.undoneAt)})`
+                  : 'منفّذ'}
+              </dd>
+            </div>
+          </dl>
+        </section>
+
+        {bookingRows.length > 0 && (
+          <section className="audit-section">
+            <h4>الحجز</h4>
+            <dl className="audit-info">
+              {bookingRows.map((row) => (
+                <div key={row.key} className="audit-when-row">
+                  <dt>{row.field}</dt>
+                  <dd className="audit-when" dir="auto">
+                    {row.value}
+                  </dd>
+                </div>
+              ))}
+            </dl>
+          </section>
+        )}
+
+        {sessionRows.length > 0 && (
+          <section className="audit-section">
+            <h4>الجلسة</h4>
+            <dl className="audit-info">
+              {sessionRows.map((row) => (
+                <div key={row.key} className={row.key === 'start' || row.key === 'end' ? 'audit-when-row' : undefined}>
+                  <dt>{row.field}</dt>
+                  <dd className={row.key === 'start' || row.key === 'end' ? 'audit-when' : undefined} dir="auto">
+                    {row.value}
+                  </dd>
+                </div>
+              ))}
+            </dl>
+          </section>
+        )}
+
+        {isOwner &&
+          [
+            { title: 'بيانات الحركة (بعد)', rows: after },
+            { title: 'بيانات الحركة (قبل)', rows: before },
+          ]
+            .filter((group) => group.rows.length > 0)
+            .map((group) => (
+              <section key={group.title} className="audit-section">
+                <h4>{group.title}</h4>
+                <dl className="audit-info">
+                  {group.rows.map((row) => (
+                    <div key={row.key}>
+                      <dt>{row.field}</dt>
+                      <dd dir="auto">{row.value}</dd>
+                    </div>
+                  ))}
+                </dl>
+              </section>
+            ))}
+
+        {!isOwner && (
+          <p className="muted tiny audit-owner-note">
+            التفاصيل الكاملة للحركة والتراجع عنها متاحان للمالك فقط.
+          </p>
+        )}
+
+        <div className="audit-popup-foot">
+          {isOwner && entry.undoable && !entry.undoneAt && (
+            <button
+              type="button"
+              className="quiet"
+              disabled={busy}
+              onClick={() => onUndo(entry)}
+            >
+              تراجع عن الحركة
+            </button>
+          )}
+          <button type="button" className="primary" onClick={onClose} disabled={busy}>
+            إغلاق
+          </button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+export function AuditLogView({ isOwner = false }: { isOwner?: boolean }) {
   const [days, setDays] = useState(1)
   const [action, setAction] = useState('')
   const [q, setQ] = useState('')
   const [page, setPage] = useState<AuditLogPage | null>(null)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
+  const [selected, setSelected] = useState<AuditEntry | null>(null)
 
   const load = useCallback(async (nextDays: number, nextAction = '', nextQ = '') => {
     setBusy(true)
@@ -241,6 +504,15 @@ export function AuditLogView() {
   useEffect(() => {
     void load(1)
   }, [load])
+
+  useEffect(() => {
+    if (!selected) return
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setSelected(null)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [selected])
 
   function choose(next: number) {
     setDays(next)
@@ -271,6 +543,7 @@ export function AuditLogView() {
     setError('')
     try {
       await api(`/api/admin/audit/${entry.id}/undo`, { method: 'POST' })
+      setSelected(null)
       await load(days, action, q)
     } catch (e) {
       setError(errorText(e))
@@ -288,8 +561,9 @@ export function AuditLogView() {
         <div className="audit-head">
           <h3>سجل التدقيق</h3>
           <p className="muted tiny">
-            كل تغيير مالي أو إداري: من فعله، ومتى، وما تغيّر. للمالك فقط — والحذف يمكن
-            التراجع عنه سبعة أيام.
+            كل تغيير مالي أو إداري: من فعله، ومتى، وما تغيّر. اضغط على أي حركة لعرض
+            معلوماتها. التفاصيل الكاملة (القيم قبل وبعد) والتراجع عن الحذف للمالك فقط،
+            وتحذف السجلات تلقائيًا بعد ٣٠ يومًا.
           </p>
         </div>
 
@@ -356,63 +630,48 @@ export function AuditLogView() {
         <div className="audit-list">
           {page.entries.map((entry) => {
             const tone = toneOf(entry.action)
-            const after = changes(entry.after, currency)
-            const rows = after.length > 0 ? after : changes(entry.before, currency)
+            const title = ACTION_AR[entry.action] || entry.action
             return (
-              <article key={entry.id} className={`audit-entry tone-${tone}`}>
-                <div className="audit-rail">
+              <button
+                key={entry.id}
+                type="button"
+                className={`audit-entry audit-entry-btn tone-${tone}`}
+                onClick={() => setSelected(entry)}
+                aria-label={`عرض تفاصيل الحركة: ${title}`}
+              >
+                <span className="audit-rail">
                   <span className={`audit-tag tone-${tone}`}>{TONE_AR[tone]}</span>
                   <time className="audit-time" dir="ltr" dateTime={entry.createdAt}>
-                    {formatStamp(entry.createdAt)}
+                    {formatDay(entry.createdAt, 'en-GB', {
+                      day: '2-digit',
+                      month: '2-digit',
+                      year: 'numeric',
+                    })}
                   </time>
-                </div>
+                </span>
 
-                <div className="audit-main">
-                  <div className="audit-title">
-                    <strong>{ACTION_AR[entry.action] || entry.action}</strong>
-                    <span className="audit-code" dir="ltr">{entry.action}</span>
+                <span className="audit-main">
+                  <span className="audit-title">
+                    <strong>{title}</strong>
                     {entry.undoneAt && <span className="pill warn">تم التراجع</span>}
-                  </div>
-                  <p className="audit-meta">
+                  </span>
+                  <span className="audit-meta">
                     <span className="audit-actor">{entry.actorName || '—'}</span>
                     <span className="audit-role">
                       {ROLE_LABEL[entry.actorRole ?? 'null'] ?? entry.actorRole}
-                    </span>
-                    <span className="audit-entity">
-                      {ENTITY_AR[entry.entityType] ?? entry.entityType}
-                      <span className="audit-dot"> · </span>
-                      <span dir="ltr">{entry.entityId.slice(0, 8)}</span>
                     </span>
                     {entry.devices.map((name) => (
                       <span key={name} className="audit-device">
                         الجهاز: <b>{name}</b>
                       </span>
                     ))}
-                  </p>
-                  {rows.length > 0 && (
-                    <ul className="audit-changes">
-                      {rows.map((row) => (
-                        <li key={row.key}>
-                          <span>{row.field}</span>
-                          <b dir="auto">{row.value}</b>
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-                </div>
+                  </span>
+                </span>
 
-                {entry.undoable && !entry.undoneAt && (
-                  <div className="audit-side">
-                    <button
-                      className="quiet tiny-btn"
-                      disabled={busy}
-                      onClick={() => void undo(entry)}
-                    >
-                      تراجع
-                    </button>
-                  </div>
-                )}
-              </article>
+                <span className="audit-side">
+                  <span className="audit-open">التفاصيل ›</span>
+                </span>
+              </button>
             )
           })}
         </div>
@@ -426,6 +685,17 @@ export function AuditLogView() {
                 : 'لا حركات مسجّلة في هذه الفترة.'}
           </p>
         </section>
+      )}
+
+      {selected && (
+        <AuditDetail
+          entry={selected}
+          currency={currency}
+          busy={busy}
+          isOwner={isOwner}
+          onClose={() => setSelected(null)}
+          onUndo={(entry) => void undo(entry)}
+        />
       )}
     </div>
   )

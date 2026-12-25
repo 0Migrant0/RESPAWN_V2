@@ -229,8 +229,8 @@ const NAV: NavItem[] = [
   { key: 'staff', ar: 'الموظفون', en: 'Staff', group: 'manage', roles: ['superadmin', 'admin'] },
   { key: 'reports', ar: 'التقارير', en: 'Reports', group: 'manage', roles: ['superadmin', 'admin'] },
   { key: 'settings', ar: 'الإعدادات', en: 'Settings', group: 'manage', roles: ['superadmin', 'admin'] },
+  { key: 'audit', ar: 'سجل التدقيق', en: 'Audit', group: 'manage', roles: ['superadmin', 'admin'] },
   { key: 'login-log', ar: 'سجل الدخول', en: 'Sign-ins', group: 'owner', roles: ['superadmin'] },
-  { key: 'audit', ar: 'سجل التدقيق', en: 'Audit', group: 'owner', roles: ['superadmin'] },
   { key: 'backup', ar: 'النسخ الاحتياطي', en: 'Backup', group: 'owner', roles: ['superadmin'] },
 ]
 
@@ -372,7 +372,7 @@ function Shell({
             )}
             {view === 'reports' && <ReportsView />}
             {view === 'login-log' && <DeviceLogView />}
-            {view === 'audit' && <AuditLogView />}
+            {view === 'audit' && <AuditLogView isOwner={staff.role === 'superadmin'} />}
             {view === 'backup' && <BackupView />}
           </>
         )}
