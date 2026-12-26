@@ -1135,6 +1135,178 @@ schemaMigrations.push({
   },
 })
 
+// Financial management, inventory costing and expense tracking. Everything here
+// is additive: existing products stay untracked (track_stock = 0) so the sales
+// flow they already use keeps working, and stock columns only join products
+// that management decides to track.
+async function applyFinanceInventorySchema(db: D1Database) {
+    const columnsOf = async (table: string) => {
+      const rows = await db.prepare(`SELECT name FROM pragma_table_info('${table}')`).all<{
+        name: string
+      }>()
+      return new Set((rows.results ?? []).map((row) => row.name))
+    }
+
+    const productColumns = await columnsOf('products')
+    const productAdditions: [string, string][] = [
+      ['track_stock', 'INTEGER NOT NULL DEFAULT 0'],
+      ['stock_qty', 'INTEGER NOT NULL DEFAULT 0'],
+      ['avg_cost_micros', 'INTEGER NOT NULL DEFAULT 0'],
+      ['last_cost_micros', 'INTEGER NOT NULL DEFAULT 0'],
+      ['low_stock_level', 'INTEGER NOT NULL DEFAULT 0'],
+    ]
+    const addProducts = productAdditions
+      .filter(([name]) => !productColumns.has(name))
+      .map(([name, type]) => db.prepare(`ALTER TABLE products ADD COLUMN ${name} ${type}`))
+    if (addProducts.length) await db.batch(addProducts)
+
+    const itemColumns = await columnsOf('order_items')
+    const itemAdditions: [string, string][] = [
+      ['unit_cost_micros', 'INTEGER NOT NULL DEFAULT 0'],
+      ['cogs_minor', 'INTEGER NOT NULL DEFAULT 0'],
+      ['stock_taken', 'INTEGER NOT NULL DEFAULT 0'],
+    ]
+    const addItems = itemAdditions
+      .filter(([name]) => !itemColumns.has(name))
+      .map(([name, type]) => db.prepare(`ALTER TABLE order_items ADD COLUMN ${name} ${type}`))
+    if (addItems.length) await db.batch(addItems)
+
+    await db.batch([
+      db.prepare(
+        `CREATE TABLE IF NOT EXISTS inventory_purchases (
+          id                  TEXT PRIMARY KEY,
+          product_id          TEXT NOT NULL REFERENCES products(id),
+          supplier            TEXT,
+          package_price_minor INTEGER NOT NULL CHECK (package_price_minor >= 0),
+          units_per_package   INTEGER NOT NULL CHECK (units_per_package > 0),
+          packages            INTEGER NOT NULL CHECK (packages > 0),
+          total_units         INTEGER NOT NULL CHECK (total_units > 0),
+          total_cost_minor    INTEGER NOT NULL CHECK (total_cost_minor >= 0),
+          unit_cost_micros    INTEGER NOT NULL CHECK (unit_cost_micros >= 0),
+          purchase_date       TEXT NOT NULL,
+          expiration_date     TEXT,
+          notes               TEXT,
+          external_ref        TEXT,
+          created_by          TEXT NOT NULL REFERENCES staff(id),
+          created_at          TEXT NOT NULL,
+          voided_at           TEXT,
+          voided_by           TEXT REFERENCES staff(id),
+          void_reason         TEXT
+        ) STRICT`,
+      ),
+      db.prepare(
+        'CREATE INDEX IF NOT EXISTS inventory_purchases_product_idx ON inventory_purchases(product_id, purchase_date)',
+      ),
+      db.prepare(
+        'CREATE INDEX IF NOT EXISTS inventory_purchases_date_idx ON inventory_purchases(purchase_date)',
+      ),
+      db.prepare(
+        `CREATE UNIQUE INDEX IF NOT EXISTS inventory_purchases_ref_uq
+           ON inventory_purchases(external_ref) WHERE external_ref IS NOT NULL`,
+      ),
+      db.prepare(
+        `CREATE TABLE IF NOT EXISTS inventory_movements (
+          id                   TEXT PRIMARY KEY,
+          product_id           TEXT NOT NULL REFERENCES products(id),
+          kind                 TEXT NOT NULL CHECK (kind IN (
+                                 'purchase','purchase_void','sale','void','cancel',
+                                 'delete_receipt','restore','adjustment')),
+          qty_delta            INTEGER NOT NULL,
+          unit_cost_micros     INTEGER NOT NULL DEFAULT 0,
+          value_delta_minor    INTEGER NOT NULL DEFAULT 0,
+          qty_after            INTEGER NOT NULL CHECK (qty_after >= 0),
+          stock_qty_before     INTEGER NOT NULL DEFAULT 0,
+          avg_cost_before_micros INTEGER NOT NULL DEFAULT 0,
+          avg_cost_after_micros  INTEGER NOT NULL DEFAULT 0,
+          ref_type             TEXT,
+          ref_id               TEXT,
+          note                 TEXT,
+          actor_id             TEXT REFERENCES staff(id),
+          created_at           TEXT NOT NULL
+        ) STRICT`,
+      ),
+      db.prepare(
+        'CREATE INDEX IF NOT EXISTS inventory_movements_product_idx ON inventory_movements(product_id, created_at)',
+      ),
+      db.prepare(
+        'CREATE INDEX IF NOT EXISTS inventory_movements_kind_idx ON inventory_movements(kind, created_at)',
+      ),
+      // One movement per kind and source row: a retried void or sale can never
+      // move the same stock twice.
+      db.prepare(
+        `CREATE UNIQUE INDEX IF NOT EXISTS inventory_movements_ref_uq
+           ON inventory_movements(kind, ref_type, ref_id, product_id)
+         WHERE ref_id IS NOT NULL`,
+      ),
+      db.prepare(
+        `CREATE TABLE IF NOT EXISTS finance_expenses (
+          id               TEXT PRIMARY KEY,
+          title            TEXT NOT NULL,
+          amount_minor     INTEGER NOT NULL CHECK (amount_minor > 0),
+          category         TEXT NOT NULL,
+          expense_date     TEXT NOT NULL,
+          payment_method   TEXT NOT NULL,
+          description      TEXT,
+          attachment_key   TEXT,
+          attachment_name  TEXT,
+          attachment_type  TEXT,
+          recorded_by      TEXT NOT NULL REFERENCES staff(id),
+          created_at       TEXT NOT NULL,
+          updated_at       TEXT NOT NULL,
+          deleted_at       TEXT,
+          deleted_by       TEXT REFERENCES staff(id)
+        ) STRICT`,
+      ),
+      db.prepare(
+        'CREATE INDEX IF NOT EXISTS finance_expenses_date_idx ON finance_expenses(expense_date, category)',
+      ),
+      db.prepare(
+        'CREATE INDEX IF NOT EXISTS finance_expenses_category_idx ON finance_expenses(category)',
+      ),
+    ])
+}
+
+schemaMigrations.push({
+  version: '0016',
+  apply: applyFinanceInventorySchema,
+})
+
+// Repairs a database where 0016 was recorded without its columns and tables
+// (an earlier build marked it applied before creating them). The steps are
+// idempotent, so on a healthy database this only checks what already exists.
+schemaMigrations.push({
+  version: '0017',
+  apply: applyFinanceInventorySchema,
+})
+
+// Manual entries for actions that happened outside the portal (for example a
+// cash sale that was never registered). Each row records the value due and the
+// amount actually received, so the dashboard and P&L can include both.
+schemaMigrations.push({
+  version: '0018',
+  apply: async (db) => {
+    await db.batch([
+      db.prepare(
+        `CREATE TABLE IF NOT EXISTS finance_manual_entries (
+          id              TEXT PRIMARY KEY,
+          entry_date      TEXT NOT NULL,
+          description     TEXT NOT NULL,
+          activity        TEXT NOT NULL CHECK (activity IN ('cafe','devices')),
+          paid_minor      INTEGER NOT NULL CHECK (paid_minor > 0),
+          received_minor  INTEGER NOT NULL CHECK (received_minor >= 0),
+          recorded_by     TEXT NOT NULL REFERENCES staff(id),
+          created_at      TEXT NOT NULL,
+          deleted_at      TEXT,
+          deleted_by      TEXT REFERENCES staff(id)
+        ) STRICT`,
+      ),
+      db.prepare(
+        'CREATE INDEX IF NOT EXISTS finance_manual_entries_date_idx ON finance_manual_entries(entry_date, activity)',
+      ),
+    ])
+  },
+})
+
 export const seedVersion = '0002'
 
 /** The default settings row; OR IGNORE keeps whatever an owner has saved. */

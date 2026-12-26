@@ -92,6 +92,12 @@ function sessionToken(): string | null {
   return rememberedToken
 }
 
+/** Auth header for requests that are not JSON (file downloads built with fetch). */
+export function sessionAuthHeaders(): Record<string, string> {
+  const token = sessionToken()
+  return token ? { [TOKEN_HEADER]: token } : {}
+}
+
 export function rememberSessionToken(token: string | null) {
   rememberedToken = token
   try {
@@ -317,6 +323,20 @@ const AR_CODES: Record<string, string> = {
   payments: 'مجموع الدفعات يجب أن يساوي إجمالي الطلب.',
   backup_owner: 'النسخة الاحتياطية لا تحتوي حساب المالك الحالي.',
   confirm: 'اكتب RESTORE لتأكيد الاستعادة.',
+  title: 'أدخل عنوان المصروف.',
+  reason: 'اكتب سبب تسوية المخزون.',
+  cost: 'أدخل تكلفة وحدة صحيحة.',
+  low_stock: 'أدخل حدًا أدنى صحيحًا للتنبيه.',
+  units_per_package: 'عدد الوحدات داخل العبوة يجب أن يكون رقمًا صحيحًا من ١ فأكثر.',
+  packages: 'عدد العبوات يجب أن يكون رقمًا صحيحًا من ١ فأكثر.',
+  out_of_stock: 'الكمية المطلوبة أكبر من المخزون المتوفر لهذا الصنف.',
+  insufficient_stock: 'لا يوجد مخزون كافٍ للخصم المطلوب.',
+  purchase: 'تعذّر حفظ طلب الشراء. حاول مجددًا.',
+  cafe_item: 'اختر صنفًا من الكافيه (طعام أو مشروب) وليس جهازًا أو خدمة.',
+  purchase_void: 'طلب الشراء ملغى بالفعل.',
+  purchase_used: 'بعض وحدات هذا الشراء بيعت أو عُدّلت — استخدم تسوية المخزون بدلًا من الإلغاء.',
+  expense: 'هذا المصروف غير موجود.',
+  kind: 'نوع التقرير غير معروف.',
 }
 
 const AR_ERRORS: Record<string, string> = {

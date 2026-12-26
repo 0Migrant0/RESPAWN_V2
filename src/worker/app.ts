@@ -41,6 +41,8 @@ import { registerReports } from './reports'
 import { registerDeviceLog } from './deviceLog'
 import { registerAuditLog } from './auditLog'
 import { registerBackup } from './backup'
+import { registerInventory } from './inventory'
+import { registerFinance } from './finance'
 import { ensureDeviceId } from './device'
 
 function cookieFor(c: Context<AppContext>, token: string) {
@@ -148,6 +150,8 @@ export function createApp() {
     // legitimately larger than a JSON body; each route checks its own size.
     if (c.req.path === '/api/admin/restore') return next()
     if (c.req.path === '/api/settings/ewallet-qr' && c.req.method === 'POST') return next()
+    if (/^\/api\/finance\/expenses\/[^/]+\/receipt$/.test(c.req.path) && c.req.method === 'POST')
+      return next()
     return smallBody(c, next)
   })
 
@@ -462,6 +466,8 @@ export function createApp() {
   registerDeviceLog(app)
   registerAuditLog(app)
   registerBackup(app)
+  registerInventory(app)
+  registerFinance(app)
 
   app.notFound((c) =>
     c.req.path.startsWith('/api/')

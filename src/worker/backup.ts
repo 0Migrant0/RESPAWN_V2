@@ -42,6 +42,11 @@ export const BACKUP_TABLES = [
   'coupon_targets',
   'coupon_redemptions',
   'receipts',
+  // Inventory and finance records name products and staff, so they restore after them.
+  'inventory_purchases',
+  'inventory_movements',
+  'finance_expenses',
+  'finance_manual_entries',
   // The ledger names receipts, sessions and orders, so it restores after them.
   'loyalty_ledger',
   'audit_log',
@@ -77,6 +82,10 @@ const STAFF_REFS: Record<string, string[]> = {
   report_runs: ['generated_by'],
   backups: ['created_by'],
   audit_log: ['actor_id'],
+  inventory_purchases: ['created_by', 'voided_by'],
+  inventory_movements: ['actor_id'],
+  finance_expenses: ['recorded_by', 'deleted_by'],
+  finance_manual_entries: ['recorded_by', 'deleted_by'],
 }
 
 async function columnsOf(

@@ -20,7 +20,7 @@ import { AuditLogView } from './AuditLog'
 import { BackupView } from './Backup'
 import { OwnerApprovalProvider } from './OwnerApproval'
 import { InstallButton } from './InstallApp'
-import { ReportsView } from './Reports'
+import { FinanceView } from './Finance'
 import {
   api,
   errorText,
@@ -227,7 +227,7 @@ const NAV: NavItem[] = [
   { key: 'menu', ar: 'المنيو', en: 'Menu', group: 'manage', roles: ['superadmin', 'admin'] },
   { key: 'coupons', ar: 'الكوبونات', en: 'Coupons', group: 'manage', roles: ['superadmin', 'admin'] },
   { key: 'staff', ar: 'الموظفون', en: 'Staff', group: 'manage', roles: ['superadmin', 'admin'] },
-  { key: 'reports', ar: 'التقارير', en: 'Reports', group: 'manage', roles: ['superadmin', 'admin'] },
+  { key: 'finance', ar: 'المالية', en: 'Finance', group: 'manage', roles: ['superadmin', 'admin'] },
   { key: 'settings', ar: 'الإعدادات', en: 'Settings', group: 'manage', roles: ['superadmin', 'admin'] },
   { key: 'audit', ar: 'سجل التدقيق', en: 'Audit', group: 'manage', roles: ['superadmin', 'admin'] },
   { key: 'login-log', ar: 'سجل الدخول', en: 'Sign-ins', group: 'owner', roles: ['superadmin'] },
@@ -370,7 +370,7 @@ function Shell({
                 isOwner={staff.role === 'superadmin'}
               />
             )}
-            {view === 'reports' && <ReportsView />}
+            {view === 'finance' && <FinanceView isOwner={staff.role === 'superadmin'} />}
             {view === 'login-log' && <DeviceLogView />}
             {view === 'audit' && <AuditLogView isOwner={staff.role === 'superadmin'} />}
             {view === 'backup' && <BackupView />}

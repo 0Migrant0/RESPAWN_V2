@@ -6,6 +6,8 @@ import type { Hono } from 'hono'
 import { sessionPoints } from '../shared/points'
 import { audit, fail, nowIso, type AppContext } from './context'
 import { insertRow } from './bookingDelete'
+import { loadStockProduct, returnToStock } from './inventory'
+import { microsToMinor } from '../shared/finance'
 
 type Row = Record<string, unknown>
 
@@ -35,6 +37,14 @@ export type ReceiptDeleteSnapshot = {
   queueEntries: Row[]
   coupons: { id: string; redeemed: number }[]
   cards: CardBalance[]
+  /** Tracked stock the erased sale had taken, so it can go back and return. */
+  inventory?: {
+    productId: string
+    qty: number
+    unitCostMicros: number
+    orderItemId: string
+    refId: string
+  }[]
 }
 
 const marks = (count: number) => Array.from({ length: count }, () => '?').join(', ')
@@ -342,6 +352,22 @@ export function registerReceiptDelete(app: Hono<AppContext>) {
     }
     const coupons = [...couponCounts].map(([couponId, redeemed]) => ({ id: couponId, redeemed }))
 
+    const inventory = orderItems
+      .filter(
+        (item) =>
+          item.status === 'active' &&
+          Number(item.stock_taken) === 1 &&
+          typeof item.product_id === 'string' &&
+          Number(item.qty) > 0,
+      )
+      .map((item) => ({
+        productId: String(item.product_id),
+        qty: Number(item.qty),
+        unitCostMicros: Number(item.unit_cost_micros ?? 0),
+        orderItemId: String(item.id),
+        refId: `${String(receipt.id)}:${String(item.id)}`,
+      }))
+
     const snapshot: ReceiptDeleteSnapshot = {
       reason,
       receipts,
@@ -357,6 +383,7 @@ export function registerReceiptDelete(app: Hono<AppContext>) {
       queueEntries,
       coupons,
       cards,
+      inventory,
     }
 
     const now = nowIso()
@@ -421,6 +448,21 @@ export function registerReceiptDelete(app: Hono<AppContext>) {
       console.error('receipt delete failed', error)
       return fail(c, 409, 'receipt_delete', 'Could not delete the receipt. Please retry.')
     }
+    // The sale no longer exists, so its tracked stock goes back to the shelf at
+    // the cost the line took it from. The movement's own reference makes this
+    // idempotent if the request is retried.
+    for (const entry of inventory)
+      await returnToStock(c.env.DB, {
+        productId: entry.productId,
+        qty: entry.qty,
+        unitCostMicros: entry.unitCostMicros,
+        kind: 'delete_receipt',
+        refType: 'receipt_item',
+        refId: entry.refId,
+        actorId: c.get('staff').id,
+        note: reason ?? 'Receipt deleted',
+        at: now,
+      })
     await audit(c, 'receipt.delete', 'receipts', id, snapshot, {
       removed: true,
       number: receipt.number,
@@ -428,4 +470,69 @@ export function registerReceiptDelete(app: Hono<AppContext>) {
     })
     return c.json({ removed: true, number: receipt.number })
   })
+}
+
+/**
+ * Undo of a deleted receipt brings the sale back, so the stock it had taken is
+ * taken again. When the shelves no longer hold enough units, the sale still
+ * returns and the stock stays as it is: the figures remain traceable and the
+ * manager can adjust the shortfall by hand.
+ */
+export async function receiptUndoRestock(
+  db: D1Database,
+  snapshot: ReceiptDeleteSnapshot,
+  actorId: string,
+): Promise<void> {
+  for (const entry of snapshot.inventory ?? []) {
+    const product = await loadStockProduct(db, entry.productId)
+    if (!product || !Number(product.track_stock)) continue
+    const existing = await db
+      .prepare(
+        `SELECT 1 AS n FROM inventory_movements
+          WHERE kind = 'restore' AND ref_type = 'receipt_item' AND ref_id = ? AND product_id = ?`,
+      )
+      .bind(entry.refId, entry.productId)
+      .first()
+    if (existing) continue
+    const at = nowIso()
+    const updated = await db
+      .prepare(
+        `UPDATE products SET stock_qty = stock_qty - ?, updated_at = ?
+          WHERE id = ? AND track_stock = 1 AND stock_qty >= ?`,
+      )
+      .bind(entry.qty, at, entry.productId, entry.qty)
+      .run()
+    if (!updated.meta.changes) continue
+    const fresh = await loadStockProduct(db, entry.productId)
+    const after = Number(fresh?.stock_qty ?? 0)
+    const unitCost = Number(fresh?.avg_cost_micros ?? entry.unitCostMicros)
+    try {
+      await db
+        .prepare(
+          `INSERT INTO inventory_movements
+             (id, product_id, kind, qty_delta, unit_cost_micros, value_delta_minor, qty_after,
+              stock_qty_before, avg_cost_before_micros, avg_cost_after_micros, ref_type, ref_id,
+              note, actor_id, created_at)
+           VALUES (?, ?, 'restore', ?, ?, ?, ?, ?, ?, ?, 'receipt_item', ?, ?, ?, ?)`,
+        )
+        .bind(
+          crypto.randomUUID(),
+          entry.productId,
+          -entry.qty,
+          unitCost,
+          -microsToMinor(entry.qty, unitCost),
+          after,
+          after + entry.qty,
+          unitCost,
+          unitCost,
+          entry.refId,
+          'Undo receipt delete',
+          actorId,
+          at,
+        )
+        .run()
+    } catch (error) {
+      console.error('receipt undo restock movement failed', error)
+    }
+  }
 }

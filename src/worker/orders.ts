@@ -8,6 +8,7 @@ import { isPaymentMethod, localDate, nextReceiptNumber } from './billing'
 import { evaluateOrderCoupon, loadCouponByCode, type CouponRow } from './coupons'
 import { requireApproval } from './approval'
 import { applyReward, loyaltyStatements } from './loyalty'
+import { returnStockForOrderItem, takeStockForSale, type StockTake } from './inventory'
 
 export type OrderKind = 'counter' | 'takeaway'
 const KINDS: OrderKind[] = ['counter', 'takeaway']
@@ -403,15 +404,41 @@ export function registerOrders(app: Hono<AppContext>) {
 
     const id = crypto.randomUUID()
     const now = nowIso()
-    await c.env.DB.prepare(
-      `INSERT INTO order_items
-         (id, order_id, seq, product_id, name_snapshot, category_snapshot, qty,
-          unit_price_minor, line_discount_minor, line_total_minor, note,
-          status, added_by, created_at, updated_at)
-       SELECT ?, ?, COALESCE(MAX(seq), 0) + 1, ?, ?, ?, ?, ?, 0, ?, ?, 'active', ?, ?, ?
-         FROM order_items WHERE order_id = ?`,
-    )
-      .bind(
+    // A tracked product takes its stock now, with the weighted-average cost
+    // frozen onto the line so the cost of this sale never changes later.
+    let stock: StockTake | null = null
+    if (productId) {
+      stock = await takeStockForSale(c.env.DB, {
+        productId,
+        qty,
+        refType: 'order_item',
+        refId: id,
+        actorId: staff.id,
+        at: now,
+      })
+      if (!stock.ok) {
+        if (stock.code === 'out_of_stock')
+          return fail(
+            c,
+            409,
+            'out_of_stock',
+            `Not enough stock for ${name}. Available: ${stock.available ?? 0}.`,
+          )
+        return fail(c, 404, 'product', 'That menu item is not available.')
+      }
+    }
+    const taken = stock && stock.ok ? stock : null
+    const lines = [
+      c.env.DB.prepare(
+        `INSERT INTO order_items
+           (id, order_id, seq, product_id, name_snapshot, category_snapshot, qty,
+            unit_price_minor, line_discount_minor, line_total_minor, note,
+            status, added_by, created_at, updated_at,
+            unit_cost_micros, cogs_minor, stock_taken)
+         SELECT ?, ?, COALESCE(MAX(seq), 0) + 1, ?, ?, ?, ?, ?, 0, ?, ?, 'active', ?, ?, ?,
+                ?, ?, ?
+           FROM order_items WHERE order_id = ?`,
+      ).bind(
         id,
         order.id,
         productId,
@@ -424,15 +451,28 @@ export function registerOrders(app: Hono<AppContext>) {
         staff.id,
         now,
         now,
+        taken?.unitCostMicros ?? 0,
+        taken?.cogsMinor ?? 0,
+        taken?.stockTaken ? 1 : 0,
         order.id,
-      )
-      .run()
+      ),
+    ]
+    if (taken?.statement) lines.push(taken.statement)
+    try {
+      await c.env.DB.batch(lines)
+    } catch (error) {
+      if (taken?.compensate) await taken.compensate()
+      console.error('order item add failed', error)
+      return fail(c, 409, 'item', 'Could not add the item. Please retry.')
+    }
     await refreshOrderCoupon(c.env.DB, order.id, localDate(settings))
     await audit(c, 'order.item_add', 'order_items', id, null, {
       orderId: order.id,
       name,
       qty,
       unitPriceMinor: price,
+      unitCostMicros: taken?.unitCostMicros ?? 0,
+      cogsMinor: taken?.cogsMinor ?? 0,
     })
     return c.json({ board: await board(c.env.DB, staff, settings) }, 201)
   })
@@ -447,7 +487,8 @@ export function registerOrders(app: Hono<AppContext>) {
     if (order.status !== 'open') return fail(c, 409, 'order_closed', 'This order is closed.')
     const itemId = c.req.param('itemId')
     const item = await c.env.DB.prepare(
-      `SELECT id, status, name_snapshot, line_total_minor
+      `SELECT id, status, name_snapshot, line_total_minor, product_id, qty,
+              unit_cost_micros, stock_taken
          FROM order_items WHERE id = ? AND order_id = ?`,
     )
       .bind(itemId, order.id)
@@ -456,6 +497,10 @@ export function registerOrders(app: Hono<AppContext>) {
         status: 'active' | 'void'
         name_snapshot: string
         line_total_minor: number
+        product_id: string | null
+        qty: number
+        unit_cost_micros: number
+        stock_taken: number
       }>()
     if (!item) return fail(c, 404, 'item', 'Item not found.')
     if (item.status === 'void') return fail(c, 409, 'void', 'That item is already voided.')
@@ -478,6 +523,8 @@ export function registerOrders(app: Hono<AppContext>) {
     )
       .bind(c.get('staff').id, now, reason, approval.approvedBy, now, itemId)
       .run()
+    // The voided line gives its stock back at the cost it took it from.
+    await returnStockForOrderItem(c.env.DB, item, 'void', c.get('staff').id, reason, now)
     await refreshOrderCoupon(c.env.DB, order.id, localDate(settings))
     await audit(c, 'order.item_void', 'order_items', itemId, { status: 'active' }, {
       status: 'void',
@@ -831,6 +878,19 @@ export function registerOrders(app: Hono<AppContext>) {
     const applied = await activeCoupon(c.env.DB, order.id)
     if (applied) await releaseRedemption(c.env.DB, applied.redemption_id, applied.id)
 
+    const activeLines = await c.env.DB.prepare(
+      `SELECT id, product_id, qty, unit_cost_micros, stock_taken
+         FROM order_items WHERE order_id = ? AND status = 'active'`,
+    )
+      .bind(order.id)
+      .all<{
+        id: string
+        product_id: string | null
+        qty: number
+        unit_cost_micros: number
+        stock_taken: number
+      }>()
+
     const now = nowIso()
     await c.env.DB.batch([
       c.env.DB.prepare(
@@ -843,6 +903,8 @@ export function registerOrders(app: Hono<AppContext>) {
          WHERE order_id = ? AND status = 'active'`,
       ).bind(now, c.get('staff').id, reason ?? 'order void', approval.approvedBy, now, order.id),
     ])
+    for (const line of activeLines.results ?? [])
+      await returnStockForOrderItem(c.env.DB, line, 'cancel', c.get('staff').id, reason, now)
     await audit(c, 'order.void', 'orders', order.id, { status: 'open' }, {
       status: 'void',
       reason,

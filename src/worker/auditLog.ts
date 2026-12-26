@@ -13,7 +13,7 @@ import {
   insertRow,
   type BookingDeleteSnapshot,
 } from './bookingDelete'
-import { receiptRestoreStatements, type ReceiptDeleteSnapshot } from './receiptDelete'
+import { receiptRestoreStatements, receiptUndoRestock, type ReceiptDeleteSnapshot } from './receiptDelete'
 import {
   loyaltyCardRestoreStatements,
   type LoyaltyCardDeleteSnapshot,
@@ -525,6 +525,7 @@ export function registerAuditLog(app: Hono<AppContext>) {
     const before = parsed(row.before_json)
     const now = new Date().toISOString()
     const statements: D1PreparedStatement[] = []
+    let receiptSnapshot: ReceiptDeleteSnapshot | null = null
 
     if (row.action === 'booking.delete') {
       const snapshot = before as BookingDeleteSnapshot | null
@@ -571,6 +572,7 @@ export function registerAuditLog(app: Hono<AppContext>) {
           return fail(c, 409, 'undo_conflict', 'That booking code is now used by another booking.')
       }
       statements.push(...receiptRestoreStatements(c.env.DB, snapshot))
+      receiptSnapshot = snapshot
     } else if (row.action === 'loyalty.card_delete') {
       const snapshot = before as LoyaltyCardDeleteSnapshot | null
       if (!snapshot?.card?.id)
@@ -674,6 +676,8 @@ export function registerAuditLog(app: Hono<AppContext>) {
       console.error('audit undo failed', row.action, error)
       return fail(c, 409, 'undo_conflict', 'Could not undo this action.')
     }
+    // A restored receipt is a sale again: the tracked stock it carries is taken back.
+    if (receiptSnapshot) await receiptUndoRestock(c.env.DB, receiptSnapshot, staff.id)
     return c.json({ undone: true, action: row.action })
   })
 }
