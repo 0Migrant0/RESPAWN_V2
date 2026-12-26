@@ -2468,6 +2468,129 @@ schemaMigrations.push({
     await db.prepare("ALTER TABLE bookings ADD COLUMN is_paid INTEGER NOT NULL DEFAULT 0").run();
   }
 });
+async function applyFinanceInventorySchema(db) {
+  const columnsOf = async (table) => {
+    const rows = await db.prepare(`SELECT name FROM pragma_table_info('${table}')`).all();
+    return new Set((rows.results ?? []).map((row) => row.name));
+  };
+  const productColumns = await columnsOf("products");
+  const productAdditions = [
+    ["track_stock", "INTEGER NOT NULL DEFAULT 0"],
+    ["stock_qty", "INTEGER NOT NULL DEFAULT 0"],
+    ["avg_cost_micros", "INTEGER NOT NULL DEFAULT 0"],
+    ["last_cost_micros", "INTEGER NOT NULL DEFAULT 0"],
+    ["low_stock_level", "INTEGER NOT NULL DEFAULT 0"]
+  ];
+  const addProducts = productAdditions.filter(([name]) => !productColumns.has(name)).map(([name, type]) => db.prepare(`ALTER TABLE products ADD COLUMN ${name} ${type}`));
+  if (addProducts.length)
+    await db.batch(addProducts);
+  const itemColumns = await columnsOf("order_items");
+  const itemAdditions = [
+    ["unit_cost_micros", "INTEGER NOT NULL DEFAULT 0"],
+    ["cogs_minor", "INTEGER NOT NULL DEFAULT 0"],
+    ["stock_taken", "INTEGER NOT NULL DEFAULT 0"]
+  ];
+  const addItems = itemAdditions.filter(([name]) => !itemColumns.has(name)).map(([name, type]) => db.prepare(`ALTER TABLE order_items ADD COLUMN ${name} ${type}`));
+  if (addItems.length)
+    await db.batch(addItems);
+  await db.batch([
+    db.prepare(`CREATE TABLE IF NOT EXISTS inventory_purchases (
+          id                  TEXT PRIMARY KEY,
+          product_id          TEXT NOT NULL REFERENCES products(id),
+          supplier            TEXT,
+          package_price_minor INTEGER NOT NULL CHECK (package_price_minor >= 0),
+          units_per_package   INTEGER NOT NULL CHECK (units_per_package > 0),
+          packages            INTEGER NOT NULL CHECK (packages > 0),
+          total_units         INTEGER NOT NULL CHECK (total_units > 0),
+          total_cost_minor    INTEGER NOT NULL CHECK (total_cost_minor >= 0),
+          unit_cost_micros    INTEGER NOT NULL CHECK (unit_cost_micros >= 0),
+          purchase_date       TEXT NOT NULL,
+          expiration_date     TEXT,
+          notes               TEXT,
+          external_ref        TEXT,
+          created_by          TEXT NOT NULL REFERENCES staff(id),
+          created_at          TEXT NOT NULL,
+          voided_at           TEXT,
+          voided_by           TEXT REFERENCES staff(id),
+          void_reason         TEXT
+        ) STRICT`),
+    db.prepare("CREATE INDEX IF NOT EXISTS inventory_purchases_product_idx ON inventory_purchases(product_id, purchase_date)"),
+    db.prepare("CREATE INDEX IF NOT EXISTS inventory_purchases_date_idx ON inventory_purchases(purchase_date)"),
+    db.prepare(`CREATE UNIQUE INDEX IF NOT EXISTS inventory_purchases_ref_uq
+           ON inventory_purchases(external_ref) WHERE external_ref IS NOT NULL`),
+    db.prepare(`CREATE TABLE IF NOT EXISTS inventory_movements (
+          id                   TEXT PRIMARY KEY,
+          product_id           TEXT NOT NULL REFERENCES products(id),
+          kind                 TEXT NOT NULL CHECK (kind IN (
+                                 'purchase','purchase_void','sale','void','cancel',
+                                 'delete_receipt','restore','adjustment')),
+          qty_delta            INTEGER NOT NULL,
+          unit_cost_micros     INTEGER NOT NULL DEFAULT 0,
+          value_delta_minor    INTEGER NOT NULL DEFAULT 0,
+          qty_after            INTEGER NOT NULL CHECK (qty_after >= 0),
+          stock_qty_before     INTEGER NOT NULL DEFAULT 0,
+          avg_cost_before_micros INTEGER NOT NULL DEFAULT 0,
+          avg_cost_after_micros  INTEGER NOT NULL DEFAULT 0,
+          ref_type             TEXT,
+          ref_id               TEXT,
+          note                 TEXT,
+          actor_id             TEXT REFERENCES staff(id),
+          created_at           TEXT NOT NULL
+        ) STRICT`),
+    db.prepare("CREATE INDEX IF NOT EXISTS inventory_movements_product_idx ON inventory_movements(product_id, created_at)"),
+    db.prepare("CREATE INDEX IF NOT EXISTS inventory_movements_kind_idx ON inventory_movements(kind, created_at)"),
+    db.prepare(`CREATE UNIQUE INDEX IF NOT EXISTS inventory_movements_ref_uq
+           ON inventory_movements(kind, ref_type, ref_id, product_id)
+         WHERE ref_id IS NOT NULL`),
+    db.prepare(`CREATE TABLE IF NOT EXISTS finance_expenses (
+          id               TEXT PRIMARY KEY,
+          title            TEXT NOT NULL,
+          amount_minor     INTEGER NOT NULL CHECK (amount_minor > 0),
+          category         TEXT NOT NULL,
+          expense_date     TEXT NOT NULL,
+          payment_method   TEXT NOT NULL,
+          description      TEXT,
+          attachment_key   TEXT,
+          attachment_name  TEXT,
+          attachment_type  TEXT,
+          recorded_by      TEXT NOT NULL REFERENCES staff(id),
+          created_at       TEXT NOT NULL,
+          updated_at       TEXT NOT NULL,
+          deleted_at       TEXT,
+          deleted_by       TEXT REFERENCES staff(id)
+        ) STRICT`),
+    db.prepare("CREATE INDEX IF NOT EXISTS finance_expenses_date_idx ON finance_expenses(expense_date, category)"),
+    db.prepare("CREATE INDEX IF NOT EXISTS finance_expenses_category_idx ON finance_expenses(category)")
+  ]);
+}
+schemaMigrations.push({
+  version: "0016",
+  apply: applyFinanceInventorySchema
+});
+schemaMigrations.push({
+  version: "0017",
+  apply: applyFinanceInventorySchema
+});
+schemaMigrations.push({
+  version: "0018",
+  apply: async (db) => {
+    await db.batch([
+      db.prepare(`CREATE TABLE IF NOT EXISTS finance_manual_entries (
+          id              TEXT PRIMARY KEY,
+          entry_date      TEXT NOT NULL,
+          description     TEXT NOT NULL,
+          activity        TEXT NOT NULL CHECK (activity IN ('cafe','devices')),
+          paid_minor      INTEGER NOT NULL CHECK (paid_minor > 0),
+          received_minor  INTEGER NOT NULL CHECK (received_minor >= 0),
+          recorded_by     TEXT NOT NULL REFERENCES staff(id),
+          created_at      TEXT NOT NULL,
+          deleted_at      TEXT,
+          deleted_by      TEXT REFERENCES staff(id)
+        ) STRICT`),
+      db.prepare("CREATE INDEX IF NOT EXISTS finance_manual_entries_date_idx ON finance_manual_entries(entry_date, activity)")
+    ]);
+  }
+});
 var seedVersion = "0002";
 function defaultSettingsStatement(now) {
   return `INSERT OR IGNORE INTO settings
@@ -5241,6 +5364,985 @@ async function requireApproval(c, amountMinor, rawSecret) {
   };
 }
 
+// src/worker/range.ts
+var DAY_MS = 86400000;
+function spanPrevious(from, to, days) {
+  return { from: shiftDate(from, -days), to: shiftDate(from, -1) };
+}
+function monthStart(day) {
+  return `${day.slice(0, 7)}-01`;
+}
+function monthEnd(day) {
+  const [year, month] = day.split("-").map(Number);
+  const last = new Date(Date.UTC(year, month, 0));
+  return last.toISOString().slice(0, 10);
+}
+function resolveFinanceRange(settings, presetRaw, fromRaw, toRaw) {
+  const today = localDate(settings);
+  const preset = presetRaw || "month";
+  let from = today;
+  let to = today;
+  let previousFrom = shiftDate(today, -1);
+  let previousTo = shiftDate(today, -1);
+  let previousDays = 1;
+  if (preset === "today") {} else if (preset === "yesterday") {
+    from = shiftDate(today, -1);
+    to = from;
+    previousFrom = shiftDate(today, -2);
+    previousTo = previousFrom;
+  } else if (preset === "week") {
+    from = shiftDate(today, -6);
+    to = today;
+    previousFrom = shiftDate(from, -7);
+    previousTo = shiftDate(from, -1);
+    previousDays = 7;
+  } else if (preset === "month") {
+    from = monthStart(today);
+    to = today;
+    const previousMonthEnd = shiftDate(from, -1);
+    previousFrom = monthStart(previousMonthEnd);
+    previousTo = monthEnd(previousMonthEnd);
+  } else if (preset === "custom") {
+    from = (fromRaw ?? "").trim();
+    to = (toRaw ?? "").trim();
+    if (!isDate(from) || !isDate(to))
+      return { ok: false, message: "Use YYYY-MM-DD dates for a custom range." };
+    if (to < from)
+      return { ok: false, message: "The end date must be on or after the start date." };
+    const days2 = Math.round((dayStart(settings, to).getTime() - dayStart(settings, from).getTime()) / DAY_MS) + 1;
+    const before = spanPrevious(from, to, days2);
+    previousFrom = before.from;
+    previousTo = before.to;
+    previousDays = days2;
+  } else {
+    return { ok: false, message: "Unknown range preset." };
+  }
+  if (!isDate(from) || !isDate(to))
+    return { ok: false, message: "Use YYYY-MM-DD dates." };
+  if (to < from)
+    return { ok: false, message: "The end date must be on or after the start date." };
+  const days = Math.round((dayStart(settings, to).getTime() - dayStart(settings, from).getTime()) / DAY_MS) + 1;
+  if (days > 366)
+    return { ok: false, message: "Choose a range of a year or less." };
+  const prevStart = dayStart(settings, previousFrom);
+  const prevEnd = new Date(dayStart(settings, previousTo).getTime() + DAY_MS);
+  if (previousDays <= 0)
+    previousDays = days;
+  return {
+    ok: true,
+    range: {
+      from,
+      to,
+      fromText: from,
+      toText: to,
+      days,
+      preset,
+      startIso: dayStart(settings, from).toISOString(),
+      endIso: new Date(dayStart(settings, to).getTime() + DAY_MS).toISOString(),
+      previous: {
+        from: previousFrom,
+        to: previousTo,
+        days: previousDays,
+        startIso: prevStart.toISOString(),
+        endIso: prevEnd.toISOString()
+      }
+    }
+  };
+}
+function resolveDateBounds(settings, fromRaw, toRaw, defaultDays = 30) {
+  const today = localDate(settings);
+  const to = (toRaw ?? "").trim() || today;
+  const from = (fromRaw ?? "").trim() || shiftDate(to, -(defaultDays - 1));
+  if (!isDate(from) || !isDate(to))
+    return { ok: false, message: "Use YYYY-MM-DD dates." };
+  if (to < from)
+    return { ok: false, message: "The end date must be on or after the start date." };
+  const days = Math.round((dayStart(settings, to).getTime() - dayStart(settings, from).getTime()) / DAY_MS) + 1;
+  if (days > 366)
+    return { ok: false, message: "Choose a range of a year or less." };
+  return { ok: true, from, to };
+}
+
+// src/shared/finance.ts
+var COST_SCALE = 1e6;
+var SCALE_BIG = BigInt(COST_SCALE);
+function roundDiv(numerator, denominator) {
+  if (denominator === 0n)
+    return 0n;
+  const negative = numerator < 0n !== denominator < 0n;
+  const absNum = numerator < 0n ? -numerator : numerator;
+  const absDen = denominator < 0n ? -denominator : denominator;
+  const rounded = (absNum * 2n + absDen) / (absDen * 2n);
+  return negative ? -rounded : rounded;
+}
+function unitCostMicros(packagePriceMinor, unitsPerPackage) {
+  if (!Number.isFinite(packagePriceMinor) || !Number.isFinite(unitsPerPackage))
+    return 0;
+  if (packagePriceMinor < 0 || unitsPerPackage <= 0)
+    return 0;
+  const price = BigInt(Math.round(packagePriceMinor));
+  const units = BigInt(Math.round(unitsPerPackage));
+  if (units <= 0n)
+    return 0;
+  return Number(roundDiv(price * SCALE_BIG, units));
+}
+function microsToMinor(qty, costMicros) {
+  if (!Number.isFinite(qty) || !Number.isFinite(costMicros))
+    return 0;
+  if (qty === 0 || costMicros === 0)
+    return 0;
+  const product = BigInt(Math.round(qty)) * BigInt(Math.round(costMicros));
+  return Number(roundDiv(product, SCALE_BIG));
+}
+function weightedAverageMicros(oldQty, oldAvgMicros, addQty, addCostMicros) {
+  if (addQty <= 0)
+    return oldAvgMicros;
+  if (oldQty <= 0)
+    return addCostMicros;
+  const totalQty = BigInt(Math.round(oldQty + addQty));
+  if (totalQty <= 0n)
+    return addCostMicros;
+  const oldValue = BigInt(Math.round(oldQty)) * BigInt(Math.round(oldAvgMicros));
+  const addValue = BigInt(Math.round(addQty)) * BigInt(Math.round(addCostMicros));
+  return Number(roundDiv(oldValue + addValue, totalQty));
+}
+function removedAverageMicros(oldQty, oldAvgMicros, removeQty, removeCostMicros) {
+  const remaining = oldQty - removeQty;
+  if (remaining <= 0)
+    return 0;
+  const oldValue = BigInt(Math.round(oldQty)) * BigInt(Math.round(oldAvgMicros));
+  const outValue = BigInt(Math.round(removeQty)) * BigInt(Math.round(removeCostMicros));
+  const next = roundDiv(oldValue - outValue, BigInt(Math.round(remaining)));
+  return Number(next < 0n ? 0n : next);
+}
+function profitPerUnitMinor(sellingPriceMinor, costMicros) {
+  const priceMicros = BigInt(Math.round(sellingPriceMinor)) * SCALE_BIG;
+  return Number(roundDiv(priceMicros - BigInt(Math.round(costMicros)), SCALE_BIG));
+}
+function marginBp(sellingPriceMinor, costMicros) {
+  if (!Number.isFinite(sellingPriceMinor) || sellingPriceMinor <= 0)
+    return null;
+  const priceMicros = BigInt(Math.round(sellingPriceMinor)) * SCALE_BIG;
+  const profitMicros = priceMicros - BigInt(Math.round(costMicros));
+  return Number(roundDiv(profitMicros * 10000n, priceMicros));
+}
+function inventoryValueMinor(qty, avgCostMicros) {
+  return microsToMinor(qty, avgCostMicros);
+}
+function changeBp(current, previous) {
+  if (!Number.isFinite(current) || !Number.isFinite(previous) || previous === 0)
+    return null;
+  return Number(roundDiv(BigInt(Math.round(current - previous)) * 10000n, BigInt(Math.round(Math.abs(previous)))));
+}
+
+// src/worker/inventory.ts
+var MAX_PRICE_MINOR = 1e8;
+var MAX_UNITS_PER_PACKAGE = 1e5;
+var MAX_PACKAGES = 1e5;
+var MAX_TOTAL_UNITS = 1e7;
+function isCafeCategoryKind(kind) {
+  return !kind || kind === "cafe" || kind === "snack";
+}
+function isCafeProductName(name) {
+  return !/(ساعة|ساعات)|\(\s*hours?\s*\)/i.test(name);
+}
+function isCafeStockProduct(product) {
+  return isCafeCategoryKind(product.category_kind) && isCafeProductName(product.name);
+}
+async function loadStockProduct(db, id) {
+  return db.prepare(`SELECT p.id, p.name, p.deleted_at, p.price_minor, p.cost_minor, p.track_stock, p.stock_qty,
+              p.avg_cost_micros, p.last_cost_micros, p.low_stock_level, c.kind AS category_kind
+         FROM products p
+         LEFT JOIN product_categories c ON c.id = p.category_id
+        WHERE p.id = ?`).bind(id).first();
+}
+function movementInsert(db, m) {
+  return db.prepare(`INSERT INTO inventory_movements
+         (id, product_id, kind, qty_delta, unit_cost_micros, value_delta_minor, qty_after,
+          stock_qty_before, avg_cost_before_micros, avg_cost_after_micros, ref_type, ref_id,
+          note, actor_id, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).bind(m.id, m.productId, m.kind, m.qtyDelta, m.unitCostMicros, m.valueDeltaMinor, m.qtyAfter, m.stockBefore, m.avgBeforeMicros, m.avgAfterMicros, m.refType, m.refId, m.note, m.actorId, m.at);
+}
+async function takeStockForSale(db, args) {
+  const product = await loadStockProduct(db, args.productId);
+  if (!product)
+    return { ok: false, code: "product" };
+  const at = args.at ?? nowIso();
+  if (!Number(product.track_stock)) {
+    const unitCost2 = Math.round(Number(product.cost_minor ?? 0)) * COST_SCALE;
+    return {
+      ok: true,
+      stockTaken: false,
+      unitCostMicros: unitCost2,
+      cogsMinor: microsToMinor(args.qty, unitCost2),
+      statement: null,
+      compensate: null
+    };
+  }
+  const updated = await db.prepare(`UPDATE products SET stock_qty = stock_qty - ?, updated_at = ?
+        WHERE id = ? AND track_stock = 1 AND stock_qty >= ?`).bind(args.qty, at, product.id, args.qty).run();
+  if (!updated.meta.changes) {
+    const fresh2 = await loadStockProduct(db, product.id);
+    return { ok: false, code: "out_of_stock", available: Number(fresh2?.stock_qty ?? 0) };
+  }
+  const fresh = await loadStockProduct(db, product.id);
+  const after = Number(fresh?.stock_qty ?? 0);
+  const before = after + args.qty;
+  const unitCost = Number(fresh?.avg_cost_micros ?? product.avg_cost_micros ?? 0);
+  const cogs = microsToMinor(args.qty, unitCost);
+  const movementId = crypto.randomUUID();
+  const statement = movementInsert(db, {
+    id: movementId,
+    productId: product.id,
+    kind: "sale",
+    qtyDelta: -args.qty,
+    unitCostMicros: unitCost,
+    valueDeltaMinor: -cogs,
+    qtyAfter: after,
+    stockBefore: before,
+    avgBeforeMicros: unitCost,
+    avgAfterMicros: unitCost,
+    refType: args.refType,
+    refId: args.refId,
+    note: null,
+    actorId: args.actorId,
+    at
+  });
+  const compensate = async () => {
+    await db.prepare("UPDATE products SET stock_qty = stock_qty + ?, updated_at = ? WHERE id = ?").bind(args.qty, nowIso(), product.id).run();
+  };
+  return { ok: true, stockTaken: true, unitCostMicros: unitCost, cogsMinor: cogs, statement, compensate };
+}
+async function returnToStock(db, args) {
+  if (args.qty <= 0)
+    return { ok: true, skipped: true };
+  const at = args.at ?? nowIso();
+  for (let attempt = 0;attempt < 4; attempt += 1) {
+    const product = await loadStockProduct(db, args.productId);
+    if (!product)
+      return { ok: false };
+    if (!Number(product.track_stock))
+      return { ok: true, skipped: true };
+    const existing = await db.prepare(`SELECT 1 AS n FROM inventory_movements
+          WHERE kind = ? AND ref_type = ? AND ref_id = ? AND product_id = ?`).bind(args.kind, args.refType, args.refId, product.id).first();
+    if (existing)
+      return { ok: true, skipped: true };
+    const oldQty = Number(product.stock_qty);
+    const oldAvg = Number(product.avg_cost_micros);
+    const newQty = oldQty + args.qty;
+    const newAvg = weightedAverageMicros(oldQty, oldAvg, args.qty, args.unitCostMicros);
+    const value = microsToMinor(args.qty, args.unitCostMicros);
+    const movementId = crypto.randomUUID();
+    try {
+      const results = await db.batch([
+        movementInsert(db, {
+          id: movementId,
+          productId: product.id,
+          kind: args.kind,
+          qtyDelta: args.qty,
+          unitCostMicros: args.unitCostMicros,
+          valueDeltaMinor: value,
+          qtyAfter: newQty,
+          stockBefore: oldQty,
+          avgBeforeMicros: oldAvg,
+          avgAfterMicros: newAvg,
+          refType: args.refType,
+          refId: args.refId,
+          note: args.note ?? null,
+          actorId: args.actorId,
+          at
+        }),
+        db.prepare(`UPDATE products SET stock_qty = ?, avg_cost_micros = ?, updated_at = ?
+              WHERE id = ? AND stock_qty = ? AND avg_cost_micros = ?`).bind(newQty, newAvg, at, product.id, oldQty, oldAvg)
+      ]);
+      if (results[1]?.meta.changes === 1)
+        return { ok: true };
+      await db.prepare("DELETE FROM inventory_movements WHERE id = ?").bind(movementId).run();
+    } catch (error) {
+      if (/unique|duplicate/i.test(String(error)))
+        return { ok: true, skipped: true };
+      console.error("stock return failed", error);
+      return { ok: false };
+    }
+  }
+  return { ok: false };
+}
+async function returnStockForOrderItem(db, item, kind, actorId, note, at) {
+  if (!item.product_id || !Number(item.stock_taken))
+    return { ok: true };
+  return returnToStock(db, {
+    productId: item.product_id,
+    qty: Number(item.qty),
+    unitCostMicros: Number(item.unit_cost_micros ?? 0),
+    kind,
+    refType: "order_item",
+    refId: item.id,
+    actorId,
+    note: note ?? null,
+    at
+  });
+}
+var purchaseView = (row) => ({
+  id: row.id,
+  productId: row.product_id,
+  productName: row.product_name ?? "",
+  supplier: row.supplier,
+  packagePriceMinor: row.package_price_minor,
+  unitsPerPackage: row.units_per_package,
+  packages: row.packages,
+  totalUnits: row.total_units,
+  totalCostMinor: row.total_cost_minor,
+  unitCostMicros: row.unit_cost_micros,
+  purchaseDate: row.purchase_date,
+  expirationDate: row.expiration_date,
+  notes: row.notes,
+  createdBy: row.created_by_name ?? "",
+  createdAt: row.created_at,
+  voidedAt: row.voided_at,
+  voidedBy: row.voided_by,
+  voidReason: row.void_reason
+});
+var PURCHASE_SELECT = `SELECT ip.id, ip.product_id, p.name AS product_name, ip.supplier,
+       ip.package_price_minor, ip.units_per_package, ip.packages, ip.total_units,
+       ip.total_cost_minor, ip.unit_cost_micros, ip.purchase_date, ip.expiration_date,
+       ip.notes, ip.external_ref, ip.created_by, s.full_name AS created_by_name,
+       ip.created_at, ip.voided_at, ip.voided_by, ip.void_reason
+  FROM inventory_purchases ip
+  LEFT JOIN products p ON p.id = ip.product_id
+  LEFT JOIN staff s ON s.id = ip.created_by`;
+async function listPurchases(db, filters = {}) {
+  const where = [];
+  const binds = [];
+  if (!filters.includeVoided)
+    where.push("ip.voided_at IS NULL");
+  if (filters.productId) {
+    where.push("ip.product_id = ?");
+    binds.push(filters.productId);
+  }
+  if (filters.from) {
+    where.push("ip.purchase_date >= ?");
+    binds.push(filters.from);
+  }
+  if (filters.to) {
+    where.push("ip.purchase_date <= ?");
+    binds.push(filters.to);
+  }
+  const limit = Math.min(Math.max(1, filters.limit ?? 500), 2000);
+  const rows = await db.prepare(`${PURCHASE_SELECT}
+       ${where.length ? `WHERE ${where.join(" AND ")}` : ""}
+       ORDER BY ip.purchase_date DESC, ip.created_at DESC
+       LIMIT ${limit}`).bind(...binds).all();
+  return (rows.results ?? []).map(purchaseView);
+}
+async function purchaseById(db, id) {
+  return db.prepare(`${PURCHASE_SELECT} WHERE ip.id = ?`).bind(id).first();
+}
+async function loadInventoryItems(db, range) {
+  const [productsResult, salesResult, purchasesResult] = await Promise.all([
+    db.prepare(`SELECT p.id, p.name, p.sku, p.category_id, c.name AS category, c.kind AS category_kind,
+                p.price_minor, p.cost_minor, p.available, p.track_stock, p.stock_qty,
+                p.avg_cost_micros, p.last_cost_micros, p.low_stock_level
+           FROM products p
+           LEFT JOIN product_categories c ON c.id = p.category_id
+          WHERE p.deleted_at IS NULL
+          ORDER BY p.sort_order, p.name COLLATE NOCASE`).all(),
+    db.prepare(`SELECT oi.product_id,
+                COALESCE(SUM(oi.qty), 0) AS qty,
+                COALESCE(SUM(oi.line_total_minor), 0) AS revenue,
+                COALESCE(SUM(oi.cogs_minor), 0) AS cogs
+           FROM order_items oi
+           JOIN orders o ON o.id = oi.order_id
+           JOIN receipts r
+             ON (r.order_id = o.id OR (r.session_id IS NOT NULL AND r.session_id = o.session_id))
+          WHERE oi.status = 'active' AND o.status = 'settled'
+            AND r.voided_at IS NULL AND r.kind IN ('session','order')
+            AND r.issued_at >= ? AND r.issued_at < ?
+            AND oi.product_id IS NOT NULL
+          GROUP BY oi.product_id`).bind(range.startIso, range.endIso).all(),
+    db.prepare(`SELECT product_id, unit_cost_micros, purchase_date, created_at
+           FROM inventory_purchases
+          WHERE voided_at IS NULL
+          ORDER BY product_id, created_at DESC, purchase_date DESC`).all()
+  ]);
+  const salesByProduct = new Map((salesResult.results ?? []).map((row) => [
+    row.product_id,
+    { qty: Number(row.qty), revenue: Number(row.revenue), cogs: Number(row.cogs) }
+  ]));
+  const costHistory = new Map;
+  for (const row of purchasesResult.results ?? []) {
+    const entry = costHistory.get(row.product_id);
+    if (!entry) {
+      costHistory.set(row.product_id, {
+        latest: Number(row.unit_cost_micros),
+        previous: 0,
+        count: 1,
+        lastDate: row.purchase_date
+      });
+    } else {
+      entry.count += 1;
+      if (entry.count === 2)
+        entry.previous = Number(row.unit_cost_micros);
+    }
+  }
+  return (productsResult.results ?? []).filter((product) => isCafeStockProduct({ name: product.name, category_kind: product.category_kind })).map((product) => {
+    const tracked = Boolean(product.track_stock);
+    const avgCost = Number(product.avg_cost_micros ?? 0);
+    const legacyCost = Math.round(Number(product.cost_minor ?? 0)) * COST_SCALE;
+    const unitCost = tracked ? avgCost : legacyCost;
+    const stockQty = tracked ? Number(product.stock_qty) : 0;
+    const sales = salesByProduct.get(product.id) ?? { qty: 0, revenue: 0, cogs: 0 };
+    const history = costHistory.get(product.id);
+    const latestCost = history ? history.latest : tracked ? Number(product.last_cost_micros ?? 0) : null;
+    const previousCost = history && history.count >= 2 ? history.previous : null;
+    const costShift = latestCost !== null && previousCost !== null && previousCost > 0 ? changeBp(latestCost, previousCost) : null;
+    return {
+      id: product.id,
+      name: product.name,
+      sku: product.sku,
+      categoryId: product.category_id,
+      category: product.category ?? "",
+      categoryKind: product.category_kind ?? "",
+      priceMinor: Number(product.price_minor),
+      available: Boolean(product.available),
+      costMinor: product.cost_minor === null ? null : Number(product.cost_minor),
+      trackStock: tracked,
+      stockQty,
+      avgCostMicros: avgCost,
+      lastCostMicros: Number(product.last_cost_micros ?? 0),
+      unitCostMicros: unitCost,
+      unitCostMinor: microsToMinor(1, unitCost),
+      inventoryValueMinor: tracked ? inventoryValueMinor(stockQty, avgCost) : 0,
+      lowStockLevel: Number(product.low_stock_level ?? 0),
+      profitPerUnitMinor: profitPerUnitMinor(Number(product.price_minor), unitCost),
+      marginBp: marginBp(Number(product.price_minor), unitCost),
+      soldQty: sales.qty,
+      salesRevenueMinor: sales.revenue,
+      cogsMinor: sales.cogs,
+      profitMinor: sales.revenue - sales.cogs,
+      purchasesCount: history?.count ?? 0,
+      lastPurchaseDate: history?.lastDate ?? null,
+      latestCostMicros: latestCost,
+      previousCostMicros: previousCost,
+      costChangeBp: costShift,
+      costIncreased: Boolean(costShift !== null && costShift > 0)
+    };
+  });
+}
+function registerInventory(app) {
+  app.get("/api/finance/inventory", async (c) => {
+    if (!canManage(c.get("staff")))
+      return fail(c, 403, "role", "Only an admin can read inventory.");
+    const settings = await getSettings(c.env.DB);
+    if (!settings)
+      return fail(c, 503, "settings", "Settings are missing.");
+    const fromRaw = c.req.query("from");
+    const toRaw = c.req.query("to");
+    let bounds;
+    if (c.req.query("preset")) {
+      const resolved = resolveFinanceRange(settings, c.req.query("preset"), fromRaw, toRaw);
+      if (!resolved.ok)
+        return fail(c, 400, "range", resolved.message);
+      bounds = { from: resolved.range.from, to: resolved.range.to };
+    } else {
+      const plain = resolveDateBounds(settings, fromRaw, toRaw, 30);
+      if (!plain.ok)
+        return fail(c, 400, "range", plain.message);
+      bounds = { from: plain.from, to: plain.to };
+    }
+    const start = dayStart(settings, bounds.from).toISOString();
+    const end = new Date(dayStart(settings, bounds.to).getTime() + 86400000).toISOString();
+    const [items, purchases, movements] = await Promise.all([
+      loadInventoryItems(c.env.DB, { startIso: start, endIso: end }),
+      listPurchases(c.env.DB, { includeVoided: true, limit: 300 }),
+      c.env.DB.prepare(`SELECT m.id, m.product_id, p.name AS product_name, m.kind, m.qty_delta,
+                m.unit_cost_micros, m.value_delta_minor, m.qty_after, m.stock_qty_before,
+                m.avg_cost_before_micros, m.avg_cost_after_micros, m.ref_type, m.ref_id,
+                m.note, s.full_name AS actor_name, m.created_at
+           FROM inventory_movements m
+           LEFT JOIN products p ON p.id = m.product_id
+           LEFT JOIN staff s ON s.id = m.actor_id
+          WHERE m.created_at >= ? AND m.created_at < ?
+          ORDER BY m.created_at DESC
+          LIMIT 200`).bind(start, end).all()
+    ]);
+    const tracked = items.filter((item) => item.trackStock);
+    return c.json({
+      range: { from: bounds.from, to: bounds.to },
+      today: new Intl.DateTimeFormat("en-CA", {
+        timeZone: settings.timezone,
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit"
+      }).format(new Date),
+      currency: { symbol: settings.currency_symbol, decimals: settings.currency_decimals },
+      items,
+      purchases,
+      movements: (movements.results ?? []).map((row) => ({
+        id: row.id,
+        productId: row.product_id,
+        productName: row.product_name ?? "",
+        kind: row.kind,
+        qtyDelta: Number(row.qty_delta),
+        unitCostMicros: Number(row.unit_cost_micros),
+        valueDeltaMinor: Number(row.value_delta_minor),
+        qtyAfter: Number(row.qty_after),
+        stockBefore: Number(row.stock_qty_before),
+        avgBeforeMicros: Number(row.avg_cost_before_micros),
+        avgAfterMicros: Number(row.avg_cost_after_micros),
+        refType: row.ref_type,
+        refId: row.ref_id,
+        note: row.note,
+        actorName: row.actor_name,
+        createdAt: row.created_at
+      })),
+      summary: {
+        totalItems: items.length,
+        trackedItems: tracked.length,
+        totalStockUnits: tracked.reduce((sum, item) => sum + item.stockQty, 0),
+        inventoryValueMinor: tracked.reduce((sum, item) => sum + item.inventoryValueMinor, 0),
+        lowStock: tracked.filter((item) => item.stockQty > 0 && item.stockQty <= item.lowStockLevel).length,
+        outOfStock: tracked.filter((item) => item.stockQty <= 0).length
+      }
+    });
+  });
+  app.get("/api/finance/inventory/purchases", async (c) => {
+    if (!canManage(c.get("staff")))
+      return fail(c, 403, "role", "Only an admin can read purchases.");
+    const settings = await getSettings(c.env.DB);
+    if (!settings)
+      return fail(c, 503, "settings", "Settings are missing.");
+    const productId = (c.req.query("productId") ?? "").trim() || undefined;
+    const from = (c.req.query("from") ?? "").trim() || undefined;
+    const to = (c.req.query("to") ?? "").trim() || undefined;
+    if (from && !isDate(from) || to && !isDate(to))
+      return fail(c, 400, "date", "Use YYYY-MM-DD dates.");
+    const purchases = await listPurchases(c.env.DB, {
+      productId,
+      from,
+      to,
+      includeVoided: c.req.query("voided") === "1",
+      limit: 1000
+    });
+    const totalCostMinor = purchases.filter((purchase) => !purchase.voidedAt).reduce((sum, purchase) => sum + purchase.totalCostMinor, 0);
+    return c.json({
+      purchases,
+      totals: { count: purchases.filter((purchase) => !purchase.voidedAt).length, totalCostMinor },
+      currency: { symbol: settings.currency_symbol, decimals: settings.currency_decimals }
+    });
+  });
+  app.post("/api/finance/inventory/purchases", async (c) => {
+    const staff = c.get("staff");
+    if (!canManage(staff))
+      return fail(c, 403, "role", "Only an admin can record purchases.");
+    const settings = await getSettings(c.env.DB);
+    if (!settings)
+      return fail(c, 503, "settings", "Settings are missing.");
+    const body = await c.req.json().catch(() => null);
+    if (!body)
+      return fail(c, 400, "body", "Send the purchase details.");
+    const productId = typeof body.productId === "string" ? body.productId : "";
+    const packagePriceMinor = Number(body.packagePriceMinor);
+    const unitsPerPackage = Number(body.unitsPerPackage);
+    const packages = Number(body.packages);
+    const supplier = typeof body.supplier === "string" && body.supplier.trim() ? body.supplier.trim().slice(0, 120) : null;
+    const purchaseDate = typeof body.purchaseDate === "string" ? body.purchaseDate.trim() : "";
+    const expirationDate = typeof body.expirationDate === "string" && body.expirationDate.trim() ? body.expirationDate.trim() : null;
+    const notes = typeof body.notes === "string" && body.notes.trim() ? body.notes.trim().slice(0, 500) : null;
+    const externalRef = typeof body.externalRef === "string" && body.externalRef.trim() ? body.externalRef.trim().slice(0, 64) : null;
+    if (!productId)
+      return fail(c, 400, "product", "Pick the item.");
+    if (!Number.isInteger(packagePriceMinor) || packagePriceMinor < 0 || packagePriceMinor > MAX_PRICE_MINOR)
+      return fail(c, 400, "price", "Enter a valid package price.");
+    if (!Number.isInteger(unitsPerPackage) || unitsPerPackage < 1 || unitsPerPackage > MAX_UNITS_PER_PACKAGE)
+      return fail(c, 400, "units_per_package", "Units per package must be a whole number from 1.");
+    if (!Number.isInteger(packages) || packages < 1 || packages > MAX_PACKAGES)
+      return fail(c, 400, "packages", "Packages must be a whole number from 1.");
+    if (unitsPerPackage * packages > MAX_TOTAL_UNITS)
+      return fail(c, 400, "packages", "The total units are too large.");
+    if (!isDate(purchaseDate))
+      return fail(c, 400, "date", "Use YYYY-MM-DD for the purchase date.");
+    if (expirationDate && !isDate(expirationDate))
+      return fail(c, 400, "date", "Use YYYY-MM-DD for the expiration date.");
+    if (expirationDate && expirationDate < purchaseDate)
+      return fail(c, 400, "date", "The expiration date cannot be before the purchase date.");
+    if (externalRef) {
+      const existingRef = await c.env.DB.prepare("SELECT id FROM inventory_purchases WHERE external_ref = ?").bind(externalRef).first();
+      if (existingRef) {
+        const existing = await purchaseById(c.env.DB, existingRef.id);
+        return c.json({ purchase: existing ? purchaseView(existing) : null, duplicate: true }, 200);
+      }
+    }
+    const product = await loadStockProduct(c.env.DB, productId);
+    if (!product || product.deleted_at)
+      return fail(c, 404, "product", "Menu item not found.");
+    if (!isCafeStockProduct(product))
+      return fail(c, 400, "cafe_item", "Pick a café item, not a device or service.");
+    const unitCost = unitCostMicros(packagePriceMinor, unitsPerPackage);
+    const totalUnits = unitsPerPackage * packages;
+    const totalCostMinor = packagePriceMinor * packages;
+    const purchaseId = crypto.randomUUID();
+    const now = nowIso();
+    for (let attempt = 0;attempt < 5; attempt += 1) {
+      const current = await loadStockProduct(c.env.DB, productId);
+      if (!current)
+        return fail(c, 404, "product", "Menu item not found.");
+      const oldQty = Number(current.track_stock) ? Number(current.stock_qty) : 0;
+      const oldAvg = Number(current.track_stock) ? Number(current.avg_cost_micros) : 0;
+      const newQty = oldQty + totalUnits;
+      const newAvg = weightedAverageMicros(oldQty, oldAvg, totalUnits, unitCost);
+      const movementId = crypto.randomUUID();
+      let results;
+      try {
+        results = await c.env.DB.batch([
+          c.env.DB.prepare(`UPDATE products
+                SET track_stock = 1, stock_qty = ?, avg_cost_micros = ?, last_cost_micros = ?,
+                    updated_at = ?
+              WHERE id = ? AND track_stock = ? AND stock_qty = ? AND avg_cost_micros = ?`).bind(newQty, newAvg, unitCost, now, productId, current.track_stock, current.stock_qty, current.avg_cost_micros),
+          c.env.DB.prepare(`INSERT INTO inventory_purchases
+               (id, product_id, supplier, package_price_minor, units_per_package, packages,
+                total_units, total_cost_minor, unit_cost_micros, purchase_date, expiration_date,
+                notes, external_ref, created_by, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).bind(purchaseId, productId, supplier, packagePriceMinor, unitsPerPackage, packages, totalUnits, totalCostMinor, unitCost, purchaseDate, expirationDate, notes, externalRef, staff.id, now),
+          movementInsert(c.env.DB, {
+            id: movementId,
+            productId,
+            kind: "purchase",
+            qtyDelta: totalUnits,
+            unitCostMicros: unitCost,
+            valueDeltaMinor: totalCostMinor,
+            qtyAfter: newQty,
+            stockBefore: oldQty,
+            avgBeforeMicros: oldAvg,
+            avgAfterMicros: newAvg,
+            refType: "purchase",
+            refId: purchaseId,
+            note: supplier ? `مورد: ${supplier}` : null,
+            actorId: staff.id,
+            at: now
+          })
+        ]);
+      } catch (error) {
+        if (/unique|duplicate/i.test(String(error))) {
+          if (externalRef) {
+            const existingRef = await c.env.DB.prepare("SELECT id FROM inventory_purchases WHERE external_ref = ?").bind(externalRef).first();
+            if (existingRef) {
+              const existing = await purchaseById(c.env.DB, existingRef.id);
+              return c.json({ purchase: existing ? purchaseView(existing) : null, duplicate: true }, 200);
+            }
+          }
+          console.error("purchase insert failed", error);
+          return fail(c, 409, "purchase", "Could not save the purchase. Please retry.");
+        }
+        console.error("purchase failed", error);
+        return fail(c, 409, "purchase", "Could not save the purchase. Please retry.");
+      }
+      if (results[0]?.meta.changes === 1) {
+        const saved = await purchaseById(c.env.DB, purchaseId);
+        await audit(c, "inventory.purchase", "inventory_purchases", purchaseId, null, {
+          productId,
+          productName: product.name,
+          supplier,
+          packagePriceMinor,
+          unitsPerPackage,
+          packages,
+          totalUnits,
+          totalCostMinor,
+          unitCostMicros: unitCost,
+          purchaseDate,
+          expirationDate,
+          stockBefore: oldQty,
+          stockAfter: newQty,
+          weightedCostBeforeMicros: oldAvg,
+          weightedCostAfterMicros: newAvg
+        });
+        return c.json({
+          purchase: saved ? purchaseView(saved) : null,
+          product: {
+            id: productId,
+            stockQty: newQty,
+            avgCostMicros: newAvg,
+            lastCostMicros: unitCost,
+            trackStock: true
+          }
+        }, 201);
+      }
+      await c.env.DB.batch([
+        c.env.DB.prepare("DELETE FROM inventory_movements WHERE id = ?").bind(movementId),
+        c.env.DB.prepare("DELETE FROM inventory_purchases WHERE id = ?").bind(purchaseId)
+      ]);
+    }
+    return fail(c, 409, "purchase", "Stock changed while saving. Please retry.");
+  });
+  app.delete("/api/finance/inventory/purchases/:id", async (c) => {
+    const staff = c.get("staff");
+    if (staff.role !== "superadmin")
+      return fail(c, 403, "role", "Only the owner can void a purchase.");
+    const id = c.req.param("id");
+    const body = await c.req.json().catch(() => null);
+    const reason = typeof body?.reason === "string" && body.reason.trim() ? body.reason.trim().slice(0, 200) : null;
+    const purchase = await purchaseById(c.env.DB, id);
+    if (!purchase)
+      return fail(c, 404, "purchase", "Purchase not found.");
+    if (purchase.voided_at)
+      return fail(c, 409, "purchase_void", "This purchase is already void.");
+    const product = await loadStockProduct(c.env.DB, purchase.product_id);
+    if (!product)
+      return fail(c, 404, "product", "Menu item not found.");
+    if (!Number(product.track_stock) || Number(product.stock_qty) < purchase.total_units)
+      return fail(c, 409, "purchase_used", "Some units of this purchase were already sold or adjusted. Use a stock adjustment instead.");
+    const now = nowIso();
+    for (let attempt = 0;attempt < 5; attempt += 1) {
+      const current = await loadStockProduct(c.env.DB, purchase.product_id);
+      if (!current)
+        return fail(c, 404, "product", "Menu item not found.");
+      const oldQty = Number(current.stock_qty);
+      const oldAvg = Number(current.avg_cost_micros);
+      if (oldQty < purchase.total_units)
+        return fail(c, 409, "purchase_used", "Some units of this purchase were already sold or adjusted. Use a stock adjustment instead.");
+      const newQty = oldQty - purchase.total_units;
+      const newAvg = newQty > 0 ? removedAverageMicros(oldQty, oldAvg, purchase.total_units, purchase.unit_cost_micros) : 0;
+      const movementId = crypto.randomUUID();
+      const results = await c.env.DB.batch([
+        c.env.DB.prepare(`UPDATE products SET stock_qty = ?, avg_cost_micros = ?, updated_at = ?
+            WHERE id = ? AND stock_qty = ? AND avg_cost_micros = ?`).bind(newQty, newAvg, now, current.id, oldQty, oldAvg),
+        c.env.DB.prepare(`UPDATE inventory_purchases SET voided_at = ?, voided_by = ?, void_reason = ?
+            WHERE id = ? AND voided_at IS NULL`).bind(now, staff.id, reason, id),
+        movementInsert(c.env.DB, {
+          id: movementId,
+          productId: current.id,
+          kind: "purchase_void",
+          qtyDelta: -purchase.total_units,
+          unitCostMicros: purchase.unit_cost_micros,
+          valueDeltaMinor: -purchase.total_cost_minor,
+          qtyAfter: newQty,
+          stockBefore: oldQty,
+          avgBeforeMicros: oldAvg,
+          avgAfterMicros: newAvg,
+          refType: "purchase",
+          refId: id,
+          note: reason,
+          actorId: staff.id,
+          at: now
+        })
+      ]);
+      if (results[0]?.meta.changes === 1) {
+        await audit(c, "inventory.purchase_void", "inventory_purchases", id, { purchase: purchaseView(purchase), stockQty: oldQty, avgCostMicros: oldAvg }, {
+          voidReason: reason,
+          stockQty: newQty,
+          avgCostMicros: newAvg,
+          productName: product.name
+        });
+        return c.json({ voided: true, product: { id: current.id, stockQty: newQty, avgCostMicros: newAvg } });
+      }
+      await c.env.DB.batch([
+        c.env.DB.prepare("DELETE FROM inventory_movements WHERE id = ?").bind(movementId),
+        c.env.DB.prepare("UPDATE inventory_purchases SET voided_at = NULL, voided_by = NULL, void_reason = NULL WHERE id = ?").bind(id)
+      ]);
+    }
+    return fail(c, 409, "purchase", "Stock changed while voiding. Please retry.");
+  });
+  app.post("/api/finance/inventory/adjust", async (c) => {
+    const staff = c.get("staff");
+    if (!canManage(staff))
+      return fail(c, 403, "role", "Only an admin can adjust stock.");
+    const body = await c.req.json().catch(() => null);
+    const productId = typeof body?.productId === "string" ? body.productId : "";
+    const deltaQty = Number(body?.deltaQty);
+    const reason = typeof body?.reason === "string" ? body.reason.trim() : "";
+    const note = typeof body?.note === "string" && body.note.trim() ? body.note.trim().slice(0, 300) : null;
+    if (!productId)
+      return fail(c, 400, "product", "Pick the item.");
+    if (!Number.isInteger(deltaQty) || deltaQty === 0 || Math.abs(deltaQty) > 1e6)
+      return fail(c, 400, "qty", "Enter a non-zero whole quantity.");
+    if (reason.length < 2 || reason.length > 120)
+      return fail(c, 400, "reason", "Enter why the stock is adjusted.");
+    let costInputMicros = null;
+    if (body?.unitCostMinor !== undefined && body?.unitCostMinor !== null && body?.unitCostMinor !== "") {
+      const costMinor = Number(body.unitCostMinor);
+      if (!Number.isInteger(costMinor) || costMinor < 0 || costMinor > MAX_PRICE_MINOR)
+        return fail(c, 400, "cost", "Enter a valid unit cost.");
+      costInputMicros = costMinor * COST_SCALE;
+    }
+    const product = await loadStockProduct(c.env.DB, productId);
+    if (!product || product.deleted_at)
+      return fail(c, 404, "product", "Menu item not found.");
+    if (!isCafeStockProduct(product))
+      return fail(c, 400, "cafe_item", "Pick a café item, not a device or service.");
+    const now = nowIso();
+    const tracked = Boolean(product.track_stock);
+    if (deltaQty < 0) {
+      const take = -deltaQty;
+      if (!tracked || Number(product.stock_qty) < take)
+        return fail(c, 409, "insufficient_stock", "The stock is smaller than the quantity to remove.");
+    }
+    for (let attempt = 0;attempt < 5; attempt += 1) {
+      const current = await loadStockProduct(c.env.DB, productId);
+      if (!current)
+        return fail(c, 404, "product", "Menu item not found.");
+      const oldQty = Number(current.track_stock) ? Number(current.stock_qty) : 0;
+      const oldAvg = Number(current.track_stock) ? Number(current.avg_cost_micros) : 0;
+      if (deltaQty < 0 && oldQty < -deltaQty)
+        return fail(c, 409, "insufficient_stock", "The stock is smaller than the quantity to remove.");
+      let newQty;
+      let newAvg;
+      let unitCost;
+      let valueDelta;
+      if (deltaQty > 0) {
+        const fallback = oldAvg > 0 ? oldAvg : Number(current.last_cost_micros ?? 0);
+        const legacy = Math.round(Number(current.cost_minor ?? 0)) * COST_SCALE;
+        unitCost = costInputMicros ?? (fallback > 0 ? fallback : legacy);
+        newQty = oldQty + deltaQty;
+        newAvg = weightedAverageMicros(oldQty, oldAvg, deltaQty, unitCost);
+        valueDelta = microsToMinor(deltaQty, unitCost);
+      } else {
+        const take = -deltaQty;
+        unitCost = oldAvg;
+        newQty = oldQty - take;
+        newAvg = newQty > 0 ? oldAvg : 0;
+        valueDelta = -microsToMinor(take, oldAvg);
+      }
+      const movementId = crypto.randomUUID();
+      const results = await c.env.DB.batch([
+        c.env.DB.prepare(`UPDATE products
+              SET track_stock = 1, stock_qty = ?, avg_cost_micros = ?,
+                  last_cost_micros = CASE WHEN ? > 0 THEN ? ELSE last_cost_micros END,
+                  updated_at = ?
+            WHERE id = ? AND track_stock = ? AND stock_qty = ? AND avg_cost_micros = ?`).bind(newQty, newAvg, deltaQty > 0 && costInputMicros !== null ? 1 : 0, unitCost, now, productId, current.track_stock, current.stock_qty, current.avg_cost_micros),
+        movementInsert(c.env.DB, {
+          id: movementId,
+          productId,
+          kind: "adjustment",
+          qtyDelta: deltaQty,
+          unitCostMicros: unitCost,
+          valueDeltaMinor: valueDelta,
+          qtyAfter: newQty,
+          stockBefore: oldQty,
+          avgBeforeMicros: oldAvg,
+          avgAfterMicros: newAvg,
+          refType: "adjustment",
+          refId: movementId,
+          note: note ? `${reason} — ${note}` : reason,
+          actorId: staff.id,
+          at: now
+        })
+      ]);
+      if (results[0]?.meta.changes === 1) {
+        await audit(c, "inventory.adjust", "products", productId, { stockQty: current.track_stock ? current.stock_qty : 0, avgCostMicros: oldAvg }, {
+          productName: product.name,
+          deltaQty,
+          reason,
+          note,
+          stockQty: newQty,
+          avgCostMicros: newAvg,
+          unitCostMicros: unitCost,
+          valueDeltaMinor: valueDelta
+        });
+        return c.json({
+          product: { id: productId, stockQty: newQty, avgCostMicros: newAvg, trackStock: true }
+        });
+      }
+      await c.env.DB.prepare("DELETE FROM inventory_movements WHERE id = ?").bind(movementId).run();
+    }
+    return fail(c, 409, "adjust", "Stock changed while adjusting. Please retry.");
+  });
+  app.patch("/api/finance/products/:id/inventory", async (c) => {
+    const staff = c.get("staff");
+    if (!canManage(staff))
+      return fail(c, 403, "role", "Only an admin can change product costs.");
+    const id = c.req.param("id");
+    const product = await loadStockProduct(c.env.DB, id);
+    if (!product || product.deleted_at)
+      return fail(c, 404, "product", "Menu item not found.");
+    const body = await c.req.json().catch(() => null);
+    if (!body)
+      return fail(c, 400, "body", "Send the changes.");
+    const next = {
+      priceMinor: product.price_minor,
+      trackStock: Boolean(product.track_stock),
+      lowStockLevel: Number(product.low_stock_level ?? 0)
+    };
+    if (body.priceMinor !== undefined) {
+      const price = Number(body.priceMinor);
+      if (!Number.isInteger(price) || price < 0 || price > MAX_PRICE_MINOR)
+        return fail(c, 400, "price", "Enter a valid selling price.");
+      next.priceMinor = price;
+    }
+    if (body.lowStockLevel !== undefined) {
+      const level = Number(body.lowStockLevel);
+      if (!Number.isInteger(level) || level < 0 || level > 1e5)
+        return fail(c, 400, "low_stock", "Enter a valid low-stock level.");
+      next.lowStockLevel = level;
+    }
+    if (body.trackStock !== undefined)
+      next.trackStock = Boolean(body.trackStock);
+    const now = nowIso();
+    await c.env.DB.prepare(`UPDATE products
+          SET price_minor = ?, track_stock = ?, low_stock_level = ?, updated_at = ?
+        WHERE id = ?`).bind(next.priceMinor, next.trackStock ? 1 : 0, next.lowStockLevel, now, id).run();
+    await audit(c, "product.inventory_update", "products", id, {
+      name: product.name,
+      priceMinor: product.price_minor,
+      trackStock: Boolean(product.track_stock),
+      lowStockLevel: Number(product.low_stock_level ?? 0)
+    }, { name: product.name, ...next });
+    const updated = await loadStockProduct(c.env.DB, id);
+    return c.json({
+      product: updated ? {
+        id: updated.id,
+        name: updated.name,
+        priceMinor: updated.price_minor,
+        trackStock: Boolean(updated.track_stock),
+        stockQty: Number(updated.track_stock) ? Number(updated.stock_qty) : 0,
+        avgCostMicros: Number(updated.avg_cost_micros),
+        lowStockLevel: Number(updated.low_stock_level ?? 0)
+      } : null
+    });
+  });
+  app.get("/api/finance/inventory/:productId/history", async (c) => {
+    if (!canManage(c.get("staff")))
+      return fail(c, 403, "role", "Only an admin can read inventory history.");
+    const productId = c.req.param("productId");
+    const product = await loadStockProduct(c.env.DB, productId);
+    if (!product)
+      return fail(c, 404, "product", "Menu item not found.");
+    const [purchases, movements] = await Promise.all([
+      listPurchases(c.env.DB, { productId, includeVoided: true, limit: 300 }),
+      c.env.DB.prepare(`SELECT m.id, m.kind, m.qty_delta, m.unit_cost_micros, m.value_delta_minor, m.qty_after,
+                m.avg_cost_before_micros, m.avg_cost_after_micros, m.note, m.created_at,
+                s.full_name AS actor_name
+           FROM inventory_movements m
+           LEFT JOIN staff s ON s.id = m.actor_id
+          WHERE m.product_id = ?
+          ORDER BY m.created_at DESC
+          LIMIT 200`).bind(productId).all()
+    ]);
+    return c.json({
+      product: {
+        id: product.id,
+        name: product.name,
+        priceMinor: product.price_minor,
+        trackStock: Boolean(product.track_stock),
+        stockQty: Number(product.stock_qty),
+        avgCostMicros: Number(product.avg_cost_micros)
+      },
+      purchases,
+      movements: (movements.results ?? []).map((row) => ({
+        id: row.id,
+        kind: row.kind,
+        qtyDelta: Number(row.qty_delta),
+        unitCostMicros: Number(row.unit_cost_micros),
+        valueDeltaMinor: Number(row.value_delta_minor),
+        qtyAfter: Number(row.qty_after),
+        avgBeforeMicros: Number(row.avg_cost_before_micros),
+        avgAfterMicros: Number(row.avg_cost_after_micros),
+        note: row.note,
+        actorName: row.actor_name,
+        createdAt: row.created_at
+      }))
+    });
+  });
+}
+
 // src/worker/sessions.ts
 async function recompute(db, sessionId, orderId) {
   const totals = await db.prepare(`SELECT COALESCE(SUM(line_total_minor), 0) AS items
@@ -5712,18 +6814,51 @@ function registerStage2(app) {
     }
     const id = crypto.randomUUID();
     const now = nowIso();
-    await c.env.DB.prepare(`INSERT INTO order_items
-         (id, order_id, seq, product_id, name_snapshot, category_snapshot, qty,
-          unit_price_minor, line_discount_minor, line_total_minor, note,
-          status, added_by, created_at, updated_at)
-       SELECT ?, ?, COALESCE(MAX(seq), 0) + 1, ?, ?, ?, ?, ?, 0, ?, ?, 'active', ?, ?, ?
-         FROM order_items WHERE order_id = ?`).bind(id, orderId, productId, name, category, qty, price, price * qty, note, staff.id, now, now, orderId).run();
+    let stock = null;
+    if (productId) {
+      stock = await takeStockForSale(c.env.DB, {
+        productId,
+        qty,
+        refType: "order_item",
+        refId: id,
+        actorId: staff.id,
+        at: now
+      });
+      if (!stock.ok) {
+        if (stock.code === "out_of_stock")
+          return fail(c, 409, "out_of_stock", `Not enough stock for ${name}. Available: ${stock.available ?? 0}.`);
+        return fail(c, 404, "product", "That menu item is not available.");
+      }
+    }
+    const taken = stock && stock.ok ? stock : null;
+    const lines = [
+      c.env.DB.prepare(`INSERT INTO order_items
+           (id, order_id, seq, product_id, name_snapshot, category_snapshot, qty,
+            unit_price_minor, line_discount_minor, line_total_minor, note,
+            status, added_by, created_at, updated_at,
+            unit_cost_micros, cogs_minor, stock_taken)
+         SELECT ?, ?, COALESCE(MAX(seq), 0) + 1, ?, ?, ?, ?, ?, 0, ?, ?, 'active', ?, ?, ?,
+                ?, ?, ?
+           FROM order_items WHERE order_id = ?`).bind(id, orderId, productId, name, category, qty, price, price * qty, note, staff.id, now, now, taken?.unitCostMicros ?? 0, taken?.cogsMinor ?? 0, taken?.stockTaken ? 1 : 0, orderId)
+    ];
+    if (taken?.statement)
+      lines.push(taken.statement);
+    try {
+      await c.env.DB.batch(lines);
+    } catch (error) {
+      if (taken?.compensate)
+        await taken.compensate();
+      console.error("session item add failed", error);
+      return fail(c, 409, "item", "Could not add the item. Please retry.");
+    }
     const itemsMinor = await recompute(c.env.DB, sessionId, orderId);
     await audit(c, "item.add", "order_items", id, null, {
       sessionId,
       name,
       qty,
-      unitPriceMinor: price
+      unitPriceMinor: price,
+      unitCostMicros: taken?.unitCostMicros ?? 0,
+      cogsMinor: taken?.cogsMinor ?? 0
     });
     const row = await c.env.DB.prepare(`SELECT id, seq, name_snapshot, category_snapshot, qty, unit_price_minor,
               line_total_minor, status, void_reason, created_at
@@ -5736,7 +6871,8 @@ function registerStage2(app) {
       return fail(c, 403, "role", "Only an admin can void an item.");
     const id = c.req.param("id");
     const item = await c.env.DB.prepare(`SELECT oi.id, oi.status, oi.name_snapshot, oi.line_total_minor,
-              oi.order_id, o.session_id,
+              oi.order_id, o.session_id, oi.product_id, oi.qty,
+              oi.unit_cost_micros, oi.stock_taken,
               o.status AS order_status, ps.status AS session_status
          FROM order_items oi
          JOIN orders o ON o.id = oi.order_id
@@ -5756,6 +6892,7 @@ function registerStage2(app) {
     const now = nowIso();
     await c.env.DB.prepare(`UPDATE order_items SET status = 'void', voided_by = ?, voided_at = ?,
          void_reason = ?, approval_by = ?, updated_at = ? WHERE id = ?`).bind(staff.id, now, reason, approval.approvedBy, now, id).run();
+    await returnStockForOrderItem(c.env.DB, item, "void", staff.id, reason, now);
     const itemsMinor = await recompute(c.env.DB, item.session_id, item.order_id);
     await audit(c, "item.void", "order_items", id, { status: "active" }, {
       status: "void",
@@ -5895,6 +7032,9 @@ function registerStage2(app) {
     const refundMinor = Math.max(0, Number(session.net_paid) || 0);
     const method = isPaymentMethod(body?.method) ? body.method : isPaymentMethod(session.last_method) ? session.last_method : "cash";
     const now = nowIso();
+    const activeLines = await c.env.DB.prepare(`SELECT oi.id, oi.product_id, oi.qty, oi.unit_cost_micros, oi.stock_taken
+         FROM order_items oi JOIN orders o ON o.id = oi.order_id
+        WHERE o.session_id = ? AND oi.status = 'active'`).bind(id).all();
     try {
       const statements = [
         c.env.DB.prepare(`UPDATE play_sessions
@@ -5932,6 +7072,8 @@ function registerStage2(app) {
       console.error("session cancel failed", error);
       return fail(c, 409, "cancel", "Could not cancel the session. Please retry.");
     }
+    for (const line of activeLines.results ?? [])
+      await returnStockForOrderItem(c.env.DB, line, "cancel", staff.id, reason || "Session cancelled", now);
     await audit(c, "session.cancel", "play_sessions", id, { status: "open" }, { status: "void", reason: reason || null, refundMinor, method });
     return c.json({ cancelled: true, refundMinor });
   });
@@ -6612,6 +7754,13 @@ function registerReceiptDelete(app) {
       couponCounts.set(row.coupon_id, (couponCounts.get(row.coupon_id) ?? 0) + 1);
     }
     const coupons = [...couponCounts].map(([couponId, redeemed]) => ({ id: couponId, redeemed }));
+    const inventory = orderItems.filter((item) => item.status === "active" && Number(item.stock_taken) === 1 && typeof item.product_id === "string" && Number(item.qty) > 0).map((item) => ({
+      productId: String(item.product_id),
+      qty: Number(item.qty),
+      unitCostMicros: Number(item.unit_cost_micros ?? 0),
+      orderItemId: String(item.id),
+      refId: `${String(receipt.id)}:${String(item.id)}`
+    }));
     const snapshot = {
       reason,
       receipts,
@@ -6626,7 +7775,8 @@ function registerReceiptDelete(app) {
       bookingDevices,
       queueEntries,
       coupons,
-      cards
+      cards,
+      inventory
     };
     const now = nowIso();
     const statements = [];
@@ -6661,6 +7811,18 @@ function registerReceiptDelete(app) {
       console.error("receipt delete failed", error);
       return fail(c, 409, "receipt_delete", "Could not delete the receipt. Please retry.");
     }
+    for (const entry of inventory)
+      await returnToStock(c.env.DB, {
+        productId: entry.productId,
+        qty: entry.qty,
+        unitCostMicros: entry.unitCostMicros,
+        kind: "delete_receipt",
+        refType: "receipt_item",
+        refId: entry.refId,
+        actorId: c.get("staff").id,
+        note: reason ?? "Receipt deleted",
+        at: now
+      });
     await audit(c, "receipt.delete", "receipts", id, snapshot, {
       removed: true,
       number: receipt.number,
@@ -6668,6 +7830,34 @@ function registerReceiptDelete(app) {
     });
     return c.json({ removed: true, number: receipt.number });
   });
+}
+async function receiptUndoRestock(db, snapshot, actorId) {
+  for (const entry of snapshot.inventory ?? []) {
+    const product = await loadStockProduct(db, entry.productId);
+    if (!product || !Number(product.track_stock))
+      continue;
+    const existing = await db.prepare(`SELECT 1 AS n FROM inventory_movements
+          WHERE kind = 'restore' AND ref_type = 'receipt_item' AND ref_id = ? AND product_id = ?`).bind(entry.refId, entry.productId).first();
+    if (existing)
+      continue;
+    const at = nowIso();
+    const updated = await db.prepare(`UPDATE products SET stock_qty = stock_qty - ?, updated_at = ?
+          WHERE id = ? AND track_stock = 1 AND stock_qty >= ?`).bind(entry.qty, at, entry.productId, entry.qty).run();
+    if (!updated.meta.changes)
+      continue;
+    const fresh = await loadStockProduct(db, entry.productId);
+    const after = Number(fresh?.stock_qty ?? 0);
+    const unitCost = Number(fresh?.avg_cost_micros ?? entry.unitCostMicros);
+    try {
+      await db.prepare(`INSERT INTO inventory_movements
+             (id, product_id, kind, qty_delta, unit_cost_micros, value_delta_minor, qty_after,
+              stock_qty_before, avg_cost_before_micros, avg_cost_after_micros, ref_type, ref_id,
+              note, actor_id, created_at)
+           VALUES (?, ?, 'restore', ?, ?, ?, ?, ?, ?, ?, 'receipt_item', ?, ?, ?, ?)`).bind(crypto.randomUUID(), entry.productId, -entry.qty, unitCost, -microsToMinor(entry.qty, unitCost), after, after + entry.qty, unitCost, unitCost, entry.refId, "Undo receipt delete", actorId, at).run();
+    } catch (error) {
+      console.error("receipt undo restock movement failed", error);
+    }
+  }
 }
 
 // src/worker/queue.ts
@@ -7163,7 +8353,7 @@ function registerStaffAdmin(app) {
 }
 
 // src/worker/menu.ts
-var MAX_PRICE_MINOR = 1e8;
+var MAX_PRICE_MINOR2 = 1e8;
 var productView = (row) => ({
   id: row.id,
   name: row.name,
@@ -7241,7 +8431,7 @@ function registerMenu(app) {
     const available = body.available === undefined ? 1 : body.available ? 1 : 0;
     if (name.length < 1 || name.length > 80)
       return fail(c, 400, "name", "Enter the item name.");
-    if (!Number.isInteger(priceMinor) || priceMinor < 0 || priceMinor > MAX_PRICE_MINOR)
+    if (!Number.isInteger(priceMinor) || priceMinor < 0 || priceMinor > MAX_PRICE_MINOR2)
       return fail(c, 400, "price", "Enter a valid price.");
     const category = await c.env.DB.prepare("SELECT id FROM product_categories WHERE id = ?").bind(categoryId).first();
     if (!category)
@@ -7277,7 +8467,7 @@ function registerMenu(app) {
     const available = body.available === undefined ? before.available : body.available ? 1 : 0;
     if (name.length < 1 || name.length > 80)
       return fail(c, 400, "name", "Enter the item name.");
-    if (!Number.isInteger(priceMinor) || priceMinor < 0 || priceMinor > MAX_PRICE_MINOR)
+    if (!Number.isInteger(priceMinor) || priceMinor < 0 || priceMinor > MAX_PRICE_MINOR2)
       return fail(c, 400, "price", "Enter a valid price.");
     if (categoryId !== before.category_id) {
       const category = await c.env.DB.prepare("SELECT id FROM product_categories WHERE id = ?").bind(categoryId).first();
@@ -7312,7 +8502,7 @@ function registerMenu(app) {
 
 // src/worker/orders.ts
 var KINDS = ["counter", "takeaway"];
-var MAX_PRICE_MINOR2 = 1e8;
+var MAX_PRICE_MINOR3 = 1e8;
 async function loadOrder(db, id) {
   return db.prepare(`SELECT o.id, o.kind, o.status, o.table_id,
               ${isoStampSql("o.created_at")} AS created_at, o.settled_at,
@@ -7536,24 +8726,57 @@ function registerOrders(app) {
       price = Number(body?.unitPriceMinor);
       if (name.length < 1 || name.length > 80)
         return fail(c, 400, "name", "Enter the item name.");
-      if (!Number.isInteger(price) || price < 0 || price > MAX_PRICE_MINOR2)
+      if (!Number.isInteger(price) || price < 0 || price > MAX_PRICE_MINOR3)
         return fail(c, 400, "price", "Enter a valid price.");
       category = "Custom";
     }
     const id = crypto.randomUUID();
     const now = nowIso();
-    await c.env.DB.prepare(`INSERT INTO order_items
-         (id, order_id, seq, product_id, name_snapshot, category_snapshot, qty,
-          unit_price_minor, line_discount_minor, line_total_minor, note,
-          status, added_by, created_at, updated_at)
-       SELECT ?, ?, COALESCE(MAX(seq), 0) + 1, ?, ?, ?, ?, ?, 0, ?, ?, 'active', ?, ?, ?
-         FROM order_items WHERE order_id = ?`).bind(id, order2.id, productId, name, category, qty, price, price * qty, note, staff.id, now, now, order2.id).run();
+    let stock = null;
+    if (productId) {
+      stock = await takeStockForSale(c.env.DB, {
+        productId,
+        qty,
+        refType: "order_item",
+        refId: id,
+        actorId: staff.id,
+        at: now
+      });
+      if (!stock.ok) {
+        if (stock.code === "out_of_stock")
+          return fail(c, 409, "out_of_stock", `Not enough stock for ${name}. Available: ${stock.available ?? 0}.`);
+        return fail(c, 404, "product", "That menu item is not available.");
+      }
+    }
+    const taken2 = stock && stock.ok ? stock : null;
+    const lines = [
+      c.env.DB.prepare(`INSERT INTO order_items
+           (id, order_id, seq, product_id, name_snapshot, category_snapshot, qty,
+            unit_price_minor, line_discount_minor, line_total_minor, note,
+            status, added_by, created_at, updated_at,
+            unit_cost_micros, cogs_minor, stock_taken)
+         SELECT ?, ?, COALESCE(MAX(seq), 0) + 1, ?, ?, ?, ?, ?, 0, ?, ?, 'active', ?, ?, ?,
+                ?, ?, ?
+           FROM order_items WHERE order_id = ?`).bind(id, order2.id, productId, name, category, qty, price, price * qty, note, staff.id, now, now, taken2?.unitCostMicros ?? 0, taken2?.cogsMinor ?? 0, taken2?.stockTaken ? 1 : 0, order2.id)
+    ];
+    if (taken2?.statement)
+      lines.push(taken2.statement);
+    try {
+      await c.env.DB.batch(lines);
+    } catch (error) {
+      if (taken2?.compensate)
+        await taken2.compensate();
+      console.error("order item add failed", error);
+      return fail(c, 409, "item", "Could not add the item. Please retry.");
+    }
     await refreshOrderCoupon(c.env.DB, order2.id, localDate(settings));
     await audit(c, "order.item_add", "order_items", id, null, {
       orderId: order2.id,
       name,
       qty,
-      unitPriceMinor: price
+      unitPriceMinor: price,
+      unitCostMicros: taken2?.unitCostMicros ?? 0,
+      cogsMinor: taken2?.cogsMinor ?? 0
     });
     return c.json({ board: await board(c.env.DB, staff, settings) }, 201);
   });
@@ -7569,7 +8792,8 @@ function registerOrders(app) {
     if (order2.status !== "open")
       return fail(c, 409, "order_closed", "This order is closed.");
     const itemId = c.req.param("itemId");
-    const item = await c.env.DB.prepare(`SELECT id, status, name_snapshot, line_total_minor
+    const item = await c.env.DB.prepare(`SELECT id, status, name_snapshot, line_total_minor, product_id, qty,
+              unit_cost_micros, stock_taken
          FROM order_items WHERE id = ? AND order_id = ?`).bind(itemId, order2.id).first();
     if (!item)
       return fail(c, 404, "item", "Item not found.");
@@ -7583,6 +8807,7 @@ function registerOrders(app) {
     const now = nowIso();
     await c.env.DB.prepare(`UPDATE order_items SET status = 'void', voided_by = ?, voided_at = ?, void_reason = ?,
          approval_by = ?, updated_at = ? WHERE id = ?`).bind(c.get("staff").id, now, reason, approval.approvedBy, now, itemId).run();
+    await returnStockForOrderItem(c.env.DB, item, "void", c.get("staff").id, reason, now);
     await refreshOrderCoupon(c.env.DB, order2.id, localDate(settings));
     await audit(c, "order.item_void", "order_items", itemId, { status: "active" }, {
       status: "void",
@@ -7835,6 +9060,8 @@ function registerOrders(app) {
     const applied = await activeCoupon(c.env.DB, order2.id);
     if (applied)
       await releaseRedemption(c.env.DB, applied.redemption_id, applied.id);
+    const activeLines = await c.env.DB.prepare(`SELECT id, product_id, qty, unit_cost_micros, stock_taken
+         FROM order_items WHERE order_id = ? AND status = 'active'`).bind(order2.id).all();
     const now = nowIso();
     await c.env.DB.batch([
       c.env.DB.prepare(`UPDATE orders SET status = 'void', voided_at = ?, void_reason = ?,
@@ -7843,6 +9070,8 @@ function registerOrders(app) {
            void_reason = COALESCE(void_reason, ?), approval_by = ?, updated_at = ?
          WHERE order_id = ? AND status = 'active'`).bind(now, c.get("staff").id, reason ?? "order void", approval.approvedBy, now, order2.id)
     ]);
+    for (const line of activeLines.results ?? [])
+      await returnStockForOrderItem(c.env.DB, line, "cancel", c.get("staff").id, reason, now);
     await audit(c, "order.void", "orders", order2.id, { status: "open" }, {
       status: "void",
       reason,
@@ -7898,7 +9127,7 @@ function registerLoyaltyDelete(app) {
 }
 
 // src/worker/reports.ts
-var DAY_MS = 86400000;
+var DAY_MS2 = 86400000;
 var num = (value) => Number(value ?? 0);
 function resolveRange(settings, preset, from, to) {
   const today = localDate(settings);
@@ -7971,7 +9200,7 @@ function registerReports(app) {
       fromText = `${edgeFrom.day}${edgeFrom.clock}`;
       toText = `${edgeTo.day}${edgeTo.clock}`;
       start = edgeFrom.exact ?? dayStart(settings, from);
-      end = edgeTo.exact ? new Date(edgeTo.exact.getTime() + 1) : new Date(dayStart(settings, to).getTime() + DAY_MS);
+      end = edgeTo.exact ? new Date(edgeTo.exact.getTime() + 1) : new Date(dayStart(settings, to).getTime() + DAY_MS2);
       if (end.getTime() <= start.getTime())
         return fail(c, 400, "range", "The end must be after the start.");
     } else {
@@ -7985,9 +9214,9 @@ function registerReports(app) {
       if (to < from)
         return fail(c, 400, "range", "The end date must be on or after the start date.");
       start = dayStart(settings, from);
-      end = new Date(dayStart(settings, to).getTime() + DAY_MS);
+      end = new Date(dayStart(settings, to).getTime() + DAY_MS2);
     }
-    const days = Math.round((dayStart(settings, to).getTime() - dayStart(settings, from).getTime()) / DAY_MS) + 1;
+    const days = Math.round((dayStart(settings, to).getTime() - dayStart(settings, from).getTime()) / DAY_MS2) + 1;
     if (days > 366)
       return fail(c, 400, "range", "Choose a range of a year or less.");
     const startIso = start.toISOString();
@@ -8288,8 +9517,8 @@ function registerDeviceLog(app) {
 }
 
 // src/worker/auditLog.ts
-var DAY_MS2 = 86400000;
-var UNDO_WINDOW_MS = 7 * DAY_MS2;
+var DAY_MS3 = 86400000;
+var UNDO_WINDOW_MS = 7 * DAY_MS3;
 var RETENTION_DAYS = 30;
 var UNDOABLE = new Set([
   "booking.delete",
@@ -8407,7 +9636,7 @@ function registerAuditLog(app) {
     await c.env.DB.prepare("DELETE FROM audit_log WHERE created_at < ?").bind(dayStart(settings, keepFrom).toISOString()).run();
     const from = shiftDate(today, -(days - 1));
     const startIso = dayStart(settings, from).toISOString();
-    const endIso = new Date(dayStart(settings, today).getTime() + DAY_MS2).toISOString();
+    const endIso = new Date(dayStart(settings, today).getTime() + DAY_MS3).toISOString();
     const where = ["a.created_at >= ?", "a.created_at < ?"];
     const binds = [startIso, endIso];
     if (action) {
@@ -8648,6 +9877,7 @@ function registerAuditLog(app) {
     const before = parsed(row.before_json);
     const now = new Date().toISOString();
     const statements = [];
+    let receiptSnapshot = null;
     if (row.action === "booking.delete") {
       const snapshot = before;
       if (!snapshot?.booking?.id)
@@ -8672,6 +9902,7 @@ function registerAuditLog(app) {
           return fail(c, 409, "undo_conflict", "That booking code is now used by another booking.");
       }
       statements.push(...receiptRestoreStatements(c.env.DB, snapshot));
+      receiptSnapshot = snapshot;
     } else if (row.action === "loyalty.card_delete") {
       const snapshot = before;
       if (!snapshot?.card?.id)
@@ -8722,6 +9953,8 @@ function registerAuditLog(app) {
       console.error("audit undo failed", row.action, error);
       return fail(c, 409, "undo_conflict", "Could not undo this action.");
     }
+    if (receiptSnapshot)
+      await receiptUndoRestock(c.env.DB, receiptSnapshot, staff.id);
     return c.json({ undone: true, action: row.action });
   });
 }
@@ -8753,6 +9986,10 @@ var BACKUP_TABLES = [
   "coupon_targets",
   "coupon_redemptions",
   "receipts",
+  "inventory_purchases",
+  "inventory_movements",
+  "finance_expenses",
+  "finance_manual_entries",
   "loyalty_ledger",
   "audit_log",
   "report_runs",
@@ -8781,7 +10018,11 @@ var STAFF_REFS = {
   receipts: ["issued_by"],
   report_runs: ["generated_by"],
   backups: ["created_by"],
-  audit_log: ["actor_id"]
+  audit_log: ["actor_id"],
+  inventory_purchases: ["created_by", "voided_by"],
+  inventory_movements: ["actor_id"],
+  finance_expenses: ["recorded_by", "deleted_by"],
+  finance_manual_entries: ["recorded_by", "deleted_by"]
 };
 async function columnsOf(db, table) {
   const info = await db.prepare(`SELECT name, "notnull" FROM pragma_table_info('${table.replace(/'/g, "''")}')`).all();
@@ -8896,6 +10137,1526 @@ function registerBackup(app) {
     }
     return c.json({ ok: true, rows: totalRows });
   });
+}
+
+// src/worker/finance.ts
+var EXPENSE_CATEGORIES = [
+  "rent",
+  "electricity",
+  "internet",
+  "maintenance",
+  "equipment",
+  "salaries",
+  "supplies",
+  "marketing",
+  "transport",
+  "inventory_purchase",
+  "other"
+];
+var isExpenseCategory = (value) => typeof value === "string" && EXPENSE_CATEGORIES.includes(value);
+var expenseCategoryAr = {
+  rent: "إيجار",
+  electricity: "كهرباء",
+  internet: "إنترنت",
+  maintenance: "صيانة",
+  equipment: "أجهزة ومعدات",
+  salaries: "رواتب",
+  supplies: "مستلزمات",
+  marketing: "تسويق",
+  transport: "نقل ومواصلات",
+  inventory_purchase: "شراء مخزون",
+  other: "أخرى"
+};
+var num2 = (value) => Number(value ?? 0);
+function moneyText(settings, minor) {
+  const decimals = settings.currency_decimals;
+  return `${(minor / 10 ** decimals).toLocaleString("en-US", {
+    minimumFractionDigits: decimals,
+    maximumFractionDigits: decimals
+  })} ${settings.currency_symbol}`;
+}
+function localHour(iso, timezone) {
+  try {
+    const parts = new Intl.DateTimeFormat("en-US", {
+      timeZone: timezone,
+      hour: "2-digit",
+      hour12: false
+    }).formatToParts(new Date(iso));
+    return Number(parts.find((part) => part.type === "hour")?.value ?? 0) % 24;
+  } catch {
+    return new Date(iso).getUTCHours();
+  }
+}
+function daysBetween(fromDay, toDay) {
+  const a = Date.parse(`${fromDay}T12:00:00Z`);
+  const b = Date.parse(`${toDay}T12:00:00Z`);
+  if (!Number.isFinite(a) || !Number.isFinite(b))
+    return 0;
+  return Math.round((b - a) / DAY_MS);
+}
+async function computePeriod(db, from, to, startIso, endIso) {
+  const [receipts, items, sessionTime, purchases, expenses, payments, outstanding, manual] = await Promise.all([
+    db.prepare(`SELECT kind, COUNT(*) AS count, COALESCE(SUM(total_minor), 0) AS total,
+                  COALESCE(SUM(refund_minor), 0) AS refunds
+             FROM receipts
+            WHERE voided_at IS NULL AND kind IN ('session','order')
+              AND issued_at >= ? AND issued_at < ?
+            GROUP BY kind`).bind(startIso, endIso).all(),
+    db.prepare(`SELECT o.kind AS kind, COALESCE(SUM(oi.qty), 0) AS qty,
+                  COALESCE(SUM(oi.line_total_minor), 0) AS amount,
+                  COALESCE(SUM(oi.cogs_minor), 0) AS cogs
+             FROM order_items oi
+             JOIN orders o ON o.id = oi.order_id
+             JOIN receipts r
+               ON (r.order_id = o.id OR (r.session_id IS NOT NULL AND r.session_id = o.session_id))
+            WHERE oi.status = 'active' AND o.status = 'settled'
+              AND r.voided_at IS NULL AND r.kind IN ('session','order')
+              AND r.issued_at >= ? AND r.issued_at < ?
+            GROUP BY o.kind`).bind(startIso, endIso).all(),
+    db.prepare(`SELECT COUNT(*) AS sessions, COALESCE(SUM(ps.billed_minutes), 0) AS minutes,
+                  COALESCE(SUM(ps.time_amount_minor), 0) AS play
+             FROM play_sessions ps
+             JOIN receipts r ON r.session_id = ps.id
+            WHERE ps.status = 'closed' AND r.voided_at IS NULL AND r.kind = 'session'
+              AND r.issued_at >= ? AND r.issued_at < ?`).bind(startIso, endIso).first(),
+    db.prepare(`SELECT COUNT(*) AS count, COALESCE(SUM(total_units), 0) AS units,
+                  COALESCE(SUM(total_cost_minor), 0) AS cost
+             FROM inventory_purchases
+            WHERE voided_at IS NULL AND purchase_date >= ? AND purchase_date <= ?`).bind(from, to).first(),
+    db.prepare(`SELECT category, COUNT(*) AS count, COALESCE(SUM(amount_minor), 0) AS amount
+             FROM finance_expenses
+            WHERE deleted_at IS NULL AND expense_date >= ? AND expense_date <= ?
+            GROUP BY category
+            ORDER BY amount DESC`).bind(from, to).all(),
+    db.prepare(`SELECT COALESCE(SUM(CASE WHEN direction = 1 THEN amount_minor ELSE -amount_minor END), 0) AS net,
+                  COALESCE(SUM(CASE WHEN direction = -1 THEN amount_minor ELSE 0 END), 0) AS refunds
+             FROM payments
+            WHERE voided_at IS NULL AND created_at >= ? AND created_at < ?`).bind(startIso, endIso).first(),
+    db.prepare(`SELECT COALESCE(SUM(balance_minor), 0) AS total
+             FROM play_sessions WHERE status = 'closed' AND balance_minor > 0`).first(),
+    db.prepare(`SELECT COALESCE(SUM(paid_minor), 0) AS paid,
+                  COALESCE(SUM(received_minor), 0) AS received,
+                  COALESCE(SUM(CASE WHEN activity = 'cafe' THEN paid_minor ELSE 0 END), 0) AS cafe_paid,
+                  COALESCE(SUM(CASE WHEN activity = 'devices' THEN paid_minor ELSE 0 END), 0) AS devices_paid,
+                  COALESCE(SUM(CASE WHEN paid_minor > received_minor THEN paid_minor - received_minor ELSE 0 END), 0) AS unpaid
+             FROM finance_manual_entries
+            WHERE deleted_at IS NULL AND entry_date >= ? AND entry_date <= ?`).bind(from, to).first()
+  ]);
+  const byKind = new Map((receipts.results ?? []).map((row) => [row.kind, { count: num2(row.count), total: num2(row.total) }]));
+  const sessionRevenueMinor = byKind.get("session")?.total ?? 0;
+  const orderRevenueMinor = byKind.get("order")?.total ?? 0;
+  const manualPaidMinor = num2(manual?.paid);
+  const manualReceivedMinor = num2(manual?.received);
+  const manualCafePaidMinor = num2(manual?.cafe_paid);
+  const manualDevicesPaidMinor = num2(manual?.devices_paid);
+  const manualUnpaidMinor = num2(manual?.unpaid);
+  const revenueMinor = sessionRevenueMinor + orderRevenueMinor + manualPaidMinor;
+  let sessionCogs = 0;
+  let cafeCogs = 0;
+  let itemsQty = 0;
+  let itemsAmount = 0;
+  for (const row of items.results ?? []) {
+    itemsQty += num2(row.qty);
+    itemsAmount += num2(row.amount);
+    if (row.kind === "session")
+      sessionCogs += num2(row.cogs);
+    else
+      cafeCogs += num2(row.cogs);
+  }
+  const cogsMinor = sessionCogs + cafeCogs;
+  const playTimeRevenueMinor = num2(sessionTime?.play);
+  const adjustmentsMinor = revenueMinor - manualPaidMinor - playTimeRevenueMinor - itemsAmount;
+  const grossProfitMinor = revenueMinor - cogsMinor;
+  const expensesByCategory = (expenses.results ?? []).map((row) => ({
+    category: row.category,
+    amountMinor: num2(row.amount),
+    count: num2(row.count)
+  }));
+  const totalExpenseRecords = expensesByCategory.reduce((sum, entry) => sum + entry.amountMinor, 0);
+  const inventoryPurchaseExpensesMinor = expensesByCategory.filter((entry) => entry.category === "inventory_purchase").reduce((sum, entry) => sum + entry.amountMinor, 0);
+  const operatingExpensesMinor = totalExpenseRecords - inventoryPurchaseExpensesMinor;
+  const netProfitMinor = grossProfitMinor - operatingExpensesMinor;
+  return {
+    from,
+    to,
+    revenueMinor,
+    sessionRevenueMinor,
+    orderRevenueMinor,
+    playTimeRevenueMinor,
+    cafeItemsRevenueMinor: itemsAmount,
+    adjustmentsMinor,
+    cogsMinor,
+    sessionCogsMinor: sessionCogs,
+    cafeCogsMinor: cafeCogs,
+    grossProfitMinor,
+    grossMarginBp: revenueMinor > 0 ? Math.round(grossProfitMinor * 1e4 / revenueMinor) : null,
+    operatingExpensesMinor,
+    inventoryPurchaseExpensesMinor,
+    totalExpensesMinor: operatingExpensesMinor + inventoryPurchaseExpensesMinor,
+    netProfitMinor,
+    netMarginBp: revenueMinor > 0 ? Math.round(netProfitMinor * 1e4 / revenueMinor) : null,
+    inventoryPurchasesMinor: num2(purchases?.cost),
+    inventoryPurchasedUnits: num2(purchases?.units),
+    inventoryPurchaseCount: num2(purchases?.count),
+    cashNetMinor: num2(payments?.net) + manualReceivedMinor,
+    refundsMinor: num2(payments?.refunds),
+    itemsSoldQty: itemsQty,
+    sessionsCount: num2(sessionTime?.sessions),
+    ordersCount: byKind.get("order")?.count ?? 0,
+    receiptsCount: (byKind.get("session")?.count ?? 0) + (byKind.get("order")?.count ?? 0),
+    billedMinutes: num2(sessionTime?.minutes),
+    outstandingMinor: num2(outstanding?.total) + manualUnpaidMinor,
+    manualPaidMinor,
+    manualReceivedMinor,
+    manualCafePaidMinor,
+    manualDevicesPaidMinor,
+    manualUnpaidMinor,
+    expensesByCategory
+  };
+}
+async function computeDailySeries(db, range) {
+  const [revenueRows, itemRows, expenseRows, purchaseRows, manualRows] = await Promise.all([
+    db.prepare(`SELECT seq_date AS date, COALESCE(SUM(total_minor), 0) AS total
+           FROM receipts
+          WHERE voided_at IS NULL AND kind IN ('session','order')
+            AND issued_at >= ? AND issued_at < ?
+          GROUP BY seq_date`).bind(range.startIso, range.endIso).all(),
+    db.prepare(`SELECT r.seq_date AS date, COALESCE(SUM(oi.line_total_minor), 0) AS items,
+                COALESCE(SUM(oi.cogs_minor), 0) AS cogs
+           FROM order_items oi
+           JOIN orders o ON o.id = oi.order_id
+           JOIN receipts r
+             ON (r.order_id = o.id OR (r.session_id IS NOT NULL AND r.session_id = o.session_id))
+          WHERE oi.status = 'active' AND o.status = 'settled'
+            AND r.voided_at IS NULL AND r.kind IN ('session','order')
+            AND r.issued_at >= ? AND r.issued_at < ?
+          GROUP BY r.seq_date`).bind(range.startIso, range.endIso).all(),
+    db.prepare(`SELECT expense_date AS date,
+                COALESCE(SUM(CASE WHEN category = 'inventory_purchase' THEN 0 ELSE amount_minor END), 0) AS operating
+           FROM finance_expenses
+          WHERE deleted_at IS NULL AND expense_date >= ? AND expense_date <= ?
+          GROUP BY expense_date`).bind(range.from, range.to).all(),
+    db.prepare(`SELECT purchase_date AS date, COALESCE(SUM(total_cost_minor), 0) AS cost
+           FROM inventory_purchases
+          WHERE voided_at IS NULL AND purchase_date >= ? AND purchase_date <= ?
+          GROUP BY purchase_date`).bind(range.from, range.to).all(),
+    db.prepare(`SELECT entry_date AS date, COALESCE(SUM(paid_minor), 0) AS paid
+           FROM finance_manual_entries
+          WHERE deleted_at IS NULL AND entry_date >= ? AND entry_date <= ?
+          GROUP BY entry_date`).bind(range.from, range.to).all()
+  ]);
+  const revenueByDay = new Map((revenueRows.results ?? []).map((row) => [row.date, num2(row.total)]));
+  for (const row of manualRows.results ?? [])
+    revenueByDay.set(row.date, (revenueByDay.get(row.date) ?? 0) + num2(row.paid));
+  const itemsByDay = new Map((itemRows.results ?? []).map((row) => [row.date, { items: num2(row.items), cogs: num2(row.cogs) }]));
+  const expenseByDay = new Map((expenseRows.results ?? []).map((row) => [row.date, num2(row.operating)]));
+  const purchaseByDay = new Map((purchaseRows.results ?? []).map((row) => [row.date, num2(row.cost)]));
+  const series = [];
+  for (let index = 0;index < range.days; index += 1) {
+    const date = shiftDate(range.from, index);
+    const revenueMinor = revenueByDay.get(date) ?? 0;
+    const dayItems = itemsByDay.get(date) ?? { items: 0, cogs: 0 };
+    const cogsMinor = dayItems.cogs;
+    const operating = expenseByDay.get(date) ?? 0;
+    const gross = revenueMinor - cogsMinor;
+    series.push({
+      date,
+      revenueMinor,
+      itemsMinor: dayItems.items,
+      cogsMinor,
+      grossProfitMinor: gross,
+      operatingExpensesMinor: operating,
+      netProfitMinor: gross - operating,
+      inventoryPurchasesMinor: purchaseByDay.get(date) ?? 0
+    });
+  }
+  return series;
+}
+async function loadAnalytics(db, settings, range, current, series) {
+  const today = localDate(settings);
+  const [
+    productRows,
+    hourlyRows,
+    shiftRows,
+    items,
+    purchasesAll,
+    openingValue,
+    movementRows,
+    adjustmentRows,
+    consoleRows,
+    sessionsRows,
+    typeRows,
+    deviceStatusRows
+  ] = await Promise.all([
+    db.prepare(`SELECT oi.product_id AS product_id, oi.name_snapshot AS name,
+                COALESCE(MAX(oi.category_snapshot), '') AS category,
+                COALESCE(SUM(oi.qty), 0) AS qty,
+                COALESCE(SUM(oi.line_total_minor), 0) AS revenue,
+                COALESCE(SUM(oi.cogs_minor), 0) AS cogs
+           FROM order_items oi
+           JOIN orders o ON o.id = oi.order_id
+           JOIN receipts r
+             ON (r.order_id = o.id OR (r.session_id IS NOT NULL AND r.session_id = o.session_id))
+          WHERE oi.status = 'active' AND o.status = 'settled'
+            AND r.voided_at IS NULL AND r.kind IN ('session','order')
+            AND r.issued_at >= ? AND r.issued_at < ?
+          GROUP BY oi.product_id, oi.name_snapshot
+          ORDER BY revenue DESC, qty DESC`).bind(range.startIso, range.endIso).all(),
+    db.prepare(`SELECT issued_at, total_minor FROM receipts
+          WHERE voided_at IS NULL AND kind IN ('session','order')
+            AND issued_at >= ? AND issued_at < ?`).bind(range.startIso, range.endIso).all(),
+    db.prepare(`SELECT p.shift_id AS shift_id, sh.opened_at AS opened_at, sh.closed_at AS closed_at,
+                sh.status AS status, s.full_name AS staff_name,
+                COALESCE(SUM(CASE WHEN p.direction = 1 THEN p.amount_minor ELSE -p.amount_minor END), 0) AS net
+           FROM payments p
+           JOIN shifts sh ON sh.id = p.shift_id
+           LEFT JOIN staff s ON s.id = sh.staff_id
+          WHERE p.voided_at IS NULL AND p.shift_id IS NOT NULL
+            AND p.created_at >= ? AND p.created_at < ?
+          GROUP BY p.shift_id, sh.opened_at, sh.closed_at, sh.status, s.full_name
+          ORDER BY sh.opened_at DESC
+          LIMIT 60`).bind(range.startIso, range.endIso).all(),
+    loadInventoryItems(db, range),
+    listPurchases(db, { includeVoided: false, limit: 2000 }),
+    db.prepare("SELECT COALESCE(SUM(value_delta_minor), 0) AS total FROM inventory_movements WHERE created_at < ?").bind(range.startIso).first(),
+    db.prepare(`SELECT created_at, value_delta_minor FROM inventory_movements
+          WHERE created_at >= ? AND created_at < ?
+          ORDER BY created_at`).bind(range.startIso, range.endIso).all(),
+    db.prepare(`SELECT m.id, m.product_id, p.name AS product_name, m.qty_delta, m.unit_cost_micros,
+                m.value_delta_minor, m.qty_after, m.note, m.created_at, s.full_name AS actor_name
+           FROM inventory_movements m
+           LEFT JOIN products p ON p.id = m.product_id
+           LEFT JOIN staff s ON s.id = m.actor_id
+          WHERE m.kind = 'adjustment' AND m.created_at >= ? AND m.created_at < ?
+          ORDER BY m.created_at DESC
+          LIMIT 100`).bind(range.startIso, range.endIso).all(),
+    db.prepare(`SELECT d.id, d.label, dt.code AS type_code, dt.name AS type_name,
+                COUNT(DISTINCT sd.session_id) AS sessions,
+                COALESCE(SUM(sd.minutes_billed), 0) AS minutes,
+                COALESCE(SUM(sd.amount_minor), 0) AS amount
+           FROM session_devices sd
+           JOIN play_sessions ps ON ps.id = sd.session_id
+           JOIN receipts r ON r.session_id = ps.id
+           JOIN devices d ON d.id = sd.device_id
+           JOIN device_types dt ON dt.id = d.device_type_id
+          WHERE ps.status = 'closed' AND r.voided_at IS NULL AND r.kind = 'session'
+            AND r.issued_at >= ? AND r.issued_at < ?
+          GROUP BY d.id, d.label, dt.code, dt.name
+          ORDER BY minutes DESC, amount DESC`).bind(range.startIso, range.endIso).all(),
+    db.prepare(`SELECT ps.started_at, ps.time_amount_minor, COALESCE(ps.billed_minutes, 0) AS minutes
+           FROM play_sessions ps
+           JOIN receipts r ON r.session_id = ps.id
+          WHERE ps.status = 'closed' AND r.voided_at IS NULL AND r.kind = 'session'
+            AND r.issued_at >= ? AND r.issued_at < ?`).bind(range.startIso, range.endIso).all(),
+    db.prepare(`SELECT dt.code, dt.name, COUNT(DISTINCT sd.session_id) AS sessions,
+                COALESCE(SUM(sd.minutes_billed), 0) AS minutes,
+                COALESCE(SUM(sd.amount_minor), 0) AS amount
+           FROM session_devices sd
+           JOIN play_sessions ps ON ps.id = sd.session_id
+           JOIN receipts r ON r.session_id = ps.id
+           JOIN devices d ON d.id = sd.device_id
+           JOIN device_types dt ON dt.id = d.device_type_id
+          WHERE ps.status = 'closed' AND r.voided_at IS NULL AND r.kind = 'session'
+            AND r.issued_at >= ? AND r.issued_at < ?
+          GROUP BY dt.id, dt.code, dt.name
+          ORDER BY amount DESC`).bind(range.startIso, range.endIso).all(),
+    db.prepare(`SELECT status, COUNT(*) AS n FROM devices WHERE deleted_at IS NULL GROUP BY status`).all()
+  ]);
+  const productSales = (productRows.results ?? []).map((row) => {
+    const revenue = num2(row.revenue);
+    const cogs = num2(row.cogs);
+    const profit = revenue - cogs;
+    return {
+      productId: row.product_id,
+      name: row.name,
+      category: row.category ?? "",
+      qty: num2(row.qty),
+      revenueMinor: revenue,
+      cogsMinor: cogs,
+      profitMinor: profit,
+      marginBp: revenue > 0 ? Math.round(profit * 1e4 / revenue) : null
+    };
+  });
+  const byCategoryMap = new Map;
+  for (const row of productSales) {
+    const name = row.category || "أخرى";
+    const entry = byCategoryMap.get(name) ?? { name, qty: 0, revenueMinor: 0, profitMinor: 0 };
+    entry.qty += row.qty;
+    entry.revenueMinor += row.revenueMinor;
+    entry.profitMinor += row.profitMinor;
+    byCategoryMap.set(name, entry);
+  }
+  const monthMap = new Map;
+  for (const day of series) {
+    const month = day.date.slice(0, 7);
+    const entry = monthMap.get(month) ?? { month, revenueMinor: 0, cogsMinor: 0, netProfitMinor: 0 };
+    entry.revenueMinor += day.revenueMinor;
+    entry.cogsMinor += day.cogsMinor;
+    entry.netProfitMinor += day.netProfitMinor;
+    monthMap.set(month, entry);
+  }
+  const hourSales = new Map;
+  for (const row of hourlyRows.results ?? []) {
+    const hour = localHour(row.issued_at, settings.timezone);
+    const entry = hourSales.get(hour) ?? { revenueMinor: 0, sessions: 0 };
+    entry.revenueMinor += num2(row.total_minor);
+    entry.sessions += 1;
+    hourSales.set(hour, entry);
+  }
+  const salesByHour = Array.from({ length: 24 }, (_, hour) => ({
+    hour,
+    revenueMinor: hourSales.get(hour)?.revenueMinor ?? 0,
+    sessions: hourSales.get(hour)?.sessions ?? 0
+  }));
+  const peakMap = new Map;
+  for (const row of sessionsRows.results ?? []) {
+    const hour = localHour(row.started_at, settings.timezone);
+    const entry = peakMap.get(hour) ?? { sessions: 0, minutes: 0, revenueMinor: 0 };
+    entry.sessions += 1;
+    entry.minutes += num2(row.minutes);
+    entry.revenueMinor += num2(row.time_amount_minor);
+    peakMap.set(hour, entry);
+  }
+  const peakHours = Array.from(peakMap, ([hour, value]) => ({ hour, ...value })).sort((a, b) => b.sessions - a.sessions || b.minutes - a.minutes);
+  const tracked = items.filter((item) => item.trackStock);
+  const inventoryValueMinor2 = items.reduce((sum, item) => sum + item.inventoryValueMinor, 0);
+  const fastMoving = tracked.filter((item) => item.soldQty > 0).sort((a, b) => b.soldQty - a.soldQty).slice(0, 8).map((item) => ({
+    id: item.id,
+    name: item.name,
+    soldQty: item.soldQty,
+    stockQty: item.stockQty,
+    daysCover: item.soldQty > 0 ? Math.round(item.stockQty / item.soldQty * range.days) : null
+  }));
+  const slowMoving = tracked.filter((item) => item.stockQty > 0 && item.soldQty === 0).sort((a, b) => b.inventoryValueMinor - a.inventoryValueMinor).slice(0, 12).map((item) => ({
+    id: item.id,
+    name: item.name,
+    stockQty: item.stockQty,
+    inventoryValueMinor: item.inventoryValueMinor,
+    lastPurchaseDate: item.lastPurchaseDate
+  }));
+  const lowStock = tracked.filter((item) => item.stockQty > 0 && item.stockQty <= item.lowStockLevel).map((item) => ({ id: item.id, name: item.name, stockQty: item.stockQty, lowStockLevel: item.lowStockLevel }));
+  const outOfStock = tracked.filter((item) => item.stockQty <= 0).map((item) => ({ id: item.id, name: item.name, lastPurchaseDate: item.lastPurchaseDate }));
+  const overstocked = tracked.filter((item) => {
+    if (item.stockQty <= 0)
+      return false;
+    if (item.soldQty === 0)
+      return item.stockQty >= 12;
+    const daysCover = item.stockQty / item.soldQty * range.days;
+    return item.stockQty >= 12 && daysCover > 60;
+  }).sort((a, b) => b.inventoryValueMinor - a.inventoryValueMinor).slice(0, 10).map((item) => ({
+    id: item.id,
+    name: item.name,
+    stockQty: item.stockQty,
+    soldQty: item.soldQty,
+    inventoryValueMinor: item.inventoryValueMinor,
+    daysCover: item.soldQty > 0 ? Math.round(item.stockQty / item.soldQty * range.days) : null
+  }));
+  const costIncreased = items.filter((item) => item.costIncreased).sort((a, b) => (b.costChangeBp ?? 0) - (a.costChangeBp ?? 0)).map((item) => ({
+    id: item.id,
+    name: item.name,
+    previousCostMicros: item.previousCostMicros ?? 0,
+    latestCostMicros: item.latestCostMicros ?? 0,
+    avgCostMicros: item.avgCostMicros,
+    costChangeBp: item.costChangeBp,
+    priceMinor: item.priceMinor,
+    marginBp: item.marginBp
+  }));
+  const expiring = purchasesAll.filter((purchase) => purchase.expirationDate && !purchase.voidedAt).map((purchase) => ({
+    productId: purchase.productId,
+    productName: purchase.productName,
+    expirationDate: purchase.expirationDate,
+    daysLeft: daysBetween(today, purchase.expirationDate),
+    totalUnits: purchase.totalUnits,
+    purchaseDate: purchase.purchaseDate
+  })).filter((entry) => entry.daysLeft <= 30).sort((a, b) => a.daysLeft - b.daysLeft).slice(0, 20);
+  const valueByDay = new Map;
+  for (const row of movementRows.results ?? []) {
+    const day = localDate(settings, new Date(row.created_at));
+    valueByDay.set(day, (valueByDay.get(day) ?? 0) + num2(row.value_delta_minor));
+  }
+  let running = num2(openingValue?.total);
+  const inventoryValueSeries = series.map((day) => {
+    running += valueByDay.get(day.date) ?? 0;
+    return { date: day.date, inventoryValueMinor: running };
+  });
+  const adjustments = (adjustmentRows.results ?? []).map((row) => ({
+    id: row.id,
+    productId: row.product_id,
+    productName: row.product_name ?? "",
+    qtyDelta: num2(row.qty_delta),
+    valueDeltaMinor: num2(row.value_delta_minor),
+    qtyAfter: num2(row.qty_after),
+    note: row.note,
+    actorName: row.actor_name ?? "",
+    createdAt: row.created_at
+  }));
+  const stockLossMinor = adjustments.filter((entry) => entry.qtyDelta < 0).reduce((sum, entry) => sum + Math.min(0, entry.valueDeltaMinor), 0);
+  const activeDevices = (deviceStatusRows.results ?? []).filter((row) => row.status === "available").reduce((sum, row) => sum + num2(row.n), 0);
+  const maintenanceDevices = (deviceStatusRows.results ?? []).filter((row) => row.status === "maintenance").reduce((sum, row) => sum + num2(row.n), 0);
+  const retiredDevices = (deviceStatusRows.results ?? []).filter((row) => row.status === "retired").reduce((sum, row) => sum + num2(row.n), 0);
+  const availableMinutesPerDevice = range.days * 24 * 60;
+  const consoles = (consoleRows.results ?? []).map((row) => ({
+    id: row.id,
+    label: row.label,
+    typeCode: row.type_code,
+    typeName: row.type_name,
+    sessions: num2(row.sessions),
+    minutes: num2(row.minutes),
+    revenueMinor: num2(row.amount),
+    utilizationBp: availableMinutesPerDevice > 0 ? Math.round(num2(row.minutes) * 1e4 / availableMinutesPerDevice) : 0
+  }));
+  const totalSessionMinutes = consoles.reduce((sum, row) => sum + row.minutes, 0);
+  const fleetCapacityMinutes = activeDevices * availableMinutesPerDevice;
+  const utilizationBp = fleetCapacityMinutes > 0 ? Math.round(totalSessionMinutes * 1e4 / fleetCapacityMinutes) : 0;
+  return {
+    today,
+    range,
+    series,
+    productSales,
+    monthly: Array.from(monthMap.values()),
+    salesByHour,
+    shifts: (shiftRows.results ?? []).map((row) => ({
+      id: row.shift_id,
+      openedAt: row.opened_at,
+      closedAt: row.closed_at,
+      status: row.status,
+      staffName: row.staff_name ?? "",
+      netMinor: num2(row.net)
+    })),
+    categories: Array.from(byCategoryMap.values()).sort((a, b) => b.revenueMinor - a.revenueMinor),
+    activity: {
+      playTimeRevenueMinor: current.playTimeRevenueMinor,
+      sessionItemsRevenueMinor: Math.max(0, current.sessionRevenueMinor - current.playTimeRevenueMinor),
+      counterRevenueMinor: current.orderRevenueMinor,
+      sessionRevenueMinor: current.sessionRevenueMinor,
+      orderRevenueMinor: current.orderRevenueMinor,
+      sessionCogsMinor: current.sessionCogsMinor,
+      cafeCogsMinor: current.cafeCogsMinor
+    },
+    inventory: {
+      items,
+      summary: {
+        totalItems: items.length,
+        trackedItems: tracked.length,
+        totalStockUnits: tracked.reduce((sum, item) => sum + item.stockQty, 0),
+        inventoryValueMinor: inventoryValueMinor2,
+        lowStockCount: lowStock.length,
+        outOfStockCount: outOfStock.length,
+        stockLossMinor
+      },
+      fastMoving,
+      slowMoving,
+      lowStock,
+      outOfStock,
+      overstocked,
+      costIncreased,
+      expiring,
+      valueSeries: inventoryValueSeries,
+      adjustments
+    },
+    playstation: {
+      sessions: current.sessionsCount,
+      billedMinutes: current.billedMinutes,
+      timeRevenueMinor: current.playTimeRevenueMinor,
+      activeDevices,
+      maintenanceDevices,
+      retiredDevices,
+      utilizationBp,
+      availableMinutesPerDevice,
+      consoles,
+      peakHours: peakHours.slice(0, 8),
+      byType: (typeRows.results ?? []).map((row) => ({
+        code: row.code,
+        name: row.name,
+        sessions: num2(row.sessions),
+        minutes: num2(row.minutes),
+        revenueMinor: num2(row.amount)
+      }))
+    }
+  };
+}
+function buildAlerts(analytics, current) {
+  const alerts = [];
+  for (const item of analytics.inventory.outOfStock.slice(0, 10))
+    alerts.push({ severity: "danger", code: "out_of_stock", data: { productName: item.name } });
+  for (const item of analytics.inventory.lowStock.slice(0, 10))
+    alerts.push({
+      severity: "warn",
+      code: "low_stock",
+      data: { productName: item.name, stockQty: item.stockQty, lowStockLevel: item.lowStockLevel }
+    });
+  for (const batch of analytics.inventory.expiring.slice(0, 8))
+    alerts.push({
+      severity: batch.daysLeft < 0 ? "danger" : "warn",
+      code: batch.daysLeft < 0 ? "expired" : "expiring",
+      data: {
+        productName: batch.productName,
+        expirationDate: batch.expirationDate,
+        daysLeft: batch.daysLeft,
+        totalUnits: batch.totalUnits
+      }
+    });
+  for (const item of analytics.inventory.costIncreased.slice(0, 8))
+    alerts.push({
+      severity: "info",
+      code: "cost_increased",
+      data: { productName: item.name, costChangeBp: item.costChangeBp }
+    });
+  for (const item of analytics.inventory.items.filter((entry) => entry.trackStock && entry.marginBp !== null && entry.marginBp < 0).slice(0, 8))
+    alerts.push({
+      severity: "danger",
+      code: "loss_item",
+      data: { productName: item.name, marginBp: item.marginBp }
+    });
+  if (current.outstandingMinor > 0)
+    alerts.push({ severity: "warn", code: "outstanding", data: { amountMinor: current.outstandingMinor } });
+  return alerts;
+}
+function buildRecommendations(settings, analytics, current, previous) {
+  const out = [];
+  const fmt = (minor) => moneyText(settings, minor);
+  const days = analytics.range.days;
+  const rangeDays = Math.max(1, days);
+  const confidenceForDays = () => days >= 21 ? "high" : days >= 7 ? "moderate" : "limited";
+  for (const item of analytics.inventory.items) {
+    if (!item.trackStock || item.soldQty <= 0)
+      continue;
+    const dailyRate = item.soldQty / rangeDays;
+    const daysCover = dailyRate > 0 ? item.stockQty / dailyRate : Infinity;
+    if (daysCover > 7 || item.stockQty <= 0)
+      continue;
+    const weeklyNeed = Math.max(1, Math.ceil(dailyRate * 7));
+    out.push({
+      id: `reorder:${item.id}`,
+      area: "inventory",
+      severity: daysCover <= 2 ? "high" : "medium",
+      confidence: confidenceForDays(),
+      finding: `«${item.name}» ينفد قريبًا من المخزون.`,
+      evidence: `المتبقي ${item.stockQty} وحدة، والمبيعات ${item.soldQty} وحدة خلال ${days} يومًا (معدل ${dailyRate.toFixed(1)} وحدة يوميًا، تكفي نحو ${Math.max(0, Math.floor(daysCover))} يوم).`,
+      explanation: "نفاد صنف مطلوب يوقف مبيعاته حتى وصول طلب جديد، ويحوّل الزبائن إلى بديل.",
+      recommendation: `اطلب نحو ${Math.max(weeklyNeed, item.lowStockLevel || 0)} وحدة لتغطية أسبوع قادم، بعد مراجعة الكمية مع المورد.`,
+      expectedImpact: `حماية مبيعات يومية تقارب ${fmt(Math.round(dailyRate * item.profitPerUnitMinor))} من الربح إن استمر الطلب بالمعدل الحالي.`
+    });
+  }
+  for (const item of analytics.inventory.slowMoving.slice(0, 5)) {
+    out.push({
+      id: `slow:${item.id}`,
+      area: "inventory",
+      severity: "low",
+      confidence: "moderate",
+      finding: `«${item.name}» راكد في المخزون بدون مبيعات.`,
+      evidence: `يوجد ${item.stockQty} وحدة بقيمة ${fmt(item.inventoryValueMinor)}، ولم تُبع أي وحدة خلال ${days} يومًا.`,
+      explanation: "المخزون الراكد يحتجز رأس المال وقد تنتهي صلاحيته قبل بيعه.",
+      recommendation: "راجع سعر البيع أو اعرضه ضمن عرض أو خفّض كمية الشراء القادمة لهذا الصنف.",
+      expectedImpact: `تحرير مخزون بقيمة ${fmt(item.inventoryValueMinor)} عند تصريفه.`
+    });
+  }
+  for (const item of analytics.inventory.costIncreased.slice(0, 5)) {
+    const previousCost = item.previousCostMicros / 1e6;
+    const latestCost = item.latestCostMicros / 1e6;
+    out.push({
+      id: `cost:${item.id}`,
+      area: "inventory",
+      severity: "medium",
+      confidence: item.previousCostMicros > 0 ? "high" : "limited",
+      finding: `تكلفة شراء «${item.name}» ارتفعت.`,
+      evidence: `تكلفة الوحدة ارتفعت من ${moneyText(settings, Math.round(previousCost))} إلى ${moneyText(settings, Math.round(latestCost))} (${item.costChangeBp !== null ? (item.costChangeBp / 100).toFixed(1) : "0"}%).`,
+      explanation: "ارتفاع التكلفة يقلص هامش الربح إن بقي سعر البيع ثابتًا.",
+      recommendation: "راجع سعر البيع أو المورد. النظام لا يغيّر الأسعار تلقائيًا؛ القرار للإدارة.",
+      expectedImpact: null
+    });
+  }
+  for (const item of analytics.inventory.items) {
+    if (item.soldQty <= 0 || item.marginBp === null)
+      continue;
+    if (item.marginBp < 0) {
+      out.push({
+        id: `loss:${item.id}`,
+        area: "inventory",
+        severity: "high",
+        confidence: confidenceForDays(),
+        finding: `«${item.name}» يُباع بخسارة.`,
+        evidence: `سعر البيع ${fmt(item.priceMinor)} وتكلفة الوحدة ${fmt(item.unitCostMinor)}، أي خسارة ${fmt(Math.abs(item.profitPerUnitMinor))} للوحدة، و${item.soldQty} وحدة مباعة خلال الفترة.`,
+        explanation: "كل عملية بيع لهذا الصنف تزيد الخسارة.",
+        recommendation: "راجع سعر البيع أو التكلفة فورًا، وأوقف الشراء بهذه التكلفة حتى اعتماد السعر.",
+        expectedImpact: `إيقاف خسارة ${fmt(Math.abs(item.profitMinor))} على مبيعات الفترة إن عُدّل السعر أو التكلفة.`
+      });
+    } else if (item.marginBp < 2000) {
+      out.push({
+        id: `lowmargin:${item.id}`,
+        area: "inventory",
+        severity: "low",
+        confidence: confidenceForDays(),
+        finding: `هامش ربح «${item.name}» منخفض.`,
+        evidence: `هامش الربح ${(item.marginBp / 100).toFixed(1)}% (ربح ${fmt(item.profitPerUnitMinor)} للوحدة) على ${item.soldQty} وحدة.`,
+        explanation: "الهامش المنخفض يترك أثرًا محدودًا في تغطية المصروفات الثابتة.",
+        recommendation: "قارن السعر بالسوق وراجع تكلفة الشراء قبل تثبيت السعر.",
+        expectedImpact: null
+      });
+    }
+  }
+  if (previous.revenueMinor > 0) {
+    const revenueShift = changeBp(current.revenueMinor, previous.revenueMinor);
+    if (revenueShift !== null && revenueShift <= -1000) {
+      out.push({
+        id: "revenue_down",
+        area: "financial",
+        severity: "high",
+        confidence: previous.receiptsCount >= 5 ? "high" : "moderate",
+        finding: "الإيراد انخفض مقارنة بالفترة السابقة.",
+        evidence: `الإيراد ${fmt(current.revenueMinor)} مقابل ${fmt(previous.revenueMinor)} في الفترة السابقة (${(revenueShift / 100).toFixed(1)}%).`,
+        explanation: "انخفاض الإيراد يقلص الربح الإجمالي وقدرته على تغطية المصروفات الثابتة.",
+        recommendation: "راجع الأيام الأقل إيرادًا وساعات الذروة، واقترح عروضًا في الأوقات الهادئة.",
+        expectedImpact: null
+      });
+    }
+  }
+  if (previous.operatingExpensesMinor > 0) {
+    const expenseShift = changeBp(current.operatingExpensesMinor, previous.operatingExpensesMinor);
+    if (expenseShift !== null && expenseShift >= 1500) {
+      out.push({
+        id: "expenses_up",
+        area: "financial",
+        severity: "medium",
+        confidence: previous.expensesByCategory.length > 0 ? "high" : "moderate",
+        finding: "المصروفات التشغيلية ارتفعت مقارنة بالفترة السابقة.",
+        evidence: `المصروفات ${fmt(current.operatingExpensesMinor)} مقابل ${fmt(previous.operatingExpensesMinor)} (${(expenseShift / 100).toFixed(1)}%).`,
+        explanation: "ارتفاع المصروفات يخفض صافي الربح حتى لو بقي الإيراد ثابتًا.",
+        recommendation: "راجع أكبر بند مصروف وحدد ما إذا كان متكررًا أم استثنائيًا.",
+        expectedImpact: null
+      });
+    }
+  }
+  if (current.operatingExpensesMinor > 0 && current.expensesByCategory.length > 1) {
+    const top = current.expensesByCategory.filter((entry) => entry.category !== "inventory_purchase").sort((a, b) => b.amountMinor - a.amountMinor)[0];
+    if (top && top.amountMinor * 100 >= current.operatingExpensesMinor * 40) {
+      const share = Math.round(top.amountMinor * 100 / current.operatingExpensesMinor);
+      out.push({
+        id: `expense_category:${top.category}`,
+        area: "financial",
+        severity: "low",
+        confidence: "moderate",
+        finding: `بند «${expenseCategoryAr[top.category] ?? top.category}» يشكل نسبة كبيرة من المصروفات.`,
+        evidence: `${fmt(top.amountMinor)} من أصل ${fmt(current.operatingExpensesMinor)} مصروفات تشغيلية (${share}%).`,
+        explanation: "تركيز المصروفات في بند واحد يجعل الربح حساسًا لأي زيادة فيه.",
+        recommendation: "راجع هذا البند وابحث عن بديل أو خطة لتقليل استهلاكه.",
+        expectedImpact: null
+      });
+    }
+  }
+  const topRevenue = [...analytics.productSales].sort((a, b) => b.revenueMinor - a.revenueMinor).slice(0, 5);
+  for (const row of topRevenue) {
+    if (row.marginBp === null || row.marginBp >= 1500 || row.cogsMinor <= 0)
+      continue;
+    out.push({
+      id: `highrev:${row.productId ?? row.name}`,
+      area: "financial",
+      severity: "medium",
+      confidence: "moderate",
+      finding: `«${row.name}» يحقق مبيعات كبيرة بربح قليل.`,
+      evidence: `إيراد ${fmt(row.revenueMinor)} من ${row.qty} وحدة، وتكلفة ${fmt(row.cogsMinor)}، وربح ${fmt(row.profitMinor)} (هامش ${(row.marginBp / 100).toFixed(1)}%).`,
+      explanation: "المبيعات الكبيرة لا تعني ربحًا كبيرًا إذا كانت التكلفة قريبة من السعر.",
+      recommendation: "راجع السعر أو حجم العبوة أو المورد لهذا الصنف.",
+      expectedImpact: null
+    });
+  }
+  if (current.revenueMinor > 0) {
+    const playShare = Math.round(current.playTimeRevenueMinor * 100 / current.revenueMinor);
+    if (playShare >= 5) {
+      const dimension = playShare >= 70 ? "أكثر" : playShare <= 30 ? "أقل" : "متوازن";
+      out.push({
+        id: "activity_share",
+        area: "financial",
+        severity: "low",
+        confidence: "moderate",
+        finding: `مساهمة وقت اللعب في الإيراد ${dimension} من المتوسط.`,
+        evidence: `وقت اللعب ${fmt(current.playTimeRevenueMinor)} من إجمالي ${fmt(current.revenueMinor)} إيرادًا (${playShare}%)، ومبيعات الكافيه من الجلسات ${fmt(Math.max(0, current.sessionRevenueMinor - current.playTimeRevenueMinor))}.`,
+        explanation: "معرفة مصدر الإيراد تساعد في توجيه العروض والتسعير.",
+        recommendation: playShare >= 70 ? "شجّع بيع المشروبات والإضافات داخل الجلسات لرفع الربح." : "راجع أسعار الوقت وساعات الذروة لرفع مساهمة أجهزة البلايستيشن.",
+        expectedImpact: null
+      });
+    }
+  }
+  if (analytics.playstation.peakHours.length > 0 && analytics.playstation.sessions >= 3) {
+    const peak = analytics.playstation.peakHours[0];
+    out.push({
+      id: "peak_hours",
+      area: "operational",
+      severity: "low",
+      confidence: "moderate",
+      finding: `ذروة استخدام الأجهزة تبدأ الساعة ${String(peak.hour).padStart(2, "0")}:00.`,
+      evidence: `${peak.sessions} جلسة و${peak.minutes} دقيقة لعب بدأت في هذه الساعة خلال الفترة (${analytics.playstation.sessions} جلسة إجمالًا).`,
+      explanation: "تركيز الطلب في ساعات محددة قد يترك زبائن بدون جهاز في الذروة وأجهزة فارغة في غيرها.",
+      recommendation: "ضع موظفًا إضافيًا أو عرضًا خاصًا في الذروة، وعروضًا في الساعات الهادئة.",
+      expectedImpact: null
+    });
+  }
+  if (analytics.playstation.consoles.length >= 2) {
+    const sorted = [...analytics.playstation.consoles].sort((a, b) => a.minutes - b.minutes);
+    const lowest = sorted[0];
+    const average = analytics.playstation.consoles.reduce((sum, row) => sum + row.minutes, 0) / analytics.playstation.consoles.length;
+    if (average > 0 && lowest.minutes < average * 0.5) {
+      out.push({
+        id: `console:${lowest.id}`,
+        area: "operational",
+        severity: "low",
+        confidence: "moderate",
+        finding: `«${lowest.label}» أقل استخدامًا من بقية الأجهزة.`,
+        evidence: `${lowest.minutes} دقيقة لعب مقابل متوسط ${Math.round(average)} دقيقة للأجهزة الأخرى (${lowest.sessions} جلسة، إيراد ${fmt(lowest.revenueMinor)}).`,
+        explanation: "الجهاز قليل الاستخدام يمثل طاقة غير مستغلة.",
+        recommendation: "تحقق من حالته وأعرضه في الحجوزات أو ضع عليه عرضًا في الساعات الهادئة.",
+        expectedImpact: null
+      });
+    }
+  }
+  if (days >= 7) {
+    const activeDays = analytics.series.filter((day) => day.revenueMinor > 0 || day.cogsMinor > 0 || day.operatingExpensesMinor > 0);
+    if (activeDays.length >= 3) {
+      const average = activeDays.reduce((sum, day) => sum + day.revenueMinor, 0) / activeDays.length;
+      const lowDays = analytics.series.filter((day) => average > 0 && day.revenueMinor < average * 0.5);
+      if (lowDays.length > 0) {
+        const example = lowDays.sort((a, b) => a.revenueMinor - b.revenueMinor)[0];
+        out.push({
+          id: "low_days",
+          area: "operational",
+          severity: "low",
+          confidence: "limited",
+          finding: `${lowDays.length} يوم بإيراد أقل من نصف المتوسط.`,
+          evidence: `متوسط الأيام النشطة ${fmt(Math.round(average))}، وأقل يوم ${example.date} بإيراد ${fmt(example.revenueMinor)}.`,
+          explanation: "الأيام الهادئة تخفض ربح الفترة كاملة.",
+          recommendation: "راجع الحجوزات والفعاليات في تلك الأيام وفكّر بعروض محددة لها.",
+          expectedImpact: null
+        });
+      }
+    }
+  }
+  const order2 = { high: 0, medium: 1, low: 2 };
+  return out.sort((a, b) => order2[a.severity] - order2[b.severity]).slice(0, 14);
+}
+var EXPENSE_SELECT = `SELECT e.id, e.title, e.amount_minor, e.category, e.expense_date,
+       e.payment_method, e.description, e.attachment_key, e.attachment_name,
+       e.attachment_type, e.recorded_by, s.full_name AS recorded_by_name,
+       e.created_at, e.updated_at, e.deleted_at
+  FROM finance_expenses e
+  LEFT JOIN staff s ON s.id = e.recorded_by`;
+var expenseView = (row) => ({
+  id: row.id,
+  title: row.title,
+  amountMinor: row.amount_minor,
+  category: row.category,
+  expenseDate: row.expense_date,
+  paymentMethod: row.payment_method,
+  description: row.description,
+  hasAttachment: Boolean(row.attachment_key),
+  attachmentName: row.attachment_name,
+  attachmentType: row.attachment_type,
+  recordedBy: row.recorded_by_name ?? "",
+  recordedById: row.recorded_by,
+  createdAt: row.created_at,
+  updatedAt: row.updated_at,
+  deletedAt: row.deleted_at
+});
+async function loadExpenses(db, filters) {
+  const where = [];
+  const binds = [];
+  if (!filters.includeDeleted)
+    where.push("e.deleted_at IS NULL");
+  if (filters.from) {
+    where.push("e.expense_date >= ?");
+    binds.push(filters.from);
+  }
+  if (filters.to) {
+    where.push("e.expense_date <= ?");
+    binds.push(filters.to);
+  }
+  if (filters.category) {
+    where.push("e.category = ?");
+    binds.push(filters.category);
+  }
+  const rows2 = await db.prepare(`${EXPENSE_SELECT}
+       ${where.length ? `WHERE ${where.join(" AND ")}` : ""}
+       ORDER BY e.expense_date DESC, e.created_at DESC
+       LIMIT 1000`).bind(...binds).all();
+  return (rows2.results ?? []).map(expenseView);
+}
+var MANUAL_SELECT = `SELECT m.id, m.entry_date, m.description, m.activity,
+       m.paid_minor, m.received_minor, m.recorded_by, s.full_name AS recorded_by_name,
+       m.created_at, m.deleted_at
+  FROM finance_manual_entries m
+  LEFT JOIN staff s ON s.id = m.recorded_by`;
+var manualView = (row) => ({
+  id: row.id,
+  entryDate: row.entry_date,
+  description: row.description,
+  activity: row.activity === "devices" ? "devices" : "cafe",
+  paidMinor: row.paid_minor,
+  receivedMinor: row.received_minor,
+  remainingMinor: Math.max(0, row.paid_minor - row.received_minor),
+  recordedBy: row.recorded_by_name ?? "",
+  createdAt: row.created_at
+});
+async function loadManualEntries(db, filters) {
+  const where = ["m.deleted_at IS NULL"];
+  const binds = [];
+  if (filters.from) {
+    where.push("m.entry_date >= ?");
+    binds.push(filters.from);
+  }
+  if (filters.to) {
+    where.push("m.entry_date <= ?");
+    binds.push(filters.to);
+  }
+  const rows2 = await db.prepare(`${MANUAL_SELECT}
+       WHERE ${where.join(" AND ")}
+       ORDER BY m.entry_date DESC, m.created_at DESC
+       LIMIT 500`).bind(...binds).all();
+  return (rows2.results ?? []).map(manualView);
+}
+var RECEIPT_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "application/pdf"]);
+var RECEIPT_MAX = 1500000;
+function registerFinance(app) {
+  const expenseUploadLimit = bodyLimit({
+    maxSize: RECEIPT_MAX + 64 * 1024,
+    onError: (c) => fail(c, 413, "file_size", "Keep the attachment under 1.5 MB.")
+  });
+  app.get("/api/finance/dashboard", async (c) => {
+    if (!canManage(c.get("staff")))
+      return fail(c, 403, "role", "Only an admin can read financial data.");
+    const settings = await getSettings(c.env.DB);
+    if (!settings)
+      return fail(c, 503, "settings", "Settings are missing.");
+    const resolved = resolveFinanceRange(settings, c.req.query("preset"), c.req.query("from"), c.req.query("to"));
+    if (!resolved.ok)
+      return fail(c, 400, "range", resolved.message);
+    const { range } = resolved;
+    const [current, previous] = await Promise.all([
+      computePeriod(c.env.DB, range.from, range.to, range.startIso, range.endIso),
+      computePeriod(c.env.DB, range.previous.from, range.previous.to, range.previous.startIso, range.previous.endIso)
+    ]);
+    const series = await computeDailySeries(c.env.DB, range);
+    const [analytics, manualRows, periodPurchases] = await Promise.all([
+      loadAnalytics(c.env.DB, settings, range, current, series),
+      loadManualEntries(c.env.DB, { from: range.from, to: range.to }),
+      listPurchases(c.env.DB, { from: range.from, to: range.to, includeVoided: false, limit: 2000 })
+    ]);
+    const recommendations = buildRecommendations(settings, analytics, current, previous);
+    const purchasedMap = new Map;
+    for (const purchase of periodPurchases) {
+      const entry = purchasedMap.get(purchase.productId) ?? {
+        productId: purchase.productId,
+        productName: purchase.productName,
+        units: 0,
+        totalCostMinor: 0,
+        purchasesCount: 0,
+        lastPurchaseDate: purchase.purchaseDate
+      };
+      entry.units += purchase.totalUnits;
+      entry.totalCostMinor += purchase.totalCostMinor;
+      entry.purchasesCount += 1;
+      if (purchase.purchaseDate > entry.lastPurchaseDate)
+        entry.lastPurchaseDate = purchase.purchaseDate;
+      purchasedMap.set(purchase.productId, entry);
+    }
+    return c.json({
+      cafeName: settings.cafe_name,
+      today: localDate(settings),
+      timezone: settings.timezone,
+      generatedAt: new Date().toISOString(),
+      currency: { symbol: settings.currency_symbol, decimals: settings.currency_decimals },
+      range: {
+        from: range.from,
+        to: range.to,
+        days: range.days,
+        preset: range.preset,
+        previousFrom: range.previous.from,
+        previousTo: range.previous.to
+      },
+      current,
+      previous,
+      series,
+      inventory: analytics.inventory.summary,
+      topProducts: [...analytics.productSales].sort((a, b) => b.profitMinor - a.profitMinor).slice(0, 5),
+      bottomProducts: [...analytics.productSales].filter((row) => row.qty > 0).sort((a, b) => a.profitMinor - b.profitMinor).slice(0, 5),
+      alerts: buildAlerts(analytics, current),
+      recommendations,
+      manual: {
+        paidMinor: current.manualPaidMinor,
+        receivedMinor: current.manualReceivedMinor,
+        remainingMinor: current.manualUnpaidMinor,
+        entries: manualRows
+      },
+      purchasedItems: Array.from(purchasedMap.values()).sort((a, b) => b.totalCostMinor - a.totalCostMinor)
+    });
+  });
+  app.get("/api/finance/pnl", async (c) => {
+    if (!canManage(c.get("staff")))
+      return fail(c, 403, "role", "Only an admin can read the profit and loss report.");
+    const settings = await getSettings(c.env.DB);
+    if (!settings)
+      return fail(c, 503, "settings", "Settings are missing.");
+    const resolved = resolveFinanceRange(settings, c.req.query("preset"), c.req.query("from"), c.req.query("to"));
+    if (!resolved.ok)
+      return fail(c, 400, "range", resolved.message);
+    const { range } = resolved;
+    const activity = c.req.query("activity");
+    const filter = activity === "playstation" || activity === "cafe" ? activity : "all";
+    const metrics = await computePeriod(c.env.DB, range.from, range.to, range.startIso, range.endIso);
+    const revenue = filter === "playstation" ? metrics.sessionRevenueMinor + metrics.manualDevicesPaidMinor : filter === "cafe" ? metrics.orderRevenueMinor + metrics.manualCafePaidMinor : metrics.revenueMinor;
+    const cogs = filter === "playstation" ? metrics.sessionCogsMinor : filter === "cafe" ? metrics.cafeCogsMinor : metrics.cogsMinor;
+    const gross = revenue - cogs;
+    const playstationRevenue = metrics.sessionRevenueMinor + metrics.manualDevicesPaidMinor;
+    const playstationCogs = metrics.sessionCogsMinor;
+    const playstationProfit = playstationRevenue - playstationCogs;
+    const cafeRevenue = metrics.orderRevenueMinor + metrics.manualCafePaidMinor;
+    const cafeCogs = metrics.cafeCogsMinor;
+    const cafeProfit = cafeRevenue - cafeCogs;
+    return c.json({
+      cafeName: settings.cafe_name,
+      generatedAt: new Date().toISOString(),
+      timezone: settings.timezone,
+      currency: { symbol: settings.currency_symbol, decimals: settings.currency_decimals },
+      range: { from: range.from, to: range.to, days: range.days, preset: range.preset },
+      activity: filter,
+      totals: {
+        revenueMinor: revenue,
+        cogsMinor: cogs,
+        grossProfitMinor: gross,
+        grossMarginBp: revenue > 0 ? Math.round(gross * 1e4 / revenue) : null,
+        operatingExpensesMinor: metrics.operatingExpensesMinor,
+        netProfitMinor: filter === "all" ? gross - metrics.operatingExpensesMinor : null,
+        netMarginBp: filter === "all" && revenue > 0 ? Math.round((gross - metrics.operatingExpensesMinor) * 1e4 / revenue) : null,
+        playTimeRevenueMinor: metrics.playTimeRevenueMinor,
+        cafeItemsRevenueMinor: metrics.cafeItemsRevenueMinor,
+        adjustmentsMinor: metrics.adjustmentsMinor,
+        sessionCogsMinor: metrics.sessionCogsMinor,
+        cafeCogsMinor: metrics.cafeCogsMinor,
+        inventoryPurchasesMinor: metrics.inventoryPurchasesMinor,
+        inventoryPurchaseExpensesMinor: metrics.inventoryPurchaseExpensesMinor,
+        refundsMinor: metrics.refundsMinor,
+        manualPaidMinor: metrics.manualPaidMinor,
+        manualReceivedMinor: metrics.manualReceivedMinor
+      },
+      breakdown: {
+        playstation: {
+          revenueMinor: playstationRevenue,
+          playTimeMinor: metrics.playTimeRevenueMinor,
+          cafeItemsMinor: Math.max(0, playstationRevenue - metrics.playTimeRevenueMinor),
+          cogsMinor: playstationCogs,
+          grossProfitMinor: playstationProfit
+        },
+        cafe: {
+          revenueMinor: cafeRevenue,
+          cogsMinor: cafeCogs,
+          grossProfitMinor: cafeProfit
+        },
+        total: {
+          revenueMinor: playstationRevenue + cafeRevenue,
+          cogsMinor: playstationCogs + cafeCogs,
+          grossProfitMinor: playstationProfit + cafeProfit
+        }
+      },
+      operatingExpenses: metrics.expensesByCategory.filter((entry) => entry.category !== "inventory_purchase"),
+      inventoryPurchaseExpensesMinor: metrics.inventoryPurchaseExpensesMinor
+    });
+  });
+  app.get("/api/finance/analytics", async (c) => {
+    if (!canManage(c.get("staff")))
+      return fail(c, 403, "role", "Only an admin can read analytics.");
+    const settings = await getSettings(c.env.DB);
+    if (!settings)
+      return fail(c, 503, "settings", "Settings are missing.");
+    const resolved = resolveFinanceRange(settings, c.req.query("preset"), c.req.query("from"), c.req.query("to"));
+    if (!resolved.ok)
+      return fail(c, 400, "range", resolved.message);
+    const { range } = resolved;
+    const [current, previous] = await Promise.all([
+      computePeriod(c.env.DB, range.from, range.to, range.startIso, range.endIso),
+      computePeriod(c.env.DB, range.previous.from, range.previous.to, range.previous.startIso, range.previous.endIso)
+    ]);
+    const series = await computeDailySeries(c.env.DB, range);
+    const analytics = await loadAnalytics(c.env.DB, settings, range, current, series);
+    const categoryFilter = (c.req.query("category") ?? "").trim();
+    const productFilter = (c.req.query("product") ?? "").trim();
+    let productSales = analytics.productSales;
+    if (categoryFilter)
+      productSales = productSales.filter((row) => row.category === categoryFilter);
+    if (productFilter)
+      productSales = productSales.filter((row) => row.productId === productFilter);
+    return c.json({
+      cafeName: settings.cafe_name,
+      today: analytics.today,
+      timezone: settings.timezone,
+      generatedAt: new Date().toISOString(),
+      currency: { symbol: settings.currency_symbol, decimals: settings.currency_decimals },
+      range: {
+        from: range.from,
+        to: range.to,
+        days: range.days,
+        preset: range.preset,
+        previousFrom: range.previous.from,
+        previousTo: range.previous.to
+      },
+      current,
+      previous,
+      series,
+      productSales,
+      categories: analytics.categories,
+      monthly: analytics.monthly,
+      salesByHour: analytics.salesByHour,
+      shifts: analytics.shifts,
+      activity: analytics.activity,
+      inventory: analytics.inventory,
+      playstation: analytics.playstation,
+      alerts: buildAlerts(analytics, current),
+      recommendations: buildRecommendations(settings, analytics, current, previous)
+    });
+  });
+  app.get("/api/finance/recommendations", async (c) => {
+    if (!canManage(c.get("staff")))
+      return fail(c, 403, "role", "Only an admin can read recommendations.");
+    const settings = await getSettings(c.env.DB);
+    if (!settings)
+      return fail(c, 503, "settings", "Settings are missing.");
+    const resolved = resolveFinanceRange(settings, c.req.query("preset"), c.req.query("from"), c.req.query("to"));
+    if (!resolved.ok)
+      return fail(c, 400, "range", resolved.message);
+    const { range } = resolved;
+    const [current, previous] = await Promise.all([
+      computePeriod(c.env.DB, range.from, range.to, range.startIso, range.endIso),
+      computePeriod(c.env.DB, range.previous.from, range.previous.to, range.previous.startIso, range.previous.endIso)
+    ]);
+    const series = await computeDailySeries(c.env.DB, range);
+    const analytics = await loadAnalytics(c.env.DB, settings, range, current, series);
+    return c.json({
+      generatedAt: new Date().toISOString(),
+      range: { from: range.from, to: range.to, days: range.days },
+      recommendations: buildRecommendations(settings, analytics, current, previous),
+      alerts: buildAlerts(analytics, current)
+    });
+  });
+  app.get("/api/finance/reports", async (c) => {
+    if (!canManage(c.get("staff")))
+      return fail(c, 403, "role", "Only an admin can read financial reports.");
+    const settings = await getSettings(c.env.DB);
+    if (!settings)
+      return fail(c, 503, "settings", "Settings are missing.");
+    const kind = (c.req.query("kind") ?? "daily").trim();
+    const resolved = resolveFinanceRange(settings, c.req.query("preset") ?? (kind === "daily" ? "today" : "month"), c.req.query("from"), c.req.query("to"));
+    if (!resolved.ok)
+      return fail(c, 400, "range", resolved.message);
+    const { range } = resolved;
+    const base = {
+      cafeName: settings.cafe_name,
+      kind,
+      generatedAt: new Date().toISOString(),
+      timezone: settings.timezone,
+      currency: { symbol: settings.currency_symbol, decimals: settings.currency_decimals },
+      range: { from: range.from, to: range.to, days: range.days, preset: range.preset }
+    };
+    const [current, previous] = await Promise.all([
+      computePeriod(c.env.DB, range.from, range.to, range.startIso, range.endIso),
+      computePeriod(c.env.DB, range.previous.from, range.previous.to, range.previous.startIso, range.previous.endIso)
+    ]);
+    const series = await computeDailySeries(c.env.DB, range);
+    if (kind === "daily")
+      return c.json({ ...base, monthly: false, rows: series, totals: current });
+    if (kind === "monthly") {
+      const map = new Map;
+      for (const day of series) {
+        const month = day.date.slice(0, 7);
+        const entry = map.get(month) ?? {
+          month,
+          revenueMinor: 0,
+          cogsMinor: 0,
+          grossProfitMinor: 0,
+          operatingExpensesMinor: 0,
+          netProfitMinor: 0,
+          inventoryPurchasesMinor: 0
+        };
+        entry.revenueMinor += day.revenueMinor;
+        entry.cogsMinor += day.cogsMinor;
+        entry.grossProfitMinor += day.grossProfitMinor;
+        entry.operatingExpensesMinor += day.operatingExpensesMinor;
+        entry.netProfitMinor += day.netProfitMinor;
+        entry.inventoryPurchasesMinor += day.inventoryPurchasesMinor;
+        map.set(month, entry);
+      }
+      return c.json({ ...base, monthly: true, rows: Array.from(map.values()), totals: current });
+    }
+    if (kind === "pnl") {
+      return c.json({
+        ...base,
+        activity: "all",
+        totals: current,
+        previous,
+        breakdown: {
+          playstation: {
+            revenueMinor: current.sessionRevenueMinor + current.manualDevicesPaidMinor,
+            playTimeMinor: current.playTimeRevenueMinor,
+            cafeItemsMinor: Math.max(0, current.sessionRevenueMinor - current.playTimeRevenueMinor),
+            cogsMinor: current.sessionCogsMinor,
+            grossProfitMinor: current.sessionRevenueMinor + current.manualDevicesPaidMinor - current.sessionCogsMinor
+          },
+          cafe: {
+            revenueMinor: current.orderRevenueMinor + current.manualCafePaidMinor,
+            cogsMinor: current.cafeCogsMinor,
+            grossProfitMinor: current.orderRevenueMinor + current.manualCafePaidMinor - current.cafeCogsMinor
+          },
+          total: {
+            revenueMinor: current.revenueMinor,
+            cogsMinor: current.sessionCogsMinor + current.cafeCogsMinor,
+            grossProfitMinor: current.grossProfitMinor
+          }
+        },
+        operatingExpenses: current.expensesByCategory.filter((entry) => entry.category !== "inventory_purchase"),
+        inventoryPurchaseExpensesMinor: current.inventoryPurchaseExpensesMinor
+      });
+    }
+    if (kind === "products") {
+      const items = await loadInventoryItems(c.env.DB, range);
+      const analytics = await loadAnalytics(c.env.DB, settings, range, current, series);
+      return c.json({ ...base, items, productSales: analytics.productSales, totals: current });
+    }
+    if (kind === "inventory") {
+      const items = (await loadInventoryItems(c.env.DB, range)).filter((item) => item.trackStock);
+      const valueMinor = items.reduce((sum, item) => sum + item.inventoryValueMinor, 0);
+      return c.json({ ...base, items, totals: { inventoryValueMinor: valueMinor, trackedItems: items.length } });
+    }
+    if (kind === "purchases") {
+      const purchases = await listPurchases(c.env.DB, {
+        from: range.from,
+        to: range.to,
+        includeVoided: true,
+        limit: 2000
+      });
+      return c.json({
+        ...base,
+        purchases,
+        totals: {
+          count: purchases.filter((entry) => !entry.voidedAt).length,
+          totalUnits: purchases.filter((entry) => !entry.voidedAt).reduce((sum, entry) => sum + entry.totalUnits, 0),
+          totalCostMinor: purchases.filter((entry) => !entry.voidedAt).reduce((sum, entry) => sum + entry.totalCostMinor, 0)
+        }
+      });
+    }
+    if (kind === "expenses") {
+      const expenses = await loadExpenses(c.env.DB, { from: range.from, to: range.to });
+      return c.json({
+        ...base,
+        expenses,
+        totals: {
+          count: expenses.length,
+          totalMinor: expenses.reduce((sum, entry) => sum + entry.amountMinor, 0),
+          byCategory: current.expensesByCategory
+        }
+      });
+    }
+    if (kind === "sales" || kind === "ps") {
+      const analytics = await loadAnalytics(c.env.DB, settings, range, current, series);
+      return c.json({
+        ...base,
+        totals: current,
+        series,
+        productSales: analytics.productSales,
+        categories: analytics.categories,
+        salesByHour: analytics.salesByHour,
+        shifts: analytics.shifts,
+        activity: analytics.activity,
+        playstation: analytics.playstation,
+        inventory: analytics.inventory,
+        previous
+      });
+    }
+    return fail(c, 400, "kind", "Unknown report kind.");
+  });
+  app.get("/api/finance/manual-entries", async (c) => {
+    if (!canManage(c.get("staff")))
+      return fail(c, 403, "role", "Only an admin can read manual entries.");
+    const settings = await getSettings(c.env.DB);
+    if (!settings)
+      return fail(c, 503, "settings", "Settings are missing.");
+    const resolved = resolveFinanceRange(settings, c.req.query("preset"), c.req.query("from"), c.req.query("to"));
+    if (!resolved.ok)
+      return fail(c, 400, "range", resolved.message);
+    const { range } = resolved;
+    const entries = await loadManualEntries(c.env.DB, { from: range.from, to: range.to });
+    return c.json({
+      entries,
+      totals: {
+        paidMinor: entries.reduce((sum, entry) => sum + entry.paidMinor, 0),
+        receivedMinor: entries.reduce((sum, entry) => sum + entry.receivedMinor, 0),
+        remainingMinor: entries.reduce((sum, entry) => sum + entry.remainingMinor, 0)
+      },
+      range: { from: range.from, to: range.to },
+      currency: { symbol: settings.currency_symbol, decimals: settings.currency_decimals }
+    });
+  });
+  app.post("/api/finance/manual-entries", async (c) => {
+    const staff = c.get("staff");
+    if (!canManage(staff))
+      return fail(c, 403, "role", "Only an admin can add manual entries.");
+    const body = await c.req.json().catch(() => null);
+    if (!body)
+      return fail(c, 400, "body", "Send the entry details.");
+    const entryDate = typeof body.entryDate === "string" ? body.entryDate.trim() : "";
+    const description = typeof body.description === "string" ? body.description.trim() : "";
+    const activity = body.activity === "devices" ? "devices" : body.activity === "cafe" ? "cafe" : "";
+    const paidMinor = Number(body.paidMinor);
+    const receivedMinor = Number(body.receivedMinor ?? 0);
+    if (!isDate(entryDate))
+      return fail(c, 400, "date", "Use YYYY-MM-DD for the entry date.");
+    if (description.length < 1 || description.length > 120)
+      return fail(c, 400, "title", "Enter a short description.");
+    if (!activity)
+      return fail(c, 400, "category", "Pick the activity: café or devices.");
+    if (!Number.isInteger(paidMinor) || paidMinor <= 0 || paidMinor > 1e9)
+      return fail(c, 400, "amount", "Enter a valid paid value.");
+    if (!Number.isInteger(receivedMinor) || receivedMinor < 0 || receivedMinor > 1e9)
+      return fail(c, 400, "amount", "Enter a valid received amount.");
+    const id = crypto.randomUUID();
+    const now = nowIso();
+    await c.env.DB.prepare(`INSERT INTO finance_manual_entries
+         (id, entry_date, description, activity, paid_minor, received_minor, recorded_by, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).bind(id, entryDate, description, activity, paidMinor, receivedMinor, staff.id, now).run();
+    await audit(c, "finance.manual_create", "finance_manual_entries", id, null, {
+      entryDate,
+      description,
+      activity,
+      paidMinor,
+      receivedMinor,
+      recordedBy: staff.full_name
+    });
+    const row = await c.env.DB.prepare(`${MANUAL_SELECT} WHERE m.id = ?`).bind(id).first();
+    return c.json({ entry: row ? manualView(row) : null }, 201);
+  });
+  app.delete("/api/finance/manual-entries/:id", async (c) => {
+    const staff = c.get("staff");
+    if (staff.role !== "superadmin")
+      return fail(c, 403, "role", "Only the owner can delete a manual entry.");
+    const id = c.req.param("id");
+    const before = await c.env.DB.prepare(`${MANUAL_SELECT} WHERE m.id = ?`).bind(id).first();
+    if (!before || before.deleted_at)
+      return fail(c, 404, "not_found", "Entry not found.");
+    const now = nowIso();
+    await c.env.DB.prepare("UPDATE finance_manual_entries SET deleted_at = ?, deleted_by = ? WHERE id = ?").bind(now, staff.id, id).run();
+    await audit(c, "finance.manual_delete", "finance_manual_entries", id, manualView(before), {
+      deleted: true
+    });
+    return c.json({ removed: true });
+  });
+  app.get("/api/finance/expenses", async (c) => {
+    if (!canManage(c.get("staff")))
+      return fail(c, 403, "role", "Only an admin can read expenses.");
+    const settings = await getSettings(c.env.DB);
+    if (!settings)
+      return fail(c, 503, "settings", "Settings are missing.");
+    let bounds;
+    if (c.req.query("preset")) {
+      const resolved = resolveFinanceRange(settings, c.req.query("preset"), c.req.query("from"), c.req.query("to"));
+      if (!resolved.ok)
+        return fail(c, 400, "range", resolved.message);
+      bounds = { from: resolved.range.from, to: resolved.range.to };
+    } else {
+      const plain = resolveDateBounds(settings, c.req.query("from"), c.req.query("to"), 30);
+      if (!plain.ok)
+        return fail(c, 400, "range", plain.message);
+      bounds = { from: plain.from, to: plain.to };
+    }
+    const category = (c.req.query("category") ?? "").trim();
+    if (category && !isExpenseCategory(category))
+      return fail(c, 400, "category", "Pick a valid expense category.");
+    const expenses = await loadExpenses(c.env.DB, {
+      from: bounds.from,
+      to: bounds.to,
+      category: category || undefined
+    });
+    const byCategory = new Map;
+    for (const entry of expenses) {
+      const row = byCategory.get(entry.category) ?? { category: entry.category, amountMinor: 0, count: 0 };
+      row.amountMinor += entry.amountMinor;
+      row.count += 1;
+      byCategory.set(entry.category, row);
+    }
+    return c.json({
+      expenses,
+      today: localDate(settings),
+      range: { from: bounds.from, to: bounds.to },
+      totals: {
+        count: expenses.length,
+        totalMinor: expenses.reduce((sum, entry) => sum + entry.amountMinor, 0),
+        byCategory: Array.from(byCategory.values()).sort((a, b) => b.amountMinor - a.amountMinor)
+      },
+      categories: EXPENSE_CATEGORIES,
+      currency: { symbol: settings.currency_symbol, decimals: settings.currency_decimals },
+      canDelete: c.get("staff").role === "superadmin"
+    });
+  });
+  app.post("/api/finance/expenses", async (c) => {
+    const staff = c.get("staff");
+    if (!canManage(staff))
+      return fail(c, 403, "role", "Only an admin can record expenses.");
+    const body = await c.req.json().catch(() => null);
+    const parsed2 = parseExpenseBody(body, null);
+    if (!parsed2.ok)
+      return fail(c, parsed2.status ?? 400, parsed2.code, parsed2.message);
+    const id = crypto.randomUUID();
+    const now = nowIso();
+    await c.env.DB.prepare(`INSERT INTO finance_expenses
+         (id, title, amount_minor, category, expense_date, payment_method, description,
+          recorded_by, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).bind(id, parsed2.value.title, parsed2.value.amountMinor, parsed2.value.category, parsed2.value.expenseDate, parsed2.value.paymentMethod, parsed2.value.description, staff.id, now, now).run();
+    await audit(c, "expense.create", "finance_expenses", id, null, {
+      ...parsed2.value,
+      recordedBy: staff.full_name
+    });
+    const row = await c.env.DB.prepare(`${EXPENSE_SELECT} WHERE e.id = ?`).bind(id).first();
+    return c.json({ expense: row ? expenseView(row) : null }, 201);
+  });
+  app.patch("/api/finance/expenses/:id", async (c) => {
+    const staff = c.get("staff");
+    if (!canManage(staff))
+      return fail(c, 403, "role", "Only an admin can edit expenses.");
+    const id = c.req.param("id");
+    const before = await c.env.DB.prepare(`${EXPENSE_SELECT} WHERE e.id = ?`).bind(id).first();
+    if (!before || before.deleted_at)
+      return fail(c, 404, "expense", "Expense not found.");
+    const body = await c.req.json().catch(() => null);
+    if (!body)
+      return fail(c, 400, "body", "Send the changes.");
+    const parsed2 = parseExpenseBody({
+      title: body.title ?? before.title,
+      amountMinor: body.amountMinor ?? before.amount_minor,
+      category: body.category ?? before.category,
+      expenseDate: body.expenseDate ?? before.expense_date,
+      paymentMethod: body.paymentMethod ?? before.payment_method,
+      description: body.description === undefined ? before.description : body.description
+    }, null);
+    if (!parsed2.ok)
+      return fail(c, parsed2.status ?? 400, parsed2.code, parsed2.message);
+    const now = nowIso();
+    await c.env.DB.prepare(`UPDATE finance_expenses
+          SET title = ?, amount_minor = ?, category = ?, expense_date = ?,
+              payment_method = ?, description = ?, updated_at = ?
+        WHERE id = ? AND deleted_at IS NULL`).bind(parsed2.value.title, parsed2.value.amountMinor, parsed2.value.category, parsed2.value.expenseDate, parsed2.value.paymentMethod, parsed2.value.description, now, id).run();
+    await audit(c, "expense.update", "finance_expenses", id, expenseView(before), parsed2.value);
+    const row = await c.env.DB.prepare(`${EXPENSE_SELECT} WHERE e.id = ?`).bind(id).first();
+    return c.json({ expense: row ? expenseView(row) : null });
+  });
+  app.delete("/api/finance/expenses/:id", async (c) => {
+    const staff = c.get("staff");
+    if (staff.role !== "superadmin")
+      return fail(c, 403, "role", "Only the owner can delete an expense.");
+    const id = c.req.param("id");
+    const before = await c.env.DB.prepare(`${EXPENSE_SELECT} WHERE e.id = ?`).bind(id).first();
+    if (!before || before.deleted_at)
+      return fail(c, 404, "expense", "Expense not found.");
+    const body = await c.req.json().catch(() => null);
+    const reason = typeof body?.reason === "string" && body.reason.trim() ? body.reason.trim().slice(0, 200) : null;
+    const now = nowIso();
+    await c.env.DB.prepare("UPDATE finance_expenses SET deleted_at = ?, deleted_by = ?, updated_at = ? WHERE id = ?").bind(now, staff.id, now, id).run();
+    await audit(c, "expense.delete", "finance_expenses", id, expenseView(before), {
+      deleted: true,
+      reason
+    });
+    return c.json({ removed: true });
+  });
+  app.post("/api/finance/expenses/:id/receipt", expenseUploadLimit, async (c) => {
+    const staff = c.get("staff");
+    if (!canManage(staff))
+      return fail(c, 403, "role", "Only an admin can attach receipts.");
+    if (!c.env.FILES)
+      return fail(c, 503, "files", "File storage is not configured.");
+    const id = c.req.param("id");
+    const expense = await c.env.DB.prepare("SELECT id, attachment_key, deleted_at FROM finance_expenses WHERE id = ?").bind(id).first();
+    if (!expense || expense.deleted_at)
+      return fail(c, 404, "expense", "Expense not found.");
+    let form;
+    try {
+      form = await c.req.formData();
+    } catch {
+      return fail(c, 400, "file", "Send the attachment as form data.");
+    }
+    const file = form.get("file");
+    if (!(file instanceof File))
+      return fail(c, 400, "file", "Pick a file.");
+    if (!RECEIPT_TYPES.has(file.type))
+      return fail(c, 400, "file_type", "Pick a PNG, JPEG, WebP or PDF file.");
+    if (file.size > RECEIPT_MAX)
+      return fail(c, 413, "file_size", "Keep the attachment under 1.5 MB.");
+    const key = `finance/expenses/${id}/${crypto.randomUUID()}`;
+    await c.env.FILES.put(key, await file.arrayBuffer(), {
+      httpMetadata: { contentType: file.type, cacheControl: "private, max-age=300" }
+    });
+    if (expense.attachment_key)
+      await c.env.FILES.delete(expense.attachment_key);
+    const now = nowIso();
+    await c.env.DB.prepare(`UPDATE finance_expenses
+          SET attachment_key = ?, attachment_name = ?, attachment_type = ?, updated_at = ?
+        WHERE id = ?`).bind(key, file.name.slice(0, 160), file.type, now, id).run();
+    await audit(c, "expense.receipt", "finance_expenses", id, { key: expense.attachment_key }, { key, name: file.name, size: file.size });
+    return c.json({ hasAttachment: true, attachmentName: file.name.slice(0, 160), attachmentType: file.type });
+  });
+  app.get("/api/finance/expenses/:id/receipt", async (c) => {
+    if (!canManage(c.get("staff")))
+      return fail(c, 403, "role", "Only an admin can read expense receipts.");
+    if (!c.env.FILES)
+      return fail(c, 503, "files", "File storage is not configured.");
+    const id = c.req.param("id");
+    const expense = await c.env.DB.prepare("SELECT attachment_key, attachment_type, attachment_name FROM finance_expenses WHERE id = ?").bind(id).first();
+    if (!expense?.attachment_key)
+      return fail(c, 404, "file", "This expense has no attachment.");
+    const object = await c.env.FILES.get(expense.attachment_key);
+    if (!object)
+      return fail(c, 404, "file", "The attachment file is missing.");
+    return new Response(object.body, {
+      headers: {
+        "Content-Type": expense.attachment_type || "application/octet-stream",
+        "Content-Disposition": `inline; filename="${encodeURIComponent(expense.attachment_name || "receipt")}"`,
+        "Cache-Control": "private, no-store",
+        "X-Content-Type-Options": "nosniff"
+      }
+    });
+  });
+  app.delete("/api/finance/expenses/:id/receipt", async (c) => {
+    const staff = c.get("staff");
+    if (!canManage(staff))
+      return fail(c, 403, "role", "Only an admin can remove receipts.");
+    const id = c.req.param("id");
+    const expense = await c.env.DB.prepare("SELECT attachment_key FROM finance_expenses WHERE id = ? AND deleted_at IS NULL").bind(id).first();
+    if (!expense)
+      return fail(c, 404, "expense", "Expense not found.");
+    if (expense.attachment_key && c.env.FILES)
+      await c.env.FILES.delete(expense.attachment_key);
+    await c.env.DB.prepare(`UPDATE finance_expenses
+          SET attachment_key = NULL, attachment_name = NULL, attachment_type = NULL, updated_at = ?
+        WHERE id = ?`).bind(nowIso(), id).run();
+    await audit(c, "expense.receipt_remove", "finance_expenses", id, { key: expense.attachment_key }, null);
+    return c.json({ hasAttachment: false });
+  });
+}
+function parseExpenseBody(body, _current) {
+  if (!body)
+    return { ok: false, code: "body", message: "Send the expense details." };
+  const title = typeof body.title === "string" ? body.title.trim() : "";
+  const amountMinor = Number(body.amountMinor);
+  const category = body.category;
+  const expenseDate = typeof body.expenseDate === "string" ? body.expenseDate.trim() : "";
+  const paymentMethod = body.paymentMethod;
+  const description = typeof body.description === "string" && body.description.trim() ? body.description.trim().slice(0, 500) : null;
+  if (title.length < 1 || title.length > 120)
+    return { ok: false, code: "title", message: "Enter the expense title." };
+  if (!Number.isInteger(amountMinor) || amountMinor <= 0 || amountMinor > 1e9)
+    return { ok: false, code: "amount", message: "Enter a valid expense amount." };
+  if (!isExpenseCategory(category))
+    return { ok: false, code: "category", message: "Pick a valid expense category." };
+  if (!isDate(expenseDate))
+    return { ok: false, code: "date", message: "Use YYYY-MM-DD for the expense date." };
+  if (!isPaymentMethod(paymentMethod))
+    return { ok: false, code: "method", message: "Pick a payment method." };
+  return {
+    ok: true,
+    value: { title, amountMinor, category, expenseDate, paymentMethod, description }
+  };
 }
 
 // src/worker/device.ts
@@ -9041,6 +11802,8 @@ function createApp() {
     if (c.req.path === "/api/admin/restore")
       return next();
     if (c.req.path === "/api/settings/ewallet-qr" && c.req.method === "POST")
+      return next();
+    if (/^\/api\/finance\/expenses\/[^/]+\/receipt$/.test(c.req.path) && c.req.method === "POST")
       return next();
     return smallBody(c, next);
   });
@@ -9253,6 +12016,8 @@ function createApp() {
   registerDeviceLog(app);
   registerAuditLog(app);
   registerBackup(app);
+  registerInventory(app);
+  registerFinance(app);
   app.notFound((c) => c.req.path.startsWith("/api/") ? fail(c, 404, "not_found", "Endpoint not found.") : c.env.ASSETS.fetch(c.req.raw));
   app.onError((error, c) => {
     console.error("request failed", c.req.method, c.req.path, error);

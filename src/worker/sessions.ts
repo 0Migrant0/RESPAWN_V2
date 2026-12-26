@@ -4,6 +4,7 @@ import { getSettings, legacyInsert } from './db'
 import { isPaymentMethod, quoteSession, type Quote } from './billing'
 import { applySessionCouponToQuote } from './coupons'
 import { requireApproval } from './approval'
+import { returnStockForOrderItem, takeStockForSale, type StockTake } from './inventory'
 import { sessionAttention } from './sessionAttention'
 import {
   customerByName,
@@ -832,15 +833,41 @@ export function registerStage2(app: Hono<AppContext>) {
 
     const id = crypto.randomUUID()
     const now = nowIso()
-    await c.env.DB.prepare(
-      `INSERT INTO order_items
-         (id, order_id, seq, product_id, name_snapshot, category_snapshot, qty,
-          unit_price_minor, line_discount_minor, line_total_minor, note,
-          status, added_by, created_at, updated_at)
-       SELECT ?, ?, COALESCE(MAX(seq), 0) + 1, ?, ?, ?, ?, ?, 0, ?, ?, 'active', ?, ?, ?
-         FROM order_items WHERE order_id = ?`,
-    )
-      .bind(
+    // A tracked product takes its stock now, freezing its weighted-average cost
+    // on the line for later COGS; an untracked item behaves exactly as before.
+    let stock: StockTake | null = null
+    if (productId) {
+      stock = await takeStockForSale(c.env.DB, {
+        productId,
+        qty,
+        refType: 'order_item',
+        refId: id,
+        actorId: staff.id,
+        at: now,
+      })
+      if (!stock.ok) {
+        if (stock.code === 'out_of_stock')
+          return fail(
+            c,
+            409,
+            'out_of_stock',
+            `Not enough stock for ${name}. Available: ${stock.available ?? 0}.`,
+          )
+        return fail(c, 404, 'product', 'That menu item is not available.')
+      }
+    }
+    const taken = stock && stock.ok ? stock : null
+    const lines = [
+      c.env.DB.prepare(
+        `INSERT INTO order_items
+           (id, order_id, seq, product_id, name_snapshot, category_snapshot, qty,
+            unit_price_minor, line_discount_minor, line_total_minor, note,
+            status, added_by, created_at, updated_at,
+            unit_cost_micros, cogs_minor, stock_taken)
+         SELECT ?, ?, COALESCE(MAX(seq), 0) + 1, ?, ?, ?, ?, ?, 0, ?, ?, 'active', ?, ?, ?,
+                ?, ?, ?
+           FROM order_items WHERE order_id = ?`,
+      ).bind(
         id,
         orderId,
         productId,
@@ -853,9 +880,20 @@ export function registerStage2(app: Hono<AppContext>) {
         staff.id,
         now,
         now,
+        taken?.unitCostMicros ?? 0,
+        taken?.cogsMinor ?? 0,
+        taken?.stockTaken ? 1 : 0,
         orderId,
-      )
-      .run()
+      ),
+    ]
+    if (taken?.statement) lines.push(taken.statement)
+    try {
+      await c.env.DB.batch(lines)
+    } catch (error) {
+      if (taken?.compensate) await taken.compensate()
+      console.error('session item add failed', error)
+      return fail(c, 409, 'item', 'Could not add the item. Please retry.')
+    }
 
     const itemsMinor = await recompute(c.env.DB, sessionId, orderId)
     await audit(c, 'item.add', 'order_items', id, null, {
@@ -863,6 +901,8 @@ export function registerStage2(app: Hono<AppContext>) {
       name,
       qty,
       unitPriceMinor: price,
+      unitCostMicros: taken?.unitCostMicros ?? 0,
+      cogsMinor: taken?.cogsMinor ?? 0,
     })
 
     const row = await c.env.DB.prepare(
@@ -896,7 +936,8 @@ export function registerStage2(app: Hono<AppContext>) {
     const id = c.req.param('id')
     const item = await c.env.DB.prepare(
       `SELECT oi.id, oi.status, oi.name_snapshot, oi.line_total_minor,
-              oi.order_id, o.session_id,
+              oi.order_id, o.session_id, oi.product_id, oi.qty,
+              oi.unit_cost_micros, oi.stock_taken,
               o.status AS order_status, ps.status AS session_status
          FROM order_items oi
          JOIN orders o ON o.id = oi.order_id
@@ -911,6 +952,10 @@ export function registerStage2(app: Hono<AppContext>) {
         line_total_minor: number
         order_id: string
         session_id: string
+        product_id: string | null
+        qty: number
+        unit_cost_micros: number
+        stock_taken: number
         order_status: string
         session_status: string
       }>()
@@ -937,6 +982,8 @@ export function registerStage2(app: Hono<AppContext>) {
     )
       .bind(staff.id, now, reason, approval.approvedBy, now, id)
       .run()
+    // The voided line gives its stock back at the cost it took it from.
+    await returnStockForOrderItem(c.env.DB, item, 'void', staff.id, reason, now)
     const itemsMinor = await recompute(c.env.DB, item.session_id, item.order_id)
     await audit(c, 'item.void', 'order_items', id, { status: 'active' }, {
       status: 'void',
@@ -1179,6 +1226,19 @@ export function registerStage2(app: Hono<AppContext>) {
         ? session.last_method
         : 'cash'
     const now = nowIso()
+    const activeLines = await c.env.DB.prepare(
+      `SELECT oi.id, oi.product_id, oi.qty, oi.unit_cost_micros, oi.stock_taken
+         FROM order_items oi JOIN orders o ON o.id = oi.order_id
+        WHERE o.session_id = ? AND oi.status = 'active'`,
+    )
+      .bind(id)
+      .all<{
+        id: string
+        product_id: string | null
+        qty: number
+        unit_cost_micros: number
+        stock_taken: number
+      }>()
     try {
       const statements: D1PreparedStatement[] = [
         c.env.DB.prepare(
@@ -1245,6 +1305,9 @@ export function registerStage2(app: Hono<AppContext>) {
       console.error('session cancel failed', error)
       return fail(c, 409, 'cancel', 'Could not cancel the session. Please retry.')
     }
+    // A cancelled visit never happened, so its tracked stock goes back.
+    for (const line of activeLines.results ?? [])
+      await returnStockForOrderItem(c.env.DB, line, 'cancel', staff.id, reason || 'Session cancelled', now)
     await audit(
       c,
       'session.cancel',
