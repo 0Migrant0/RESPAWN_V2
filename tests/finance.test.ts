@@ -1001,4 +1001,567 @@ describe('finance and inventory costing', () => {
     expect(voided.status).toBe(200)
     expect((await inventoryItem(productId)).item!.stockQty).toBe(1)
   }, 180_000)
+
+  test('the owner undoes one audit action and later actions stay', async () => {
+    const id = await newProduct(1_000, 'منتج التراجع')
+    const priceEdit = await call(`/api/admin/products/${id}`, {
+      method: 'PATCH',
+      token: owner,
+      body: JSON.stringify({ priceMinor: 1_500 }),
+    })
+    expect(priceEdit.status).toBe(200)
+    const nameEdit = await call(`/api/admin/products/${id}`, {
+      method: 'PATCH',
+      token: owner,
+      body: JSON.stringify({ name: 'منتج التراجع بعدها' }),
+    })
+    expect(nameEdit.status).toBe(200)
+
+    const audit = await body<{
+      entries: {
+        id: string
+        action: string
+        entityId: string
+        undoable: boolean
+        before: Record<string, any>
+        after: Record<string, any>
+      }[]
+    }>(
+      await call('/api/admin/audit?days=1&action=product.update', { token: owner }),
+    )
+    const priceEntry = audit.entries.find(
+      (entry) =>
+        entry.entityId === id &&
+        entry.after?.priceMinor === 1_500 &&
+        entry.before?.priceMinor === 1_000,
+    )
+    expect(priceEntry).toBeTruthy()
+    expect(priceEntry!.undoable).toBe(true)
+
+    const adminDenied = await call(`/api/admin/audit/${priceEntry!.id}/undo`, {
+      method: 'POST',
+      token: admin,
+    })
+    expect(adminDenied.status).toBe(403)
+
+    const undone = await call(`/api/admin/audit/${priceEntry!.id}/undo`, {
+      method: 'POST',
+      token: owner,
+    })
+    expect(undone.status).toBe(200)
+
+    const menu = await body<{ products: { id: string; name: string; priceMinor: number }[] }>(
+      await call('/api/admin/menu', { token: owner }),
+    )
+    const product = menu.products.find((item) => item.id === id)
+    expect(product?.priceMinor).toBe(1_000)
+    // The name edit that happened after the price edit is left untouched.
+    expect(product?.name).toBe('منتج التراجع بعدها')
+
+    const again = await call(`/api/admin/audit/${priceEntry!.id}/undo`, {
+      method: 'POST',
+      token: owner,
+    })
+    expect(again.status).toBe(409)
+  }, 180_000)
+
+  test('owner and admin can edit an inventory item, employees cannot', async () => {
+    const productId = await newProduct(1_000, 'منتج تعديل المخزون')
+
+    const employeeDenied = await call(`/api/finance/products/${productId}/inventory`, {
+      method: 'PATCH',
+      token: employee,
+      body: JSON.stringify({ name: 'اسم مرفوض', priceMinor: 1_200 }),
+    })
+    expect(employeeDenied.status).toBe(403)
+
+    const adminEdit = await call(`/api/finance/products/${productId}/inventory`, {
+      method: 'PATCH',
+      token: admin,
+      body: JSON.stringify({
+        name: 'اسم المشرف',
+        priceMinor: 1_500,
+        available: false,
+        lowStockLevel: 7,
+        trackStock: true,
+        stockQty: 12,
+      }),
+    })
+    expect(adminEdit.status).toBe(200)
+    const afterAdmin = await inventoryItem(productId)
+    expect(afterAdmin.item!.name).toBe('اسم المشرف')
+    expect(afterAdmin.item!.priceMinor).toBe(1_500)
+    expect(afterAdmin.item!.available).toBe(false)
+    expect(afterAdmin.item!.lowStockLevel).toBe(7)
+    expect(afterAdmin.item!.stockQty).toBe(12)
+
+    const badQty = await call(`/api/finance/products/${productId}/inventory`, {
+      method: 'PATCH',
+      token: owner,
+      body: JSON.stringify({ stockQty: -1 }),
+    })
+    expect(badQty.status).toBe(400)
+
+    const ownerEdit = await call(`/api/finance/products/${productId}/inventory`, {
+      method: 'PATCH',
+      token: owner,
+      body: JSON.stringify({ name: 'اسم المالك', priceMinor: 2_000, stockQty: 4 }),
+    })
+    expect(ownerEdit.status).toBe(200)
+    const afterOwner = await inventoryItem(productId)
+    expect(afterOwner.item!.name).toBe('اسم المالك')
+    expect(afterOwner.item!.priceMinor).toBe(2_000)
+    expect(afterOwner.item!.stockQty).toBe(4)
+
+    const audit = await body<{
+      entries: { id: string; entityId: string; after: Record<string, any>; undoable: boolean }[]
+    }>(
+      await call('/api/admin/audit?days=1&action=product.inventory_update', { token: owner }),
+    )
+    const ownerEntry = audit.entries.find(
+      (entry) => entry.entityId === productId && entry.after?.name === 'اسم المالك',
+    )
+    expect(ownerEntry?.undoable).toBe(true)
+    const undone = await call(`/api/admin/audit/${ownerEntry!.id}/undo`, {
+      method: 'POST',
+      token: owner,
+    })
+    expect(undone.status).toBe(200)
+    const afterUndo = await inventoryItem(productId)
+    expect(afterUndo.item!.name).toBe('اسم المشرف')
+    expect(afterUndo.item!.priceMinor).toBe(1_500)
+    expect(afterUndo.item!.stockQty).toBe(12)
+  }, 180_000)
+
+  test('a purchase can be edited, and only the owner can reset chosen data', async () => {
+    const productId = await newProduct(500, 'منتج تعديل الشراء')
+    const created = await purchase(productId, {
+      packagePriceMinor: 1_000,
+      unitsPerPackage: 10,
+      packages: 1,
+    })
+    expect(created.status).toBe(201)
+    const purchaseId = (await body<{ purchase: { id: string } }>(created)).purchase.id
+    expect((await inventoryItem(productId)).item!.stockQty).toBe(10)
+
+    const edited = await call(`/api/finance/inventory/purchases/${purchaseId}`, {
+      method: 'PATCH',
+      token: admin,
+      body: JSON.stringify({
+        packagePriceMinor: 1_500,
+        unitsPerPackage: 5,
+        packages: 2,
+        purchaseDate: damascusDate(),
+        supplier: 'مورد الاختبار',
+      }),
+    })
+    expect(edited.status).toBe(200)
+    const afterEdit = await inventoryItem(productId)
+    expect(afterEdit.item!.stockQty).toBe(10)
+    expect(afterEdit.item!.unitCostMicros).toBe(300 * COST_SCALE)
+
+    const smaller = await call(`/api/finance/inventory/purchases/${purchaseId}`, {
+      method: 'PATCH',
+      token: owner,
+      body: JSON.stringify({
+        packagePriceMinor: 1_500,
+        unitsPerPackage: 5,
+        packages: 1,
+        purchaseDate: damascusDate(),
+      }),
+    })
+    expect(smaller.status).toBe(200)
+    expect((await inventoryItem(productId)).item!.stockQty).toBe(5)
+
+    const manual = await call('/api/finance/manual-entries', {
+      method: 'POST',
+      token: owner,
+      body: JSON.stringify({
+        entryDate: damascusDate(),
+        description: 'قيد قبل إعادة التعيين',
+        activity: 'cafe',
+        paidMinor: 5_000,
+        receivedMinor: 5_000,
+      }),
+    })
+    expect(manual.status).toBe(201)
+
+    expect((await call('/api/admin/reset', { token: admin })).status).toBe(403)
+    expect(
+      (
+        await call('/api/admin/reset', {
+          method: 'POST',
+          token: admin,
+          body: JSON.stringify({ confirm: 'RESET', groups: ['finance'] }),
+        })
+      ).status,
+    ).toBe(403)
+
+    const options = await call('/api/admin/reset', { token: owner })
+    expect(options.status).toBe(200)
+    const optionBody = await body<{ groups: { id: string; count: number }[] }>(options)
+    expect(optionBody.groups.some((group) => group.id === 'finance')).toBe(true)
+
+    const badConfirm = await call('/api/admin/reset', {
+      method: 'POST',
+      token: owner,
+      body: JSON.stringify({ confirm: 'reset', groups: ['finance'] }),
+    })
+    expect(badConfirm.status).toBe(400)
+    const noGroups = await call('/api/admin/reset', {
+      method: 'POST',
+      token: owner,
+      body: JSON.stringify({ confirm: 'RESET', groups: [] }),
+    })
+    expect(noGroups.status).toBe(400)
+
+    const reset = await call('/api/admin/reset', {
+      method: 'POST',
+      token: owner,
+      body: JSON.stringify({ confirm: 'RESET', groups: ['finance'] }),
+    })
+    expect(reset.status).toBe(200)
+    const entries = await body<{ entries: unknown[] }>(
+      await call('/api/finance/manual-entries?preset=today', { token: owner }),
+    )
+    expect(entries.entries.length).toBe(0)
+    // The menu items are not part of the finance choice, so they stay.
+    const menu = await body<{ products: { id: string }[] }>(
+      await call('/api/admin/menu', { token: owner }),
+    )
+    expect(menu.products.some((item) => item.id === productId)).toBe(true)
+  }, 180_000)
 })
+
+describe('data reset options keep related rows safe', () => {
+  let fixtureCounter = 0
+
+  async function buildResetFixture() {
+    const tag = ++fixtureCounter
+    const productId = await newProduct(500, `منتج إعادة ${tag}`)
+    expect(
+      (
+        await purchase(productId, {
+          packagePriceMinor: 1_000,
+          unitsPerPackage: 10,
+          packages: 1,
+        })
+      ).status,
+    ).toBe(201)
+
+    const catalog = await body<{ types: { id: string }[]; tables: { id: string }[] }>(
+      await call('/api/admin/catalog', { token: owner }),
+    )
+    const typeId = catalog.types[0]!.id
+    const makeDevice = async (suffix: string) => {
+      const created = await call('/api/admin/devices', {
+        method: 'POST',
+        token: owner,
+        body: JSON.stringify({ typeId, label: `جهاز إعادة ${tag}-${suffix}` }),
+      })
+      expect(created.status).toBe(201)
+      return (await body<{ device: { id: string } }>(created)).device.id
+    }
+    const sessionDevice = await makeDevice('جلسة')
+    const bookingDevice = await makeDevice('حجز')
+    const queueDevice = await makeDevice('دور')
+
+    const program = {
+      enabled: true,
+      stampGoal: 8,
+      stampTrigger: 'created',
+      rewardKind: 'percent',
+      rewardBp: 1000,
+      rewardMinor: 0,
+    }
+    expect(
+      (
+        await call('/api/loyalty/settings', {
+          method: 'PATCH',
+          token: owner,
+          body: JSON.stringify(program),
+        })
+      ).status,
+    ).toBe(200)
+    const cardRes = await call('/api/loyalty/customers', {
+      method: 'POST',
+      token: owner,
+      body: JSON.stringify({ name: `زبون إعادة ${tag}` }),
+    })
+    expect(cardRes.status).toBe(201)
+    const cardCode = (await body<{ customer: { cardCode: string } }>(cardRes)).customer.cardCode
+
+    const couponCode = `RST${String(tag).padStart(4, '0')}`
+    const coupon = await call('/api/coupons', {
+      method: 'POST',
+      token: owner,
+      body: JSON.stringify({
+        code: couponCode,
+        scope: 'all',
+        discountType: 'percent',
+        percent: 10,
+        maxUses: null,
+        minSubtotalMinor: 0,
+        minQty: 0,
+        minDevices: 0,
+        stackable: false,
+        validFrom: null,
+        validTo: null,
+        active: true,
+        targets: [],
+      }),
+    })
+    expect(coupon.status).toBe(201)
+
+    // A closed session with devices, items, a coupon redemption, a payment,
+    // a receipt and a loyalty ledger row.
+    const started = await call('/api/sessions', {
+      method: 'POST',
+      token: owner,
+      body: JSON.stringify({ deviceIds: [sessionDevice], loyaltyCode: cardCode }),
+    })
+    expect(started.status).toBe(201)
+    const sessionId = (await body<{ session: { id: string } }>(started)).session.id
+    expect(
+      (
+        await call(`/api/sessions/${sessionId}/items`, {
+          method: 'POST',
+          token: owner,
+          body: JSON.stringify({ productId, qty: 1 }),
+        })
+      ).status,
+    ).toBe(201)
+    expect(
+      (
+        await call(`/api/sessions/${sessionId}/coupon`, {
+          method: 'POST',
+          token: owner,
+          body: JSON.stringify({ code: couponCode }),
+        })
+      ).status,
+    ).toBe(200)
+    expect(
+      (
+        await call(`/api/sessions/${sessionId}/payments`, {
+          method: 'POST',
+          token: owner,
+          body: JSON.stringify({ amountMinor: 1_000, method: 'cash' }),
+        })
+      ).status,
+    ).toBe(200)
+    expect(
+      (
+        await call(`/api/sessions/${sessionId}/close`, {
+          method: 'POST',
+          token: owner,
+          body: JSON.stringify({ mode: 'manual', minutes: 60 }),
+        })
+      ).status,
+    ).toBe(200)
+
+    // A counter order with items, a coupon redemption, a payment and a receipt.
+    const orderId = await openOrder()
+    expect((await addItem(orderId, productId, 1)).status).toBe(201)
+    expect(
+      (
+        await call(`/api/orders/${orderId}/coupon`, {
+          method: 'POST',
+          token: owner,
+          body: JSON.stringify({ code: couponCode }),
+        })
+      ).status,
+    ).toBe(200)
+    expect(
+      (
+        await call(`/api/orders/${orderId}/settle`, {
+          method: 'POST',
+          token: owner,
+          body: JSON.stringify({ method: 'cash' }),
+        })
+      ).status,
+    ).toBe(200)
+
+    // A booking with its device row and loyalty row, then a session linked to it.
+    const bookingRes = await call('/api/bookings', {
+      method: 'POST',
+      token: owner,
+      body: JSON.stringify({
+        customerName: `حجز إعادة ${tag}`,
+        customerPhone: `09${String(10_000_000 + tag).slice(-8)}`,
+        isPaid: false,
+        deviceIds: [bookingDevice],
+        source: 'phone',
+        durationMinutes: 60,
+        startsAt: new Date(Date.now() + 5 * 86_400_000).toISOString(),
+        expectedGuests: 2,
+        guests: 2,
+      }),
+    })
+    expect(bookingRes.status).toBe(201)
+    const booking = (await body<{ booking: { id: string } }>(bookingRes)).booking
+    expect(booking.id).toBeTruthy()
+    expect(
+      (
+        await call('/api/sessions', {
+          method: 'POST',
+          token: owner,
+          body: JSON.stringify({ deviceIds: [bookingDevice], bookingId: booking.id }),
+        })
+      ).status,
+    ).toBe(201)
+
+    // A queue entry, then a session linked to it so the entry is seated.
+    const queueRes = await call('/api/queue', {
+      method: 'POST',
+      token: owner,
+      body: JSON.stringify({ name: `دور إعادة ${tag}`, partySize: 2 }),
+    })
+    expect(queueRes.status).toBe(201)
+    const queueId = (await body<{ entry: { id: string } }>(queueRes)).entry.id
+    expect(
+      (
+        await call('/api/sessions', {
+          method: 'POST',
+          token: owner,
+          body: JSON.stringify({ deviceIds: [queueDevice], queueId }),
+        })
+      ).status,
+    ).toBe(201)
+
+    // Finance rows.
+    expect(
+      (
+        await call('/api/finance/expenses', {
+          method: 'POST',
+          token: owner,
+          body: JSON.stringify({
+            title: `مصروف إعادة ${tag}`,
+            amountMinor: 1_000,
+            category: 'supplies',
+            expenseDate: damascusDate(),
+            paymentMethod: 'cash',
+          }),
+        })
+      ).status,
+    ).toBe(201)
+    expect(
+      (
+        await call('/api/finance/manual-entries', {
+          method: 'POST',
+          token: owner,
+          body: JSON.stringify({
+            entryDate: damascusDate(),
+            description: `قيد إعادة ${tag}`,
+            activity: 'cafe',
+            paidMinor: 5_000,
+            receivedMinor: 5_000,
+          }),
+        })
+      ).status,
+    ).toBe(201)
+
+    return { productId, sessionId, orderId, bookingId: booking.id, queueId, couponCode, cardCode }
+  }
+
+  async function resetCounts() {
+    const response = await call('/api/admin/reset', { token: owner })
+    expect(response.status).toBe(200)
+    const data = await body<{ groups: { id: string; count: number }[] }>(response)
+    return Object.fromEntries(data.groups.map((group) => [group.id, group.count]))
+  }
+
+  async function resetGroups(groups: string[]) {
+    const response = await call('/api/admin/reset', {
+      method: 'POST',
+      token: owner,
+      body: JSON.stringify({ confirm: 'RESET', groups }),
+    })
+    expect(response.status).toBe(200)
+    const data = await body<{ reset: boolean; groups: string[] }>(response)
+    expect(data.reset).toBe(true)
+    expect(data.groups).toEqual(groups)
+  }
+
+  for (const group of [
+    'orders',
+    'sessions',
+    'bookings',
+    'queue',
+    'coupons',
+    'loyalty',
+    'inventory',
+    'finance',
+  ]) {
+    test(`reset ${group} succeeds with related rows`, async () => {
+      const fixture = await buildResetFixture()
+      await resetGroups([group])
+      const after = await resetCounts()
+      expect(after[group]).toBe(0)
+
+      if (group === 'orders') {
+        // Closed session orders and the counter order are gone; visits stay.
+        expect(after.sessions).toBeGreaterThan(0)
+      }
+      if (group === 'sessions') {
+        expect(after.orders).toBeGreaterThan(0)
+        expect(after.bookings).toBeGreaterThan(0)
+        const board = await body<{ entries: { id: string }[] }>(
+          await call('/api/queue', { token: owner }),
+        )
+        expect(board.entries.some((entry) => entry.id === fixture.queueId)).toBe(true)
+      }
+      if (group === 'bookings') {
+        expect(after.sessions).toBeGreaterThan(0)
+      }
+      if (group === 'loyalty') {
+        expect(after.sessions).toBeGreaterThan(0)
+        expect(after.bookings).toBeGreaterThan(0)
+      }
+      if (group === 'inventory') {
+        const { item } = await inventoryItem(fixture.productId)
+        expect(item!.stockQty).toBe(0)
+        expect(item!.avgCostMicros).toBe(0)
+      }
+      if (group === 'finance') {
+        const entries = await body<{ entries: unknown[] }>(
+          await call('/api/finance/manual-entries?preset=today', { token: owner }),
+        )
+        expect(entries.entries.length).toBe(0)
+      }
+    }, 180_000)
+  }
+
+  test('reset audit clears the log and keeps the reset entry', async () => {
+    await buildResetFixture()
+    expect((await resetCounts()).audit).toBeGreaterThan(0)
+    await resetGroups(['audit'])
+    expect((await resetCounts()).audit).toBe(1)
+  }, 180_000)
+
+  test('all reset options together clear every selected kind of data', async () => {
+    const fixture = await buildResetFixture()
+    const groups = [
+      'orders',
+      'sessions',
+      'bookings',
+      'queue',
+      'coupons',
+      'loyalty',
+      'inventory',
+      'finance',
+      'audit',
+    ]
+    await resetGroups(groups)
+    const after = await resetCounts()
+    for (const group of groups) {
+      expect(after[group]).toBe(group === 'audit' ? 1 : 0)
+    }
+    const { item } = await inventoryItem(fixture.productId)
+    expect(item!.stockQty).toBe(0)
+    const menu = await body<{ products: { id: string }[] }>(
+      await call('/api/admin/menu', { token: owner }),
+    )
+    expect(menu.products.some((product) => product.id === fixture.productId)).toBe(true)
+  }, 180_000)
+})
+

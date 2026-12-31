@@ -18,6 +18,7 @@ import { LoyaltyView } from './Loyalty'
 import { DeviceLogView } from './DeviceLog'
 import { AuditLogView } from './AuditLog'
 import { BackupView } from './Backup'
+import { ResetView } from './Reset'
 import { OwnerApprovalProvider } from './OwnerApproval'
 import { InstallButton } from './InstallApp'
 import { FinanceView } from './Finance'
@@ -232,6 +233,7 @@ const NAV: NavItem[] = [
   { key: 'audit', ar: 'سجل التدقيق', en: 'Audit', group: 'manage', roles: ['superadmin', 'admin'] },
   { key: 'login-log', ar: 'سجل الدخول', en: 'Sign-ins', group: 'owner', roles: ['superadmin'] },
   { key: 'backup', ar: 'النسخ الاحتياطي', en: 'Backup', group: 'owner', roles: ['superadmin'] },
+  { key: 'reset', ar: 'إعادة تعيين البيانات', en: 'Reset data', group: 'owner', roles: ['superadmin'] },
 ]
 
 function Shell({
@@ -374,6 +376,7 @@ function Shell({
             {view === 'login-log' && <DeviceLogView />}
             {view === 'audit' && <AuditLogView isOwner={staff.role === 'superadmin'} />}
             {view === 'backup' && <BackupView />}
+            {view === 'reset' && <ResetView />}
           </>
         )}
       </main>

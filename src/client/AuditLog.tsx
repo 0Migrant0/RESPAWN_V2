@@ -77,6 +77,8 @@ const ACTION_AR: Record<string, string> = {
   'queue.update': 'تعديل الدور',
   'queue.seat': 'جلوس من الدور',
   'audit.undo': 'تراجع عن حركة',
+  'inventory.purchase_update': 'تعديل شراء مخزون',
+  'admin.reset': 'إعادة تعيين البيانات',
 }
 
 const ROLE_LABEL: Record<string, string> = {
@@ -561,7 +563,7 @@ export function AuditLogView({ isOwner = false }: { isOwner?: boolean }) {
   // The server owns the seven-day rule; this only asks before it fires.
   async function undo(entry: AuditEntry) {
     const label = ACTION_AR[entry.action] || entry.action
-    if (!confirm(`تراجع عن «${label}»؟ تعود البيانات كما كانت قبل الحركة.`)) return
+    if (!confirm(`تراجع عن «${label}»؟ تتغير بيانات هذه الحركة فقط، وتبقى الحركات التي بعدها كما هي.`)) return
     setBusy(true)
     setError('')
     try {
@@ -585,7 +587,7 @@ export function AuditLogView({ isOwner = false }: { isOwner?: boolean }) {
           <h3>سجل التدقيق</h3>
           <p className="muted tiny">
             كل تغيير مالي أو إداري: من فعله، ومتى، وما تغيّر. اضغط على أي حركة لعرض
-            معلوماتها. التفاصيل الكاملة (القيم قبل وبعد) والتراجع عن الحذف للمالك فقط،
+            معلوماتها. التفاصيل الكاملة (القيم قبل وبعد) والتراجع عن أي حركة للمالك فقط،
             وتحذف السجلات تلقائيًا بعد ٣٠ يومًا.
           </p>
         </div>

@@ -1300,6 +1300,7 @@ button.signin-row:hover { border-color: rgba(53, 182, 255, 0.45); }
 .fin-rec-sev { background: rgba(255, 255, 255, 0.03); }
 .fin-toolbar { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 12px; align-items: center; }
 .fin-toolbar input, .fin-toolbar select { padding: 9px 11px; font-size: 13px; border-radius: 10px; background: #0a111a; border: 1px solid var(--line); color: var(--text); flex: 1 1 160px; min-width: 0; }
+.fin-toolbar select { padding-inline-end: 30px; }
 .fin-table td, .fin-table th { padding: 9px 10px; vertical-align: top; }
 .fin-sort { background: transparent; border: 0; color: var(--muted); font: inherit; font-size: 11px; padding: 0; cursor: pointer; }
 .fin-sort:hover { color: var(--text); }
