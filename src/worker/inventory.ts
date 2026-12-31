@@ -681,8 +681,8 @@ export function registerInventory(app: Hono<AppContext>) {
         trackedItems: tracked.length,
         totalStockUnits: tracked.reduce((sum, item) => sum + item.stockQty, 0),
         inventoryValueMinor: tracked.reduce((sum, item) => sum + item.inventoryValueMinor, 0),
-        lowStock: tracked.filter((item) => item.stockQty > 0 && item.stockQty <= item.lowStockLevel).length,
-        outOfStock: tracked.filter((item) => item.stockQty <= 0).length,
+        lowStockCount: tracked.filter((item) => item.stockQty > 0 && item.stockQty <= item.lowStockLevel).length,
+        outOfStockCount: tracked.filter((item) => item.stockQty <= 0).length,
       },
     })
   })

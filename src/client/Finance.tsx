@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import type { KeyboardEvent } from 'react'
 import type { SessionState } from '../shared/types'
 import { COST_SCALE, changeBp, packageCost, profitPerUnitMinor } from '../shared/finance'
 import {
@@ -1871,6 +1872,109 @@ function itemStatus(item: InventoryItem): ItemStatus {
   return 'profit'
 }
 
+function ItemDetailDialog({
+  item,
+  currency,
+  onClose,
+  onEdit,
+  onPurchase,
+  onAdjust,
+  onSettings,
+  onHistory,
+}: {
+  item: InventoryItem
+  currency: Currency
+  onClose: () => void
+  onEdit: (item: InventoryItem) => void
+  onPurchase: (item: InventoryItem) => void
+  onAdjust: (item: InventoryItem) => void
+  onSettings: (item: InventoryItem) => void
+  onHistory: (item: InventoryItem) => void
+}) {
+  useEffect(() => {
+    function onKey(event: globalThis.KeyboardEvent) {
+      if (event.key === 'Escape') onClose()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [onClose])
+
+  const status = itemStatus(item)
+  const low = item.trackStock && item.stockQty <= item.lowStockLevel
+  const rows: { label: string; value: string; negative?: boolean }[] = [
+    { label: 'المخزون', value: item.trackStock ? `${item.stockQty} وحدة` : 'غير متتبَّع', negative: low },
+    { label: 'حد التنبيه', value: item.trackStock ? `${item.lowStockLevel} وحدة` : '—' },
+    { label: 'تكلفة الوحدة', value: item.trackStock || item.costMinor !== null ? costText(item.unitCostMicros, currency) : '—' },
+    { label: 'سعر البيع', value: amt(item.priceMinor, currency) },
+    { label: 'الربح/الوحدة', value: amt(item.profitPerUnitMinor, currency), negative: item.profitPerUnitMinor < 0 },
+    { label: 'الهامش', value: pctText(item.marginBp), negative: status === 'loss' },
+    { label: 'المباع', value: String(item.soldQty) },
+    { label: 'إيراد المبيعات', value: amt(item.salesRevenueMinor, currency) },
+    { label: 'تكلفة المباع', value: amt(item.cogsMinor, currency) },
+    { label: 'ربح المبيعات', value: amt(item.profitMinor, currency), negative: item.profitMinor < 0 },
+    { label: 'قيمة المخزون', value: item.trackStock ? amt(item.inventoryValueMinor, currency) : '—' },
+  ]
+
+  function run(action: (target: InventoryItem) => void) {
+    onClose()
+    action(item)
+  }
+
+  return (
+    <div
+      className="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label={`تفاصيل ${item.name}`}
+      onClick={onClose}
+    >
+      <div className="modal" onClick={(event) => event.stopPropagation()}>
+        <div className="section-head">
+          <div>
+            <h3>{item.name}</h3>
+            <p className="muted tiny">
+              {item.category || '—'}
+              {item.sku ? ` · ${item.sku}` : ''}
+            </p>
+          </div>
+          <button type="button" className="quiet tiny-btn" onClick={onClose}>إغلاق</button>
+        </div>
+
+        <div className="fin-status fin-detail-chips">
+          {!item.trackStock && <span className="fin-chip muted">غير متتبَّع</span>}
+          {item.trackStock && item.stockQty <= 0 && <span className="fin-chip bad">نفد</span>}
+          {low && item.stockQty > 0 && <span className="fin-chip warn">منخفض</span>}
+          {status === 'profit' && <span className="fin-chip good">مربح</span>}
+          {status === 'low' && <span className="fin-chip warn">هامش منخفض</span>}
+          {status === 'loss' && <span className="fin-chip bad">خسارة</span>}
+          {item.costIncreased && (
+            <span className="fin-chip warn" title={`من ${costText(item.previousCostMicros ?? 0, currency)} إلى ${costText(item.latestCostMicros ?? 0, currency)}`}>
+              التكلفة ارتفعت {item.costChangeBp !== null ? `${(item.costChangeBp / 100).toFixed(1)}%` : ''}
+            </span>
+          )}
+        </div>
+
+        <dl className="fin-detail-grid">
+          {rows.map((row) => (
+            <div key={row.label}>
+              <dt>{row.label}</dt>
+              <dd dir="ltr" className={row.negative ? 'fin-loss' : ''}>{row.value}</dd>
+            </div>
+          ))}
+        </dl>
+
+        <div className="fin-row-actions fin-detail-actions">
+          <button type="button" className="quiet tiny-btn" onClick={() => run(onEdit)}>تعديل</button>
+          <button type="button" className="quiet tiny-btn" onClick={() => run(onPurchase)}>شراء</button>
+          <button type="button" className="quiet tiny-btn" onClick={() => run(onAdjust)}>تسوية</button>
+          <button type="button" className="quiet tiny-btn" onClick={() => run(onSettings)}>سعر</button>
+          <button type="button" className="quiet tiny-btn" onClick={() => run(onHistory)}>السجل</button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
 function InventorySection({ query, currency, isOwner }: { query: string; currency: Currency; isOwner: boolean }) {
   const [data, setData] = useState<InventoryData | null>(null)
   const [error, setError] = useState('')
@@ -1878,7 +1982,7 @@ function InventorySection({ query, currency, isOwner }: { query: string; currenc
   const [search, setSearch] = useState('')
   const [categoryFilter, setCategoryFilter] = useState('')
   const [statusFilter, setStatusFilter] = useState('all')
-  const [sortKey, setSortKey] = useState<'name' | 'stock' | 'cost' | 'price' | 'margin' | 'sold' | 'profit' | 'value'>('name')
+  const [sortKey, setSortKey] = useState<'name' | 'stock'>('name')
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc')
   const [page, setPage] = useState(1)
   const [purchaseFor, setPurchaseFor] = useState<string | null | undefined>(undefined)
@@ -1886,6 +1990,7 @@ function InventorySection({ query, currency, isOwner }: { query: string; currenc
   const [adjustItem, setAdjustItem] = useState<InventoryItem | null>(null)
   const [editItem, setEditItem] = useState<InventoryItem | null>(null)
   const [settingsItem, setSettingsItem] = useState<InventoryItem | null>(null)
+  const [detailItem, setDetailItem] = useState<InventoryItem | null>(null)
   const [purchaseSearch, setPurchaseSearch] = useState('')
   const [purchasePage, setPurchasePage] = useState(1)
   const [busyVoid, setBusyVoid] = useState('')
@@ -1925,19 +2030,9 @@ function InventorySection({ query, currency, isOwner }: { query: string; currenc
       return true
     })
     const dir = sortDir === 'asc' ? 1 : -1
-    const value = (item: InventoryItem) => {
-      if (sortKey === 'stock') return item.stockQty
-      if (sortKey === 'cost') return item.unitCostMicros
-      if (sortKey === 'price') return item.priceMinor
-      if (sortKey === 'margin') return item.marginBp ?? -999999
-      if (sortKey === 'sold') return item.soldQty
-      if (sortKey === 'profit') return item.profitMinor
-      if (sortKey === 'value') return item.inventoryValueMinor
-      return null
-    }
     return [...list].sort((a, b) => {
       if (sortKey === 'name') return a.name.localeCompare(b.name, 'ar') * dir
-      return ((value(a) as number) - (value(b) as number)) * dir
+      return (a.stockQty - b.stockQty) * dir
     })
   }, [items, search, categoryFilter, statusFilter, sortKey, sortDir])
 
@@ -2027,7 +2122,7 @@ function InventorySection({ query, currency, isOwner }: { query: string; currenc
           <div>
             <h3>المنتجات والتكلفة والربحية</h3>
             <p className="muted tiny">
-              التكلفة بالمتوسط المرجّح من عمليات الشراء. الربح/الوحدة = سعر البيع − تكلفة الوحدة، والهامش = الربح ÷ سعر البيع × ١٠٠.
+              اضغط على أي صنف لعرض التكلفة والربحية والإجراءات. التكلفة بالمتوسط المرجّح من عمليات الشراء.
             </p>
           </div>
           <button className="primary" type="button" onClick={() => setPurchaseFor(null)}>+ تسجيل شراء</button>
@@ -2054,68 +2149,32 @@ function InventorySection({ query, currency, isOwner }: { query: string; currenc
 
         {filtered.length ? (
           <div className="table-wrap">
-            <table className="fin-table">
+            <table className="fin-table fin-cards fin-items-simple">
               <thead>
                 <tr>
                   <th><button type="button" className="fin-sort" onClick={() => toggleSort('name')}>الصنف</button></th>
                   <th><button type="button" className="fin-sort" onClick={() => toggleSort('stock')}>المخزون</button></th>
-                  <th><button type="button" className="fin-sort" onClick={() => toggleSort('cost')}>تكلفة الوحدة</button></th>
-                  <th><button type="button" className="fin-sort" onClick={() => toggleSort('price')}>سعر البيع</button></th>
-                  <th>الربح/الوحدة</th>
-                  <th><button type="button" className="fin-sort" onClick={() => toggleSort('margin')}>الهامش</button></th>
-                  <th><button type="button" className="fin-sort" onClick={() => toggleSort('sold')}>المباع</button></th>
-                  <th>إيراد المبيعات</th>
-                  <th>تكلفة المباع</th>
-                  <th><button type="button" className="fin-sort" onClick={() => toggleSort('profit')}>ربح المبيعات</button></th>
-                  <th><button type="button" className="fin-sort" onClick={() => toggleSort('value')}>قيمة المخزون</button></th>
-                  <th>الحالة</th>
-                  <th className="no-print">إجراءات</th>
                 </tr>
               </thead>
               <tbody>
                 {pageItems.map((item) => {
-                  const status = itemStatus(item)
                   const low = item.trackStock && item.stockQty <= item.lowStockLevel
                   return (
-                    <tr key={item.id}>
+                    <tr key={item.id} className="fin-row-click" onClick={() => setDetailItem(item)}>
                       <td>
-                        <strong>{item.name}</strong>
+                        <button
+                          type="button"
+                          className="fin-link"
+                          onClick={(event) => {
+                            event.stopPropagation()
+                            setDetailItem(item)
+                          }}
+                        >
+                          {item.name}
+                        </button>
                         <div className="muted tiny">{item.category || '—'}</div>
                       </td>
-                      <td dir="ltr" className={low ? 'fin-loss' : ''}>{item.trackStock ? item.stockQty : '—'}</td>
-                      <td dir="ltr">{item.trackStock || item.costMinor !== null ? costText(item.unitCostMicros, currency) : '—'}</td>
-                      <td dir="ltr">{amt(item.priceMinor, currency)}</td>
-                      <td dir="ltr" className={item.profitPerUnitMinor < 0 ? 'fin-loss' : ''}>{amt(item.profitPerUnitMinor, currency)}</td>
-                      <td dir="ltr" className={status === 'loss' ? 'fin-loss' : ''}>{pctText(item.marginBp)}</td>
-                      <td dir="ltr">{item.soldQty}</td>
-                      <td dir="ltr">{amt(item.salesRevenueMinor, currency)}</td>
-                      <td dir="ltr">{amt(item.cogsMinor, currency)}</td>
-                      <td dir="ltr" className={item.profitMinor < 0 ? 'fin-loss' : ''}>{amt(item.profitMinor, currency)}</td>
-                      <td dir="ltr">{item.trackStock ? amt(item.inventoryValueMinor, currency) : '—'}</td>
-                      <td>
-                        <div className="fin-status">
-                          {!item.trackStock && <span className="fin-chip muted">غير متتبَّع</span>}
-                          {item.trackStock && item.stockQty <= 0 && <span className="fin-chip bad">نفد</span>}
-                          {low && item.stockQty > 0 && <span className="fin-chip warn">منخفض</span>}
-                          {status === 'profit' && <span className="fin-chip good">مربح</span>}
-                          {status === 'low' && <span className="fin-chip warn">هامش منخفض</span>}
-                          {status === 'loss' && <span className="fin-chip bad">خسارة</span>}
-                          {item.costIncreased && (
-                            <span className="fin-chip warn" title={`من ${costText(item.previousCostMicros ?? 0, currency)} إلى ${costText(item.latestCostMicros ?? 0, currency)}`}>
-                              التكلفة ارتفعت {item.costChangeBp !== null ? `${(item.costChangeBp / 100).toFixed(1)}%` : ''}
-                            </span>
-                          )}
-                        </div>
-                      </td>
-                      <td className="no-print">
-                        <div className="fin-row-actions">
-                          <button type="button" className="quiet tiny-btn" onClick={() => setEditItem(item)}>تعديل</button>
-                          <button type="button" className="quiet tiny-btn" onClick={() => setPurchaseFor(item.id)}>شراء</button>
-                          <button type="button" className="quiet tiny-btn" onClick={() => setAdjustItem(item)}>تسوية</button>
-                          <button type="button" className="quiet tiny-btn" onClick={() => setSettingsItem(item)}>سعر</button>
-                          <button type="button" className="quiet tiny-btn" onClick={() => void openHistory(item)}>السجل</button>
-                        </div>
-                      </td>
+                      <td dir="ltr" data-label="المخزون" className={low ? 'fin-loss' : ''}>{item.trackStock ? item.stockQty : '—'}</td>
                     </tr>
                   )
                 })}
@@ -2140,7 +2199,7 @@ function InventorySection({ query, currency, isOwner }: { query: string; currenc
         </div>
         {purchaseRows.length ? (
           <div className="table-wrap">
-            <table className="fin-table">
+            <table className="fin-table fin-cards">
               <thead>
                 <tr>
                   <th>التاريخ</th>
@@ -2160,18 +2219,18 @@ function InventorySection({ query, currency, isOwner }: { query: string; currenc
               <tbody>
                 {purchaseRows.map((purchase) => (
                   <tr key={purchase.id} className={purchase.voidedAt ? 'fin-voided' : ''}>
-                    <td dir="ltr">{purchase.purchaseDate}</td>
-                    <td>{purchase.productName}</td>
-                    <td>{purchase.supplier || '—'}</td>
-                    <td dir="ltr">{amt(purchase.packagePriceMinor, currency)}</td>
-                    <td dir="ltr">{purchase.unitsPerPackage}</td>
-                    <td dir="ltr">{purchase.packages}</td>
-                    <td dir="ltr">{purchase.totalUnits}</td>
-                    <td dir="ltr">{costText(purchase.unitCostMicros, currency)}</td>
-                    <td dir="ltr">{amt(purchase.totalCostMinor, currency)}</td>
-                    <td dir="ltr">{purchase.expirationDate || '—'}</td>
-                    <td>{purchase.createdBy}</td>
-                    <td className="no-print">
+                    <td dir="ltr" data-label="التاريخ">{purchase.purchaseDate}</td>
+                    <td data-label="الصنف">{purchase.productName}</td>
+                    <td data-label="المورّد">{purchase.supplier || '—'}</td>
+                    <td dir="ltr" data-label="سعر العبوة">{amt(purchase.packagePriceMinor, currency)}</td>
+                    <td dir="ltr" data-label="وحدات/عبوة">{purchase.unitsPerPackage}</td>
+                    <td dir="ltr" data-label="عبوات">{purchase.packages}</td>
+                    <td dir="ltr" data-label="إجمالي الوحدات">{purchase.totalUnits}</td>
+                    <td dir="ltr" data-label="تكلفة الوحدة">{costText(purchase.unitCostMicros, currency)}</td>
+                    <td dir="ltr" data-label="إجمالي التكلفة">{amt(purchase.totalCostMinor, currency)}</td>
+                    <td dir="ltr" data-label="الصلاحية">{purchase.expirationDate || '—'}</td>
+                    <td data-label="بواسطة">{purchase.createdBy}</td>
+                    <td className="no-print fin-cards-actions">
                       {purchase.voidedAt ? (
                         <span className="fin-chip muted">ملغى</span>
                       ) : (
@@ -2205,21 +2264,21 @@ function InventorySection({ query, currency, isOwner }: { query: string; currenc
         </div>
         {data.movements.length ? (
           <div className="table-wrap">
-            <table className="fin-table">
+            <table className="fin-table fin-cards">
               <thead>
                 <tr><th>الوقت</th><th>الصنف</th><th>الحركة</th><th>الكمية</th><th>المتبقي</th><th>قيمة التغير</th><th>بواسطة</th><th>ملاحظة</th></tr>
               </thead>
               <tbody>
                 {data.movements.slice(0, 40).map((movement) => (
                   <tr key={movement.id}>
-                    <td dir="ltr">{formatStamp(movement.createdAt)}</td>
-                    <td>{movement.productName || '—'}</td>
-                    <td><span className="fin-chip muted">{MOVEMENT_KIND_AR[movement.kind] ?? movement.kind}</span></td>
-                    <td dir="ltr" className={movement.qtyDelta < 0 ? 'fin-loss' : ''}>{movement.qtyDelta > 0 ? `+${movement.qtyDelta}` : movement.qtyDelta}</td>
-                    <td dir="ltr">{movement.qtyAfter}</td>
-                    <td dir="ltr">{amt(movement.valueDeltaMinor, currency)}</td>
-                    <td>{movement.actorName || '—'}</td>
-                    <td className="muted tiny">{movement.note || '—'}</td>
+                    <td dir="ltr" data-label="الوقت">{formatStamp(movement.createdAt)}</td>
+                    <td data-label="الصنف">{movement.productName || '—'}</td>
+                    <td data-label="الحركة"><span className="fin-chip muted">{MOVEMENT_KIND_AR[movement.kind] ?? movement.kind}</span></td>
+                    <td dir="ltr" data-label="الكمية" className={movement.qtyDelta < 0 ? 'fin-loss' : ''}>{movement.qtyDelta > 0 ? `+${movement.qtyDelta}` : movement.qtyDelta}</td>
+                    <td dir="ltr" data-label="المتبقي">{movement.qtyAfter}</td>
+                    <td dir="ltr" data-label="قيمة التغير">{amt(movement.valueDeltaMinor, currency)}</td>
+                    <td data-label="بواسطة">{movement.actorName || '—'}</td>
+                    <td data-label="ملاحظة" className="muted tiny">{movement.note || '—'}</td>
                   </tr>
                 ))}
               </tbody>
@@ -2262,6 +2321,18 @@ function InventorySection({ query, currency, isOwner }: { query: string; currenc
       )}
       {settingsItem && (
         <ItemSettingsDialog item={settingsItem} currency={currency} onClose={() => setSettingsItem(null)} onSaved={load} />
+      )}
+      {detailItem && (
+        <ItemDetailDialog
+          item={detailItem}
+          currency={currency}
+          onClose={() => setDetailItem(null)}
+          onEdit={setEditItem}
+          onPurchase={(item) => setPurchaseFor(item.id)}
+          onAdjust={setAdjustItem}
+          onSettings={setSettingsItem}
+          onHistory={(item) => void openHistory(item)}
+        />
       )}
     </div>
   )
@@ -2513,23 +2584,23 @@ function ExpensesSection({ query, currency, isOwner }: { query: string; currency
         </div>
         {pageRows.length ? (
           <div className="table-wrap">
-            <table className="fin-table">
+            <table className="fin-table fin-cards">
               <thead>
                 <tr><th>التاريخ</th><th>العنوان</th><th>التصنيف</th><th>المبلغ</th><th>الدفع</th><th>سجّله</th><th>المرفق</th><th className="no-print">إجراءات</th></tr>
               </thead>
               <tbody>
                 {pageRows.map((expense) => (
                   <tr key={expense.id}>
-                    <td dir="ltr">{expense.expenseDate}</td>
-                    <td>
+                    <td dir="ltr" data-label="التاريخ">{expense.expenseDate}</td>
+                    <td data-label="العنوان">
                       <strong>{expense.title}</strong>
                       {expense.description && <div className="muted tiny">{expense.description}</div>}
                     </td>
-                    <td><span className="fin-chip muted">{EXPENSE_CATEGORY_AR[expense.category] ?? expense.category}</span></td>
-                    <td dir="ltr">{amt(expense.amountMinor, currency)}</td>
-                    <td>{METHOD_AR[expense.paymentMethod] ?? expense.paymentMethod}</td>
-                    <td>{expense.recordedBy}</td>
-                    <td>
+                    <td data-label="التصنيف"><span className="fin-chip muted">{EXPENSE_CATEGORY_AR[expense.category] ?? expense.category}</span></td>
+                    <td dir="ltr" data-label="المبلغ">{amt(expense.amountMinor, currency)}</td>
+                    <td data-label="الدفع">{METHOD_AR[expense.paymentMethod] ?? expense.paymentMethod}</td>
+                    <td data-label="سجّله">{expense.recordedBy}</td>
+                    <td data-label="المرفق">
                       {expense.hasAttachment ? (
                         <button type="button" className="quiet tiny-btn" onClick={() => void openAttachment(expense)}>
                           عرض المرفق
@@ -2538,7 +2609,7 @@ function ExpensesSection({ query, currency, isOwner }: { query: string; currency
                         <span className="muted tiny">—</span>
                       )}
                     </td>
-                    <td className="no-print">
+                    <td className="no-print fin-cards-actions">
                       <div className="fin-row-actions">
                         <button type="button" className="quiet tiny-btn" onClick={() => setEditing(expense)}>تعديل</button>
                         {isOwner && (
@@ -3643,26 +3714,41 @@ export function FinanceView({ isOwner }: { isOwner: boolean }) {
   }, [preset, from, to])
 
   const query = rangeQuery(preset, from, to) ?? 'preset=month'
+  const tabsRef = useRef<HTMLDivElement>(null)
+
+  function onTabKeyDown(event: KeyboardEvent<HTMLDivElement>) {
+    const index = FIN_TABS.findIndex((entry) => entry.key === tab)
+    if (index < 0) return
+    let next = -1
+    if (event.key === 'ArrowLeft') next = (index + 1) % FIN_TABS.length
+    else if (event.key === 'ArrowRight') next = (index - 1 + FIN_TABS.length) % FIN_TABS.length
+    else if (event.key === 'Home') next = 0
+    else if (event.key === 'End') next = FIN_TABS.length - 1
+    if (next < 0) return
+    event.preventDefault()
+    const key = FIN_TABS[next].key
+    setTab(key)
+    tabsRef.current?.querySelector<HTMLButtonElement>(`#fin-tab-${key}`)?.focus({ preventScroll: true })
+  }
 
   return (
     <div className="stack-lg fin">
-      <div className="section-head">
-        <div>
-          <h3>الإدارة المالية</h3>
-          <p className="muted tiny">
-            للإدارة والمشرفين فقط: الإيراد والمصروفات والتكلفة والمخزون والتحليلات من بيانات النظام الفعلية.
-          </p>
-        </div>
-        <span className="pill">المالك والمشرف</span>
-      </div>
-
-      <div className="fin-tabs no-print" role="tablist" aria-label="أقسام المالية">
+      <div
+        className="fin-tabs no-print"
+        role="tablist"
+        aria-label="أقسام المالية"
+        ref={tabsRef}
+        onKeyDown={onTabKeyDown}
+      >
         {FIN_TABS.map((entry) => (
           <button
             key={entry.key}
+            id={`fin-tab-${entry.key}`}
             type="button"
             role="tab"
             aria-selected={tab === entry.key}
+            aria-controls={`fin-panel-${entry.key}`}
+            tabIndex={tab === entry.key ? 0 : -1}
             className={tab === entry.key ? 'active' : ''}
             onClick={() => setTab(entry.key)}
           >
@@ -3673,19 +3759,26 @@ export function FinanceView({ isOwner }: { isOwner: boolean }) {
 
       <RangeBar preset={preset} from={from} to={to} onPreset={setPreset} onFrom={setFrom} onTo={setTo} />
 
-      {!customReady ? (
-        <p className="muted tiny">اختر تاريخ البداية والنهاية للفترة المخصصة.</p>
-      ) : tab === 'overview' ? (
-        <OverviewSection query={query} currency={currency} isOwner={isOwner} />
-      ) : tab === 'inventory' ? (
-        <InventorySection query={query} currency={currency} isOwner={isOwner} />
-      ) : tab === 'expenses' ? (
-        <ExpensesSection query={query} currency={currency} isOwner={isOwner} />
-      ) : tab === 'pnl' ? (
-        <PnlSection query={query} currency={currency} />
-      ) : tab === 'analytics' ? (
-        <AnalyticsSection query={query} currency={currency} />
-      ) : null}
+      <div
+        className="fin-panel"
+        role="tabpanel"
+        id={`fin-panel-${tab}`}
+        aria-labelledby={`fin-tab-${tab}`}
+      >
+        {!customReady ? (
+          <p className="muted tiny">اختر تاريخ البداية والنهاية للفترة المخصصة.</p>
+        ) : tab === 'overview' ? (
+          <OverviewSection query={query} currency={currency} isOwner={isOwner} />
+        ) : tab === 'inventory' ? (
+          <InventorySection query={query} currency={currency} isOwner={isOwner} />
+        ) : tab === 'expenses' ? (
+          <ExpensesSection query={query} currency={currency} isOwner={isOwner} />
+        ) : tab === 'pnl' ? (
+          <PnlSection query={query} currency={currency} />
+        ) : tab === 'analytics' ? (
+          <AnalyticsSection query={query} currency={currency} />
+        ) : null}
+      </div>
     </div>
   )
 }
