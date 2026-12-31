@@ -43,6 +43,7 @@ import { registerAuditLog } from './auditLog'
 import { registerBackup } from './backup'
 import { registerInventory } from './inventory'
 import { registerFinance } from './finance'
+import { registerReset } from './reset'
 import { ensureDeviceId } from './device'
 
 function cookieFor(c: Context<AppContext>, token: string) {
@@ -468,6 +469,7 @@ export function createApp() {
   registerBackup(app)
   registerInventory(app)
   registerFinance(app)
+  registerReset(app)
 
   app.notFound((c) =>
     c.req.path.startsWith('/api/')

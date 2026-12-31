@@ -30,7 +30,9 @@ export type ProductStockRow = {
   id: string
   name: string
   deleted_at: string | null
+  category_id: string | null
   price_minor: number
+  available: number
   cost_minor: number | null
   track_stock: number
   stock_qty: number
@@ -57,8 +59,9 @@ export function isCafeStockProduct(product: { name: string; category_kind?: stri
 export async function loadStockProduct(db: D1Database, id: string): Promise<ProductStockRow | null> {
   return db
     .prepare(
-      `SELECT p.id, p.name, p.deleted_at, p.price_minor, p.cost_minor, p.track_stock, p.stock_qty,
-              p.avg_cost_micros, p.last_cost_micros, p.low_stock_level, c.kind AS category_kind
+      `SELECT p.id, p.name, p.deleted_at, p.category_id, p.price_minor, p.available, p.cost_minor,
+              p.track_stock, p.stock_qty, p.avg_cost_micros, p.last_cost_micros, p.low_stock_level,
+              c.kind AS category_kind
          FROM products p
          LEFT JOIN product_categories c ON c.id = p.category_id
         WHERE p.id = ?`,
@@ -619,7 +622,7 @@ export function registerInventory(app: Hono<AppContext>) {
     // The same business-day instants the finance module uses.
     const start = dayStart(settings, bounds.from).toISOString()
     const end = new Date(dayStart(settings, bounds.to).getTime() + 86_400_000).toISOString()
-    const [items, purchases, movements] = await Promise.all([
+    const [items, purchases, movements, categories] = await Promise.all([
       loadInventoryItems(c.env.DB, { startIso: start, endIso: end }),
       listPurchases(c.env.DB, { includeVoided: true, limit: 300 }),
       c.env.DB.prepare(
@@ -636,6 +639,11 @@ export function registerInventory(app: Hono<AppContext>) {
       )
         .bind(start, end)
         .all<MovementRow>(),
+      c.env.DB.prepare(
+        `SELECT id, name, kind FROM product_categories
+          WHERE active = 1
+          ORDER BY sort_order, name COLLATE NOCASE`,
+      ).all<{ id: string; name: string; kind: string }>(),
     ])
     const tracked = items.filter((item) => item.trackStock)
     return c.json({
@@ -648,6 +656,7 @@ export function registerInventory(app: Hono<AppContext>) {
       }).format(new Date()),
       currency: { symbol: settings.currency_symbol, decimals: settings.currency_decimals },
       items,
+      categories: (categories.results ?? []).map((row) => ({ id: row.id, name: row.name, kind: row.kind })),
       purchases,
       movements: (movements.results ?? []).map((row) => ({
         id: row.id,
@@ -900,6 +909,150 @@ export function registerInventory(app: Hono<AppContext>) {
     return fail(c, 409, 'purchase', 'Stock changed while saving. Please retry.')
   })
 
+  // Editing a purchase recalculates the item's stock and weighted cost: the
+  // old purchase is taken out of the balance first, then the new values are
+  // added back, so later sales and other purchases stay counted.
+  app.patch('/api/finance/inventory/purchases/:id', async (c) => {
+    const staff = c.get('staff')
+    if (!canManage(staff)) return fail(c, 403, 'role', 'Only an admin can edit purchases.')
+    const id = c.req.param('id')
+    const purchase = await purchaseById(c.env.DB, id)
+    if (!purchase) return fail(c, 404, 'purchase', 'Purchase not found.')
+    if (purchase.voided_at) return fail(c, 409, 'purchase_void', 'This purchase is already void.')
+    const body = await c.req.json().catch(() => null)
+    if (!body) return fail(c, 400, 'body', 'Send the purchase details.')
+
+    const packagePriceMinor = Number(body.packagePriceMinor)
+    const unitsPerPackage = Number(body.unitsPerPackage)
+    const packages = Number(body.packages)
+    const supplier =
+      typeof body.supplier === 'string' && body.supplier.trim()
+        ? body.supplier.trim().slice(0, 120)
+        : null
+    const purchaseDate = typeof body.purchaseDate === 'string' ? body.purchaseDate.trim() : ''
+    const expirationDate =
+      typeof body.expirationDate === 'string' && body.expirationDate.trim()
+        ? body.expirationDate.trim()
+        : null
+    const notes =
+      typeof body.notes === 'string' && body.notes.trim() ? body.notes.trim().slice(0, 500) : null
+
+    if (
+      !Number.isInteger(packagePriceMinor) ||
+      packagePriceMinor < 0 ||
+      packagePriceMinor > MAX_PRICE_MINOR
+    )
+      return fail(c, 400, 'price', 'Enter a valid price.')
+    if (
+      !Number.isInteger(unitsPerPackage) ||
+      unitsPerPackage < 1 ||
+      unitsPerPackage > MAX_UNITS_PER_PACKAGE
+    )
+      return fail(c, 400, 'units_per_package', 'Units per package must be a whole number from 1.')
+    if (!Number.isInteger(packages) || packages < 1 || packages > MAX_PACKAGES)
+      return fail(c, 400, 'packages', 'Packages must be a whole number from 1.')
+    if (unitsPerPackage * packages > MAX_TOTAL_UNITS)
+      return fail(c, 400, 'packages', 'The total units are too large.')
+    if (!isDate(purchaseDate)) return fail(c, 400, 'date', 'Use YYYY-MM-DD for the purchase date.')
+    if (expirationDate && !isDate(expirationDate))
+      return fail(c, 400, 'date', 'Use YYYY-MM-DD for the expiration date.')
+    if (expirationDate && expirationDate < purchaseDate)
+      return fail(c, 400, 'date', 'The expiration date cannot be before the purchase date.')
+
+    const product = await loadStockProduct(c.env.DB, purchase.product_id)
+    if (!product || product.deleted_at) return fail(c, 404, 'product', 'Menu item not found.')
+    if (!isCafeStockProduct(product))
+      return fail(c, 400, 'cafe_item', 'Pick a café item, not a device or service.')
+
+    const newUnitCost = unitCostMicros(packagePriceMinor, unitsPerPackage)
+    const newUnits = unitsPerPackage * packages
+    const newTotalCost = packagePriceMinor * packages
+    const now = nowIso()
+
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const current = await loadStockProduct(c.env.DB, purchase.product_id)
+      if (!current) return fail(c, 404, 'product', 'Menu item not found.')
+      if (!Number(current.track_stock))
+        return fail(c, 409, 'purchase_edit', 'This item is not tracked in stock.')
+      const oldQty = Number(current.stock_qty)
+      const oldAvg = Number(current.avg_cost_micros)
+      if (oldQty < purchase.total_units)
+        return fail(
+          c,
+          409,
+          'purchase_used',
+          'Some units of this purchase were already sold or adjusted. Use a stock adjustment instead.',
+        )
+      const baseQty = oldQty - purchase.total_units
+      const baseAvg =
+        baseQty > 0
+          ? removedAverageMicros(oldQty, oldAvg, purchase.total_units, purchase.unit_cost_micros)
+          : 0
+      const newQty = baseQty + newUnits
+      const newAvg = weightedAverageMicros(baseQty, baseAvg, newUnits, newUnitCost)
+      const results = await c.env.DB.batch([
+        c.env.DB.prepare(
+          `UPDATE products
+              SET stock_qty = ?, avg_cost_micros = ?, last_cost_micros = ?, updated_at = ?
+            WHERE id = ? AND stock_qty = ? AND avg_cost_micros = ?`,
+        ).bind(newQty, newAvg, newUnitCost, now, current.id, oldQty, oldAvg),
+        c.env.DB.prepare(
+          `UPDATE inventory_purchases
+              SET supplier = ?, package_price_minor = ?, units_per_package = ?, packages = ?,
+                  total_units = ?, total_cost_minor = ?, unit_cost_micros = ?, purchase_date = ?,
+                  expiration_date = ?, notes = ?
+            WHERE id = ? AND voided_at IS NULL`,
+        ).bind(
+          supplier,
+          packagePriceMinor,
+          unitsPerPackage,
+          packages,
+          newUnits,
+          newTotalCost,
+          newUnitCost,
+          purchaseDate,
+          expirationDate,
+          notes,
+          id,
+        ),
+        c.env.DB.prepare(
+          `UPDATE inventory_movements
+              SET qty_delta = ?, unit_cost_micros = ?, value_delta_minor = ?, qty_after = ?,
+                  stock_qty_before = ?, avg_cost_before_micros = ?, avg_cost_after_micros = ?, note = ?
+            WHERE kind = 'purchase' AND ref_type = 'purchase' AND ref_id = ?`,
+        ).bind(
+          newUnits,
+          newUnitCost,
+          newTotalCost,
+          newQty,
+          baseQty,
+          baseAvg,
+          newAvg,
+          supplier ? `مورد: ${supplier}` : null,
+          id,
+        ),
+      ])
+      if (results[0]?.meta.changes === 1) {
+        const updated = await purchaseById(c.env.DB, id)
+        await audit(
+          c,
+          'inventory.purchase_update',
+          'inventory_purchases',
+          id,
+          { purchase: purchaseView(purchase), stockQty: oldQty, avgCostMicros: oldAvg },
+          {
+            purchase: updated ? purchaseView(updated) : null,
+            stockQty: newQty,
+            avgCostMicros: newAvg,
+            productName: product.name,
+          },
+        )
+        return c.json({ purchase: updated ? purchaseView(updated) : null })
+      }
+    }
+    return fail(c, 409, 'purchase', 'Stock changed while editing. Please retry.')
+  })
+
   app.delete('/api/finance/inventory/purchases/:id', async (c) => {
     const staff = c.get('staff')
     if (staff.role !== 'superadmin')
@@ -1130,9 +1283,33 @@ export function registerInventory(app: Hono<AppContext>) {
     if (!body) return fail(c, 400, 'body', 'Send the changes.')
 
     const next = {
+      name: product.name,
+      categoryId: product.category_id ?? '',
       priceMinor: product.price_minor,
+      available: Boolean(product.available),
       trackStock: Boolean(product.track_stock),
       lowStockLevel: Number(product.low_stock_level ?? 0),
+      stockQty: Number(product.stock_qty ?? 0),
+    }
+    if (body.name !== undefined) {
+      const name = String(body.name).trim()
+      if (name.length < 1 || name.length > 80)
+        return fail(c, 400, 'name', 'Enter the item name.')
+      next.name = name
+    }
+    if (body.categoryId !== undefined) {
+      const categoryId = String(body.categoryId)
+      if (categoryId !== (product.category_id ?? '')) {
+        const category = await c.env.DB.prepare(
+          'SELECT id, kind FROM product_categories WHERE id = ?',
+        )
+          .bind(categoryId)
+          .first<{ id: string; kind: string | null }>()
+        if (!category) return fail(c, 404, 'category', 'Category not found.')
+        if (!isCafeCategoryKind(category.kind))
+          return fail(c, 400, 'cafe_item', 'Pick a café category, not a device or service.')
+        next.categoryId = categoryId
+      }
     }
     if (body.priceMinor !== undefined) {
       const price = Number(body.priceMinor)
@@ -1147,15 +1324,79 @@ export function registerInventory(app: Hono<AppContext>) {
       next.lowStockLevel = level
     }
     if (body.trackStock !== undefined) next.trackStock = Boolean(body.trackStock)
+    if (body.available !== undefined) next.available = Boolean(body.available)
+    if (body.stockQty !== undefined) {
+      const qty = Number(body.stockQty)
+      if (!Number.isInteger(qty) || qty < 0 || qty > MAX_TOTAL_UNITS)
+        return fail(c, 400, 'stock_qty', 'Enter a valid stock quantity.')
+      next.stockQty = qty
+    }
 
     const now = nowIso()
-    await c.env.DB.prepare(
-      `UPDATE products
-          SET price_minor = ?, track_stock = ?, low_stock_level = ?, updated_at = ?
-        WHERE id = ?`,
-    )
-      .bind(next.priceMinor, next.trackStock ? 1 : 0, next.lowStockLevel, now, id)
-      .run()
+    const oldTracked = Boolean(product.track_stock)
+    const oldQty = Number(product.stock_qty ?? 0)
+    const oldAvg = Number(product.avg_cost_micros ?? 0)
+    // Untracked stock holds its frozen number; a tracked item takes the new
+    // quantity as an adjustment, so the movement log keeps the weighted cost
+    // and the stock value in step with the purchase history.
+    const nextQty = next.trackStock ? next.stockQty : oldQty
+    const baseQty = oldTracked ? oldQty : 0
+    const baseAvg = oldTracked ? oldAvg : 0
+    const delta = nextQty - baseQty
+    const moved = next.trackStock && delta !== 0
+    let nextAvg = next.trackStock && moved ? baseAvg : oldAvg
+    const movementId = crypto.randomUUID()
+    let movement: D1PreparedStatement | null = null
+    if (moved) {
+      const legacy = Math.round(Number(product.cost_minor ?? 0)) * COST_SCALE
+      const fallback = baseAvg > 0 ? baseAvg : Number(product.last_cost_micros ?? 0)
+      const unitCost = delta > 0 ? (fallback > 0 ? fallback : legacy) : baseAvg
+      nextAvg =
+        delta > 0
+          ? weightedAverageMicros(baseQty, baseAvg, delta, unitCost)
+          : nextQty > 0
+            ? baseAvg
+            : 0
+      const valueDelta = delta > 0 ? microsToMinor(delta, unitCost) : -microsToMinor(-delta, baseAvg)
+      movement = movementInsert(c.env.DB, {
+        id: movementId,
+        productId: id,
+        kind: 'adjustment',
+        qtyDelta: delta,
+        unitCostMicros: unitCost,
+        valueDeltaMinor: valueDelta,
+        qtyAfter: nextQty,
+        stockBefore: baseQty,
+        avgBeforeMicros: baseAvg,
+        avgAfterMicros: nextAvg,
+        refType: 'adjustment',
+        refId: movementId,
+        note: 'تعديل كمية المخزون من بطاقة الصنف',
+        actorId: staff.id,
+        at: now,
+      })
+    }
+    const statements = [
+      c.env.DB.prepare(
+        `UPDATE products
+            SET name = ?, category_id = ?, price_minor = ?, available = ?, track_stock = ?,
+                low_stock_level = ?, stock_qty = ?, avg_cost_micros = ?, updated_at = ?
+          WHERE id = ?`,
+      ).bind(
+        next.name,
+        next.categoryId,
+        next.priceMinor,
+        next.available ? 1 : 0,
+        next.trackStock ? 1 : 0,
+        next.lowStockLevel,
+        nextQty,
+        nextAvg,
+        now,
+        id,
+      ),
+    ]
+    if (movement) statements.push(movement)
+    await c.env.DB.batch(statements)
     await audit(
       c,
       'product.inventory_update',
@@ -1163,11 +1404,15 @@ export function registerInventory(app: Hono<AppContext>) {
       id,
       {
         name: product.name,
+        categoryId: product.category_id ?? '',
         priceMinor: product.price_minor,
-        trackStock: Boolean(product.track_stock),
+        available: Boolean(product.available),
+        trackStock: oldTracked,
         lowStockLevel: Number(product.low_stock_level ?? 0),
+        stockQty: oldTracked ? oldQty : 0,
+        avgCostMicros: oldAvg,
       },
-      { name: product.name, ...next },
+      { ...next, stockQty: nextQty, avgCostMicros: nextAvg },
     )
     const updated = await loadStockProduct(c.env.DB, id)
     return c.json({
@@ -1175,7 +1420,9 @@ export function registerInventory(app: Hono<AppContext>) {
         ? {
             id: updated.id,
             name: updated.name,
+            categoryId: updated.category_id,
             priceMinor: updated.price_minor,
+            available: Boolean(updated.available),
             trackStock: Boolean(updated.track_stock),
             stockQty: Number(updated.track_stock) ? Number(updated.stock_qty) : 0,
             avgCostMicros: Number(updated.avg_cost_micros),

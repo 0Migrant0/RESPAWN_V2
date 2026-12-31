@@ -168,11 +168,14 @@ type Movement = {
   createdAt: string
 }
 
+type InventoryCategory = { id: string; name: string; kind: string }
+
 type InventoryData = {
   range: { from: string; to: string }
   today: string
   currency: Currency
   items: InventoryItem[]
+  categories: InventoryCategory[]
   purchases: Purchase[]
   movements: Movement[]
   summary: InventorySummary
@@ -841,7 +844,7 @@ function ManualEntryDialog({
           </label>
           <label>
             النشاط
-            <select value={activity} onChange={(e) => setActivity(e.target.value as 'cafe' | 'devices')}>
+            <select className="select" value={activity} onChange={(e) => setActivity(e.target.value as 'cafe' | 'devices')}>
               <option value="cafe">الكافيه</option>
               <option value="devices">الأجهزة (البلايستيشن)</option>
             </select>
@@ -1318,37 +1321,59 @@ function OverviewSection({ query, currency, isOwner }: { query: string; currency
 // Inventory & costing
 // ---------------------------------------------------------------------------
 
+function minorInput(minor: number, decimals: number): string {
+  return (minor / 10 ** decimals).toFixed(decimals)
+}
+
 function PurchaseDialog({
   items,
   currency,
   initialProductId,
+  purchase,
   onClose,
   onSaved,
 }: {
   items: InventoryItem[]
   currency: Currency
   initialProductId?: string
+  purchase?: Purchase | null
   onClose: () => void
   onSaved: () => Promise<void>
 }) {
-  const [productId, setProductId] = useState(initialProductId || '')
-  const [packagePrice, setPackagePrice] = useState('')
-  const [unitsPerPackage, setUnitsPerPackage] = useState('')
-  const [packages, setPackages] = useState('1')
-  const [supplier, setSupplier] = useState('')
-  const [purchaseDate, setPurchaseDate] = useState(localToday())
-  const [expirationDate, setExpirationDate] = useState('')
-  const [notes, setNotes] = useState('')
+  const editing = Boolean(purchase)
+  const [productId, setProductId] = useState(purchase?.productId || initialProductId || '')
+  const [mode, setMode] = useState<'package' | 'item'>('package')
+  const [packagePrice, setPackagePrice] = useState(
+    purchase ? minorInput(purchase.packagePriceMinor, currency.decimals) : '',
+  )
+  const [unitsPerPackage, setUnitsPerPackage] = useState(
+    purchase ? String(purchase.unitsPerPackage) : '',
+  )
+  const [packages, setPackages] = useState(purchase ? String(purchase.packages) : '1')
+  const [itemPrice, setItemPrice] = useState(
+    purchase ? (purchase.unitCostMicros / COST_SCALE).toFixed(currency.decimals) : '',
+  )
+  const [itemQty, setItemQty] = useState(purchase ? String(purchase.totalUnits) : '')
+  const [supplier, setSupplier] = useState(purchase?.supplier ?? '')
+  const [purchaseDate, setPurchaseDate] = useState(purchase?.purchaseDate ?? localToday())
+  const [expirationDate, setExpirationDate] = useState(purchase?.expirationDate ?? '')
+  const [notes, setNotes] = useState(purchase?.notes ?? '')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const externalRef = useRef(crypto.randomUUID())
 
-  const priceMinor = toMinor(packagePrice || '0', currency.decimals)
-  const units = Number(unitsPerPackage)
-  const packs = Number(packages)
+  const priceMinor = toMinor((mode === 'package' ? packagePrice : itemPrice) || '0', currency.decimals)
+  const units = Number(mode === 'package' ? unitsPerPackage : itemQty)
+  const packs = mode === 'package' ? Number(packages) : 1
   const valid =
     priceMinor >= 0 && Number.isInteger(units) && units >= 1 && Number.isInteger(packs) && packs >= 1
-  const calc = valid ? packageCost(priceMinor, units, packs) : null
+  // In item mode the entered price is already one unit and the quantity is the
+  // number of items, so the package formula is fed one package of that many.
+  const calc = valid
+    ? mode === 'package'
+      ? packageCost(priceMinor, units, packs)
+      : packageCost(priceMinor * units, units, 1)
+    : null
   const product = items.find((item) => item.id === productId)
   const cafeItems = items.filter(
     (item) =>
@@ -1359,24 +1384,36 @@ function PurchaseDialog({
   async function save(event: React.FormEvent) {
     event.preventDefault()
     if (!productId) return setError('اختر الصنف.')
-    if (!valid) return setError('أدخل سعر العبوة وعدد الوحدات وعدد العبوات بأرقام صحيحة.')
+    if (!valid)
+      return setError(
+        mode === 'package'
+          ? 'أدخل سعر العبوة وعدد الوحدات وعدد العبوات بأرقام صحيحة.'
+          : 'أدخل سعر القطعة وعدد القطع بأرقام صحيحة.',
+      )
     setBusy(true)
     setError('')
+    const payload = {
+      productId,
+      packagePriceMinor: mode === 'package' ? priceMinor : priceMinor * units,
+      unitsPerPackage: units,
+      packages: mode === 'package' ? packs : 1,
+      supplier,
+      purchaseDate,
+      expirationDate: expirationDate || null,
+      notes,
+    }
     try {
-      await api('/api/finance/inventory/purchases', {
-        method: 'POST',
-        body: JSON.stringify({
-          productId,
-          packagePriceMinor: priceMinor,
-          unitsPerPackage: units,
-          packages: packs,
-          supplier,
-          purchaseDate,
-          expirationDate: expirationDate || null,
-          notes,
-          externalRef: externalRef.current,
-        }),
-      })
+      if (editing && purchase) {
+        await api(`/api/finance/inventory/purchases/${purchase.id}`, {
+          method: 'PATCH',
+          body: JSON.stringify(payload),
+        })
+      } else {
+        await api('/api/finance/inventory/purchases', {
+          method: 'POST',
+          body: JSON.stringify({ ...payload, externalRef: externalRef.current }),
+        })
+      }
       await onSaved()
       onClose()
     } catch (e) {
@@ -1387,19 +1424,43 @@ function PurchaseDialog({
   }
 
   return (
-    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="تسجيل عملية شراء">
+    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label={editing ? 'تعديل عملية شراء' : 'تسجيل عملية شراء'}>
       <form className="modal wide" onSubmit={save}>
         <div className="section-head">
           <div>
-            <h3>تسجيل شراء مخزون</h3>
-            <p className="muted tiny">أدخل بيانات العبوة ويُحسب سعر الوحدة تلقائيًا ويُحدَّث متوسط التكلفة.</p>
+            <h3>{editing ? 'تعديل شراء مخزون' : 'تسجيل شراء مخزون'}</h3>
+            <p className="muted tiny">
+              {editing
+                ? 'عدّل الكمية أو السعر؛ يُعاد حساب المخزون ومتوسط التكلفة تلقائيًا.'
+                : 'أضف الشراء بالعبوة أو بالقطعة، ويُحسب سعر الوحدة ويُحدَّث متوسط التكلفة.'}
+            </p>
           </div>
           <button type="button" className="quiet tiny-btn" onClick={onClose} disabled={busy}>إغلاق</button>
+        </div>
+        <div className="segmented" role="tablist" aria-label="طريقة إدخال الشراء">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === 'package'}
+            className={mode === 'package' ? 'active' : ''}
+            onClick={() => setMode('package')}
+          >
+            بالعبوة
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === 'item'}
+            className={mode === 'item' ? 'active' : ''}
+            onClick={() => setMode('item')}
+          >
+            بالقطعة
+          </button>
         </div>
         <div className="form-grid">
           <label className="wide">
             الصنف
-            <select value={productId} onChange={(e) => setProductId(e.target.value)} required>
+            <select className="select" value={productId} onChange={(e) => setProductId(e.target.value)} required disabled={editing}>
               <option value="">— اختر الصنف —</option>
               {cafeItems.map((item) => (
                 <option key={item.id} value={item.id}>
@@ -1409,18 +1470,33 @@ function PurchaseDialog({
             </select>
             <small>الصنف غير الموجود يُضاف أولًا من شاشة «المنيو».</small>
           </label>
-          <label>
-            سعر العبوة ({currency.symbol})
-            <input type="number" min={0} step={currency.decimals ? 0.01 : 1} dir="ltr" value={packagePrice} onChange={(e) => setPackagePrice(e.target.value)} required />
-          </label>
-          <label>
-            عدد الوحدات داخل العبوة
-            <input type="number" min={1} step={1} dir="ltr" value={unitsPerPackage} onChange={(e) => setUnitsPerPackage(e.target.value)} required />
-          </label>
-          <label>
-            عدد العبوات المشتراة
-            <input type="number" min={1} step={1} dir="ltr" value={packages} onChange={(e) => setPackages(e.target.value)} required />
-          </label>
+          {mode === 'package' ? (
+            <>
+              <label>
+                سعر العبوة ({currency.symbol})
+                <input type="number" min={0} step={currency.decimals ? 0.01 : 1} dir="ltr" value={packagePrice} onChange={(e) => setPackagePrice(e.target.value)} required />
+              </label>
+              <label>
+                عدد الوحدات داخل العبوة
+                <input type="number" min={1} step={1} dir="ltr" value={unitsPerPackage} onChange={(e) => setUnitsPerPackage(e.target.value)} required />
+              </label>
+              <label>
+                عدد العبوات المشتراة
+                <input type="number" min={1} step={1} dir="ltr" value={packages} onChange={(e) => setPackages(e.target.value)} required />
+              </label>
+            </>
+          ) : (
+            <>
+              <label>
+                سعر القطعة ({currency.symbol})
+                <input type="number" min={0} step={currency.decimals ? 0.01 : 1} dir="ltr" value={itemPrice} onChange={(e) => setItemPrice(e.target.value)} required />
+              </label>
+              <label>
+                عدد القطع المشتراة
+                <input type="number" min={1} step={1} dir="ltr" value={itemQty} onChange={(e) => setItemQty(e.target.value)} required />
+              </label>
+            </>
+          )}
           <label>
             المورّد (اختياري)
             <input value={supplier} onChange={(e) => setSupplier(e.target.value)} maxLength={120} />
@@ -1440,13 +1516,13 @@ function PurchaseDialog({
         </div>
 
         <div className="fin-calc">
-          <div><span>إجمالي الوحدات المستلمة</span><strong dir="ltr">{calc ? calc.totalUnits : '—'}</strong></div>
-          <div><span>تكلفة الوحدة</span><strong dir="ltr">{calc ? costText(calc.unitCostMicros, currency) : '—'}</strong></div>
+          <div><span>إجمالي القطع المستلمة</span><strong dir="ltr">{calc ? calc.totalUnits : '—'}</strong></div>
+          <div><span>تكلفة القطعة</span><strong dir="ltr">{calc ? costText(calc.unitCostMicros, currency) : '—'}</strong></div>
           <div><span>إجمالي تكلفة الشراء</span><strong dir="ltr">{calc ? amt(calc.totalCostMinor, currency) : '—'}</strong></div>
           {product && calc && (
             <div>
               <span>المخزون بعد الشراء</span>
-              <strong dir="ltr">{(product.trackStock ? product.stockQty : 0) + calc.totalUnits}</strong>
+              <strong dir="ltr">{editing && purchase ? Math.max(0, product.stockQty - purchase.totalUnits + calc.totalUnits) : (product.trackStock ? product.stockQty : 0) + calc.totalUnits}</strong>
             </div>
           )}
           {product && calc && (
@@ -1471,12 +1547,17 @@ function PurchaseDialog({
           )}
         </div>
         <p className="muted tiny fin-note">
-          معادلة سعر الوحدة: سعر العبوة ÷ عدد الوحدات داخل العبوة. الشراء يضيف مخزونًا ويُحدِّث متوسط التكلفة المرجّح ولا يُسجَّل مصروفًا تشغيليًا.
+          {mode === 'package'
+            ? 'معادلة سعر الوحدة: سعر العبوة ÷ عدد الوحدات داخل العبوة.'
+            : 'في وضع القطعة: سعر القطعة × عدد القطع = إجمالي التكلفة، وتكلفة الوحدة هي سعر القطعة.'}{' '}
+          الشراء يضيف مخزونًا ويُحدِّث متوسط التكلفة المرجّح ولا يُسجَّل مصروفًا تشغيليًا.
         </p>
         {error && <p role="alert" className="error" style={{ marginTop: 12 }}>{error}</p>}
         <div className="form-actions">
           <button type="button" className="quiet" onClick={onClose} disabled={busy}>إلغاء</button>
-          <button className="primary" disabled={busy}>{busy ? 'جارٍ الحفظ…' : 'حفظ الشراء'}</button>
+          <button className="primary" disabled={busy}>
+            {busy ? 'جارٍ الحفظ…' : editing ? 'حفظ التعديل' : 'حفظ الشراء'}
+          </button>
         </div>
       </form>
     </div>
@@ -1647,12 +1728,133 @@ function ItemSettingsDialog({
           </label>
         </div>
         <p className="muted tiny fin-note">
-          تفعيل التتبّع يبدأ بمخزون صفر؛ سجّل شراءً أو تسوية إضافة لفتح المخزون. عند تعطيله يبقى المخزون مجمّدًا كما هو.
+          تعديل كمية المخزون يُسجَّل كتسوية في سجل المخزون ويحافظ على متوسط التكلفة. عند تعطيل التتبّع يبقى المخزون مجمّدًا كما هو.
         </p>
         {error && <p role="alert" className="error" style={{ marginTop: 12 }}>{error}</p>}
         <div className="form-actions">
           <button type="button" className="quiet" onClick={onClose} disabled={busy}>إلغاء</button>
           <button className="primary" disabled={busy}>{busy ? 'جارٍ الحفظ…' : 'حفظ'}</button>
+        </div>
+      </form>
+    </div>
+  )
+}
+
+function ItemEditDialog({
+  item,
+  categories,
+  currency,
+  onClose,
+  onSaved,
+}: {
+  item: InventoryItem
+  categories: InventoryCategory[]
+  currency: Currency
+  onClose: () => void
+  onSaved: () => Promise<void>
+}) {
+  const [name, setName] = useState(item.name)
+  const [categoryId, setCategoryId] = useState(item.categoryId ?? '')
+  const [price, setPrice] = useState((item.priceMinor / 10 ** currency.decimals).toFixed(currency.decimals))
+  const [available, setAvailable] = useState(item.available)
+  const [trackStock, setTrackStock] = useState(item.trackStock)
+  const [lowStock, setLowStock] = useState(String(item.lowStockLevel))
+  const [stockQty, setStockQty] = useState(String(item.stockQty))
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+
+  const options = categories.some((category) => category.id === item.categoryId)
+    ? categories
+    : item.categoryId
+      ? [...categories, { id: item.categoryId, name: item.category, kind: item.categoryKind }]
+      : categories
+
+  async function save(event: React.FormEvent) {
+    event.preventDefault()
+    if (name.trim().length < 1) return setError('أدخل اسم الصنف.')
+    const priceMinor = toMinor(price, currency.decimals)
+    if (priceMinor < 0) return setError('أدخل سعر بيع صحيحًا.')
+    const low = Number(lowStock || '0')
+    if (!Number.isInteger(low) || low < 0) return setError('أدخل حد تنبيه صحيحًا.')
+    const qty = Number(stockQty || '0')
+    if (trackStock && (!Number.isInteger(qty) || qty < 0)) return setError('أدخل كمية مخزون صحيحة.')
+    setBusy(true)
+    setError('')
+    try {
+      await api(`/api/finance/products/${item.id}/inventory`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          name: name.trim(),
+          categoryId: categoryId || undefined,
+          priceMinor,
+          available,
+          trackStock,
+          lowStockLevel: low,
+          ...(trackStock ? { stockQty: qty } : {}),
+        }),
+      })
+      await onSaved()
+      onClose()
+    } catch (e) {
+      setError(errorText(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label={`تعديل ${item.name}`}>
+      <form className="modal" onSubmit={save}>
+        <div className="section-head">
+          <div>
+            <h3>تعديل الصنف</h3>
+            <p className="muted tiny">{item.category || 'بدون تصنيف'}</p>
+          </div>
+          <button type="button" className="quiet tiny-btn" onClick={onClose} disabled={busy}>إغلاق</button>
+        </div>
+        <div className="form-grid">
+          <label className="wide">
+            اسم الصنف
+            <input value={name} onChange={(e) => setName(e.target.value)} maxLength={80} required />
+          </label>
+          <label>
+            التصنيف
+            <select className="select" value={categoryId} onChange={(e) => setCategoryId(e.target.value)}>
+              {options.map((category) => (
+                <option key={category.id} value={category.id}>{category.name}</option>
+              ))}
+            </select>
+          </label>
+          <label>
+            سعر البيع ({currency.symbol})
+            <input type="number" min={0} step={currency.decimals ? 0.01 : 1} dir="ltr" value={price} onChange={(e) => setPrice(e.target.value)} required />
+          </label>
+          <label>
+            حد التنبيه للمخزون المنخفض
+            <input type="number" min={0} step={1} dir="ltr" value={lowStock} onChange={(e) => setLowStock(e.target.value)} />
+          </label>
+          {trackStock && (
+            <label>
+              كمية المخزون الحالية
+              <input type="number" min={0} step={1} dir="ltr" value={stockQty} onChange={(e) => setStockQty(e.target.value)} />
+            </label>
+          )}
+          <label className="wide fin-check">
+            <input type="checkbox" checked={available} onChange={(e) => setAvailable(e.target.checked)} />
+            متوفر للبيع في المنيو
+          </label>
+          <label className="wide fin-check">
+            <input type="checkbox" checked={trackStock} onChange={(e) => setTrackStock(e.target.checked)} />
+            تتبّع مخزون هذا الصنف (البيع يخصم من المخزون ويمنع البيع عند النفاد)
+          </label>
+        </div>
+        <p className="muted tiny fin-note">
+          تعديل كمية المخزون يُسجَّل كتسوية في سجل المخزون ويحافظ على متوسط التكلفة. عند تعطيل التتبّع يبقى المخزون مجمّدًا كما هو.
+        </p>
+        {error && <p role="alert" className="error" style={{ marginTop: 12 }}>{error}</p>}
+        <div className="form-actions">
+          <button type="button" className="quiet" onClick={onClose} disabled={busy}>إلغاء</button>
+          <button className="primary" disabled={busy}>{busy ? 'جارٍ الحفظ…' : 'حفظ التعديل'}</button>
         </div>
       </form>
     </div>
@@ -1680,7 +1882,9 @@ function InventorySection({ query, currency, isOwner }: { query: string; currenc
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc')
   const [page, setPage] = useState(1)
   const [purchaseFor, setPurchaseFor] = useState<string | null | undefined>(undefined)
+  const [editPurchase, setEditPurchase] = useState<Purchase | null>(null)
   const [adjustItem, setAdjustItem] = useState<InventoryItem | null>(null)
+  const [editItem, setEditItem] = useState<InventoryItem | null>(null)
   const [settingsItem, setSettingsItem] = useState<InventoryItem | null>(null)
   const [purchaseSearch, setPurchaseSearch] = useState('')
   const [purchasePage, setPurchasePage] = useState(1)
@@ -1701,6 +1905,10 @@ function InventorySection({ query, currency, isOwner }: { query: string; currenc
 
   const items = data?.items ?? []
   const categories = useMemo(() => Array.from(new Set(items.map((item) => item.category).filter(Boolean))), [items])
+  const editCategories = useMemo(
+    () => (data?.categories ?? []).filter((category) => !category.kind || category.kind === 'cafe' || category.kind === 'snack'),
+    [data],
+  )
   const filtered = useMemo(() => {
     const text = search.trim().toLowerCase()
     const list = items.filter((item) => {
@@ -1827,13 +2035,13 @@ function InventorySection({ query, currency, isOwner }: { query: string; currenc
 
         <div className="fin-toolbar no-print">
           <input placeholder="بحث باسم الصنف…" value={search} onChange={(e) => setSearch(e.target.value)} aria-label="بحث في المخزون" />
-          <select value={categoryFilter} onChange={(e) => setCategoryFilter(e.target.value)} aria-label="تصنيف">
+          <select className="select" value={categoryFilter} onChange={(e) => setCategoryFilter(e.target.value)} aria-label="تصنيف">
             <option value="">كل التصنيفات</option>
             {categories.map((category) => (
               <option key={category} value={category}>{category}</option>
             ))}
           </select>
-          <select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} aria-label="الحالة">
+          <select className="select" value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} aria-label="الحالة">
             <option value="all">كل الحالات</option>
             <option value="tracked">متتبَّع المخزون</option>
             <option value="untracked">غير متتبَّع</option>
@@ -1901,6 +2109,7 @@ function InventorySection({ query, currency, isOwner }: { query: string; currenc
                       </td>
                       <td className="no-print">
                         <div className="fin-row-actions">
+                          <button type="button" className="quiet tiny-btn" onClick={() => setEditItem(item)}>تعديل</button>
                           <button type="button" className="quiet tiny-btn" onClick={() => setPurchaseFor(item.id)}>شراء</button>
                           <button type="button" className="quiet tiny-btn" onClick={() => setAdjustItem(item)}>تسوية</button>
                           <button type="button" className="quiet tiny-btn" onClick={() => setSettingsItem(item)}>سعر</button>
@@ -1965,12 +2174,17 @@ function InventorySection({ query, currency, isOwner }: { query: string; currenc
                     <td className="no-print">
                       {purchase.voidedAt ? (
                         <span className="fin-chip muted">ملغى</span>
-                      ) : isOwner ? (
-                        <button type="button" className="quiet tiny-btn danger" disabled={busyVoid === purchase.id} onClick={() => void voidPurchase(purchase)}>
-                          {busyVoid === purchase.id ? '…' : 'إلغاء'}
-                        </button>
                       ) : (
-                        <span className="muted tiny">—</span>
+                        <div className="fin-row-actions">
+                          <button type="button" className="quiet tiny-btn" onClick={() => setEditPurchase(purchase)}>
+                            تعديل
+                          </button>
+                          {isOwner && (
+                            <button type="button" className="quiet tiny-btn danger" disabled={busyVoid === purchase.id} onClick={() => void voidPurchase(purchase)}>
+                              {busyVoid === purchase.id ? '…' : 'إلغاء'}
+                            </button>
+                          )}
+                        </div>
                       )}
                     </td>
                   </tr>
@@ -2022,6 +2236,24 @@ function InventorySection({ query, currency, isOwner }: { query: string; currenc
           currency={currency}
           initialProductId={purchaseFor ?? undefined}
           onClose={() => setPurchaseFor(undefined)}
+          onSaved={load}
+        />
+      )}
+      {editPurchase && (
+        <PurchaseDialog
+          items={items}
+          currency={currency}
+          purchase={editPurchase}
+          onClose={() => setEditPurchase(null)}
+          onSaved={load}
+        />
+      )}
+      {editItem && (
+        <ItemEditDialog
+          item={editItem}
+          categories={editCategories}
+          currency={currency}
+          onClose={() => setEditItem(null)}
           onSaved={load}
         />
       )}
@@ -2129,7 +2361,7 @@ function ExpenseDialog({
           </label>
           <label>
             التصنيف
-            <select value={category} onChange={(e) => setCategory(e.target.value)}>
+            <select className="select" value={category} onChange={(e) => setCategory(e.target.value)}>
               {categories.map((key) => (
                 <option key={key} value={key}>{EXPENSE_CATEGORY_AR[key] ?? key}</option>
               ))}
@@ -2142,7 +2374,7 @@ function ExpenseDialog({
           </label>
           <label>
             طريقة الدفع
-            <select value={paymentMethod} onChange={(e) => setPaymentMethod(e.target.value)}>
+            <select className="select" value={paymentMethod} onChange={(e) => setPaymentMethod(e.target.value)}>
               {Object.keys(METHOD_AR).map((key) => (
                 <option key={key} value={key}>{METHOD_AR[key]}</option>
               ))}
@@ -2272,7 +2504,7 @@ function ExpensesSection({ query, currency, isOwner }: { query: string; currency
         {notice && <p className="fin-notice">{notice}</p>}
         <div className="fin-toolbar no-print">
           <input placeholder="بحث بالعنوان أو الموظف…" value={search} onChange={(e) => setSearch(e.target.value)} aria-label="بحث في المصروفات" />
-          <select value={category} onChange={(e) => setCategory(e.target.value)} aria-label="التصنيف">
+          <select className="select" value={category} onChange={(e) => setCategory(e.target.value)} aria-label="التصنيف">
             <option value="">كل التصنيفات</option>
             {data.totals.byCategory.map((entry) => (
               <option key={entry.category} value={entry.category}>{EXPENSE_CATEGORY_AR[entry.category] ?? entry.category}</option>
@@ -3122,7 +3354,7 @@ function ReportsSection({ query, currency }: { query: string; currency: Currency
         </div>
       </div>
       <div className="fin-toolbar no-print">
-        <select value={kind} onChange={(e) => setKind(e.target.value)} aria-label="نوع التقرير">
+        <select className="select" value={kind} onChange={(e) => setKind(e.target.value)} aria-label="نوع التقرير">
           {REPORT_KINDS.map((entry) => (
             <option key={entry.key} value={entry.key}>{entry.label}</option>
           ))}
